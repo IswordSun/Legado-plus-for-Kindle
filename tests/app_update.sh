@@ -37,6 +37,14 @@ check() {
     [ "$(cat "$ROOT/VERSION")" = "$1" ]
     [ "$(cat "$ROOT/bin/kindle-worker")" = "$1" ]
 }
+prepare cancelled_download
+rm "$PRIVATE/update.ready"
+echo partial > "$ROOT/.app-update/install.zip.part"
+sh -ec 'recovering=1; . "$0"' "$work/transaction"
+[ -f "$ROOT/.app-update/install.zip.part" ]
+launch
+check 0.7.0
+[ ! -e "$ROOT/.app-update" ]
 prepare success
 sh -ec 'recovering=1; . "$0"' "$work/transaction"
 check 0.7.0

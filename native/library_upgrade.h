@@ -124,9 +124,12 @@ static int upgrade_draw(painter *p, geometry g, library *ui) {
     } else if (!strcmp(state, "network")) {
         headline = "无法连接更新服务";
         hint = "请检查 Wi-Fi 和设备时间后重试";
-    } else if (!strcmp(state, "space") || !strcmp(state, "storage")) {
-        headline = !strcmp(state, "space") ? "存储空间不足" : "无法保存更新";
-        hint = "请检查存储空间，原版本仍可使用";
+    } else if (!strcmp(state, "space")) {
+        headline = "存储空间不足";
+        hint = "请腾出空间后重试，原版本仍可使用";
+    } else if (!strcmp(state, "storage")) {
+        headline = "无法保存更新";
+        hint = "写入失败，请重试或手动升级";
     } else if (!strcmp(state, "invalid")) {
         headline = "更新校验失败";
         hint = "未安装，请稍后重试或手动升级";

@@ -359,6 +359,8 @@ restore_upgrade() (
 update="$ROOT/.app-update"
 previous="$update/previous"
 if [ -z "${1:-}" ] && [ "$recovering" = 0 ] && [ ! -L "$update" ] && [ -d "$update" ]; then
+    # A cancelled download may have stopped before the worker could close it.
+    rm -f "$update/install.zip.part" 2>/dev/null || :
     if [ "${KL_UPDATE_TRIAL:-}" = 1 ]; then
         : # Re-entered through the new start.sh, with the same session lock.
     elif [ -e "$PRIVATE/update.testing" ] || [ -e "$PRIVATE/update.applying" ]; then

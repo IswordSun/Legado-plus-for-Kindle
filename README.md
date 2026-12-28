@@ -4,13 +4,13 @@
 
 「开源阅读plus」适用于已越狱的 Kindle。你可以读本地书、追连载，也可以通过 WebDAV 在多台 Kindle 之间同步书架、阅读进度、书签和笔记。
 
-**[下载 v0.7.3 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.3/kindle-legado-0.7.3-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.3.md)
+**[下载 v0.7.4 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.4/kindle-legado-0.7.4-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.4.md)
 
 v0.7.3 起，应用更名为「开源阅读plus」。保留原来的 `kindle-legado` 目录和 WebDAV 路径即可继续阅读。
 
 - **首次安装**　请先安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
-- **从 v0.7.2 升级**　连上 Wi-Fi，打开「设置 → [在线升级](release/ONLINE-UPDATE.md)」。如果检查失败，可[手动升级](release/INSTALL.md#升级与回退)。在线升级后，系统书库和 KUAL 仍会显示旧名称，原入口可以继续使用。
-- **从 v0.7.1 及更早版本升级**　请先备份，再按安装指南手动升级。
+- **从 v0.7.3 及更早版本升级**　请先备份，再用 USB [手动升级一次](release/INSTALL.md#升级与回退)。v0.7.2 和 v0.7.3 即使检测到新版，也可能提示「无法保存更新」。
+- **安装 v0.7.4 后**　后续版本可从「设置 → [在线升级](release/ONLINE-UPDATE.md)」检查和下载。
 
 ## 阅读与追更
 

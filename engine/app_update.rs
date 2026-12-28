@@ -235,13 +235,34 @@ fn space(root: &Path, need: u64) -> Result<()> {
     Ok(())
 }
 
+// On Kindle's /mnt/us (fuse.fsp), unlinking an open file makes later writes
+// fail with ENOENT. Keep its name and its original handle through extraction.
+// The update lock serializes use of this one reserved path.
+const PART: &str = "install.zip.part";
+
+fn package_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(PART)
+        .rand_bytes(0)
+        .tempfile_in(dir)
+}
+
+fn clear_interrupted_download(dir: &Path) -> io::Result<()> {
+    // A killed worker cannot run NamedTempFile's destructor. Reclaim its
+    // partial download before checking the space available for another try.
+    match fs::remove_file(dir.join(PART)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 async fn fetch(
     client: &Client,
     url: &str,
     r: &Release,
     dir: &Path,
     progress: &mut DownloadProgress,
-) -> Result<File> {
+) -> Result<tempfile::NamedTempFile> {
     let mut res = client
         .get(url)
         .timeout(Duration::from_secs(240))
@@ -254,7 +275,7 @@ async fn fetch(
     if res.content_length().is_some_and(|n| n != r.bytes) {
         return Err("invalid".into());
     }
-    let mut file = tempfile::tempfile_in(dir)?;
+    let mut file = package_file(dir)?;
     let mut digest = Sha256::new();
     let mut bytes = 0;
     while let Some(chunk) = res.chunk().await.map_err(|_| "network")? {
@@ -278,7 +299,8 @@ async fn download(
     custom: Option<&str>,
     dir: &Path,
     route: &str,
-) -> Result<(File, &'static str)> {
+) -> Result<(tempfile::NamedTempFile, &'static str)> {
+    clear_interrupted_download(dir)?;
     space(dir, r.bytes)?;
     let mut progress = DownloadProgress::new(true);
     let client = client(true)?;
@@ -347,7 +369,7 @@ fn component(path: &str) -> bool {
         })
 }
 
-fn unpack(file: File, stage: &Path, expected: &str) -> Result<Vec<u8>> {
+fn unpack(file: &mut File, stage: &Path, expected: &str) -> Result<Vec<u8>> {
     let mut zip = zip::ZipArchive::new(file)?;
     if zip.len() > 1024 {
         return Err("invalid".into());
@@ -466,11 +488,17 @@ fn unpack(file: File, stage: &Path, expected: &str) -> Result<Vec<u8>> {
     Ok(checks)
 }
 
-fn publish(dir: &Path, private: &Path, current: &[u8], file: File, expected: &str) -> Result<()> {
+fn publish(
+    dir: &Path,
+    private: &Path,
+    current: &[u8],
+    mut file: tempfile::NamedTempFile,
+    expected: &str,
+) -> Result<()> {
     let stage = dir.join("ready");
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
-        let checks = unpack(file, &stage, expected)?;
+        let checks = unpack(file.as_file_mut(), &stage, expected)?;
         // The receipt is kept outside USB storage. Bind it to this exact old
         // version so a later manual installation supersedes a pending update.
         let mut receipt = tempfile::NamedTempFile::new_in(private)?;
@@ -665,6 +693,31 @@ mod tests {
     }
 
     #[test]
+    fn download_stays_named_and_cleans_up_on_failure_or_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join(PART);
+        let other = dir.join("unrelated");
+        fs::write(&other, b"preserve").unwrap();
+        fs::write(&path, b"interrupted").unwrap();
+        clear_interrupted_download(dir).unwrap();
+        clear_interrupted_download(dir).unwrap();
+        let mut file = package_file(dir).unwrap();
+        assert!(path.is_file());
+        file.write_all(b"partial").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"partial");
+        assert!(package_file(dir).is_err());
+        drop(file);
+        assert!(!path.exists());
+        let bad = package_file(dir).unwrap();
+        assert!(publish(dir, dir, b"0.7.3\n", bad, "0.7.4").is_err());
+        for name in [PART, "ready", "update.ready"] {
+            assert!(!dir.join(name).exists());
+        }
+        assert_eq!(fs::read(other).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn check_actual_signed_release_if_supplied() {
         let Some(folder) = std::env::var_os("KL_TEST_SIGNED_RELEASE") else {
             return;
@@ -672,12 +725,17 @@ mod tests {
         let folder = Path::new(&folder);
         let feed = fs::read(folder.join("kindle-legado-update.json")).unwrap();
         let release = Release::signed(&feed, KEY).unwrap();
-        let mut file = File::open(folder.join(release.filename())).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut src = File::open(folder.join(release.filename())).unwrap();
+        let mut file = package_file(tmp.path()).unwrap();
+        assert_eq!(io::copy(&mut src, &mut file).unwrap(), release.bytes);
+        assert!(file.path().is_file());
+        io::Seek::rewind(&mut file).unwrap();
         let mut hash = Sha256::new();
         assert_eq!(io::copy(&mut file, &mut hash).unwrap(), release.bytes);
         assert_eq!(hex::encode(hash.finalize()), release.sha256);
-        let tmp = tempfile::tempdir().unwrap();
         publish(tmp.path(), tmp.path(), b"0.0.1\n", file, &release.version).unwrap();
+        assert!(!tmp.path().join(PART).exists());
         assert!(tmp.path().join("update.ready").is_file());
         assert!(!tmp.path().join("ready/inbox").exists());
         assert!(!tmp.path().join("ready/fonts").exists());
