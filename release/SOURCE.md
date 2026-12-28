@@ -9,8 +9,8 @@
 ```sh
 rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-musleabihf
 build=$(bash scripts/build-test-artifacts.sh HEAD | tail -n 1)
-python3 scripts/package-test.py --build "$build" --version 0.7.2-test.1
-python3 scripts/package-test.py --verify dist/0.7.2-test.1/kindle-legado-0.7.2-test.1-install.zip
+python3 scripts/package-test.py --build "$build" --version 0.7.3-test.1
+python3 scripts/package-test.py --verify dist/0.7.3-test.1/kindle-legado-0.7.3-test.1-install.zip
 ```
 
 ## 源码包目录

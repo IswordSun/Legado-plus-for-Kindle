@@ -4,25 +4,32 @@
 
 「开源阅读plus」适用于已越狱的 Kindle。你可以读本地书、追连载，也可以通过 WebDAV 在多台 Kindle 之间同步书架、阅读进度、书签和笔记。
 
-**[下载 v0.7.2 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.2/kindle-legado-0.7.2-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.2.md)
+**[下载 v0.7.3 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.3/kindle-legado-0.7.3-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.3.md)
 
-当前发布的 v0.7.2 仍显示原名「开源阅读」。新版沿用 `kindle-legado` 目录和现有 WebDAV 路径。
+v0.7.3 起，应用更名为「开源阅读plus」。保留原来的 `kindle-legado` 目录和 WebDAV 路径即可继续阅读。
 
 - **首次安装**　请先安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
-- **从旧版升级**　v0.7.1 及更早版本需先备份，再[手动升级](release/INSTALL.md#升级与回退)一次。之后可通过「设置 → [在线升级](release/ONLINE-UPDATE.md)」获取新版本。
+- **从 v0.7.2 升级**　连上 Wi-Fi，打开「设置 → [在线升级](release/ONLINE-UPDATE.md)」。如果检查失败，可[手动升级](release/INSTALL.md#升级与回退)。在线升级后，系统书库和 KUAL 仍会显示旧名称，原入口可以继续使用。
+- **从 v0.7.1 及更早版本升级**　请先备份，再按安装指南手动升级。
 
 ## 阅读与追更
 
 - **本地阅读**　通过 USB 或 Wi-Fi 传入 TXT、EPUB、MOBI、AZW3、PDF、CBZ 等[本地文件](release/INSTALL.md#本地书格式与大小)。长按正文选中文字，可以划线、写笔记、查词或搜索全书。
 - **连载追更**　自行导入 Legado 3.0 书源后即可搜书。书架显示未读新章数，在目录点「只看新章 → 下载新章」，就能一次下载分散在各卷的更新。
-- **图文阅读**　插图随正文一起排版。图书详情会显示从当前章起能连续离线读多少章，还能按需下载正文、补齐插图。
-- **快捷面板**　从书库顶部下拉或轻点状态栏，即可选择 Wi-Fi、切换蓝牙或调节亮度。可用控件随机型而异。
+- **书源登录**　导入可信书源后，在「搜书」的书源列表点「登录」。支持的站点可用表单、扫码或授权码登录，具体方式见[书源登录说明](release/SOURCE-COMPATIBILITY.md#在-kindle-上登录书源)。
+- **跨设备续读**　在一台 Kindle 上换源后，通过 WebDAV 同步，另一台装有相同书源的 Kindle 可以接着读选定的版本。
+- **图文阅读**　EPUB 正文中的 SVG 插图可以随文字排版。图书详情会显示从当前章起能连续离线读多少章，还能按需下载正文、补齐插图。
+- **快捷面板**　从书库顶部下拉或轻点状态栏，即可选择 Wi-Fi、切换蓝牙或调节亮度。选择 Wi-Fi 后，面板会自动刷新连接结果。可用控件随机型而异。
 
 Legado plus for Kindle **不内置或提供书源**。阅读本地书无需导入书源。
 
 ## 界面预览
 
 点击图片可查看原图。
+
+| 书源登录 | Wi-Fi 连接确认 | 在线升级 |
+| :---: | :---: | :---: |
+| [<img src="docs/screenshots/login.png" width="320" alt="书源登录">](docs/screenshots/login.png) | [<img src="docs/screenshots/wifi.png" width="320" alt="Wi-Fi 连接确认">](docs/screenshots/wifi.png) | [<img src="docs/screenshots/upgrade.png" width="320" alt="在线升级">](docs/screenshots/upgrade.png) |
 
 | 书架分组 | 真机阅读 | 快捷面板 |
 | :---: | :---: | :---: |
@@ -41,7 +48,7 @@ Legado plus for Kindle **不内置或提供书源**。阅读本地书无需导�
 
 </details>
 
-《红楼梦》正文截自 Kindle Voyage 真机，段评截自 Paperwhite 2 固件模拟器，其余七张截自运行 v0.7.2 的 Paperwhite 6 固件模拟器。示例书籍、评论和阅读记录仅用于界面演示。
+首行三张为 v0.7.3 在电脑上用演示数据渲染的应用界面。其余截图中，《红楼梦》正文截自 Kindle Voyage 真机，段评截自 Paperwhite 2 固件模拟器，其余七张截自运行 v0.7.2 的 Paperwhite 6 固件模拟器。示例书籍、评论和阅读记录仅用于界面演示。
 
 ## 参考文档
 
