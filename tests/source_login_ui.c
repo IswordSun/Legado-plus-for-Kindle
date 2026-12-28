@@ -1547,6 +1547,11 @@ static void phone_input_test(const char *name) {
     int review=getenv("KL_TEST_CANCEL_INPUT") || getenv("KL_TEST_INPUT_REVIEW");
     /* Existing accounts must still require confirmation before replacement. */
     if (review) d->signed_in=1;
+    if (getenv("KL_TEST_READ_SCRIPT")) {
+        /* A nested request cannot expire the account on its own. */
+        assert(reading_login && d->signed_in);
+        review=1;
+    }
     assert(!run_action(d,d->phone_input) && d->portal.input);
     int64_t until=login_ms()+150000;
     while (!*d->portal.pairing) phone_reading_tick(d,until);
@@ -1601,7 +1606,7 @@ static void phone_input_test(const char *name) {
     assert(!*form.account->value && !*form.password->value && !*d->portal.pairing);
     assert(!strcmp(d->portal.password,"only-local"));
     save_screen("input-review.pgm");
-    /* Wait for the host to stop the phone and verify we are signed out. */
+    /* The host checks that the old login state survives until approval. */
     while (access("phone-stopped",F_OK)) {
         assert(login_ms()<until);
         poll(NULL,0,100);
@@ -1613,6 +1618,11 @@ static void phone_input_test(const char *name) {
         assert(run_action(d,d->approve)==KL_LOGIN_SUCCESS);
         assert(!*d->portal.password && !*d->portal.account && !*form.password->value);
         assert(kl_login_phone_source(d) && !strcmp(kl_login_phone_source(d),name));
+        if (reading_login) {
+            resume_after_phone_login(KL_LOGIN_SUCCESS);
+            puts("one-time phone input passed");
+            return;
+        }
         check_phone_search(&d,&screen,app.reader.chrome,name);
     }
     kl_login_close(&d);

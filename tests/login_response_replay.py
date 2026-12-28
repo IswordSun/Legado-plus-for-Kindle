@@ -84,6 +84,72 @@ CHECK = """
 """
 
 
+def verify_denied_requests(command, server, origin):
+    spec = make_sources(origin)[1]
+    spec.update(loginUi=[dict(name='登录', type='button', action='login()')],
+                loginUrl='@js:function login() { return false; }')
+    source, = request(command, 'import', sources=spec)['result']['files']
+    fields = dict(source=source, url=origin + '/read', refresh=True)
+    denial = dict(code='401', msg='private rejection', data=[])
+    server.pages['/read'] = 200, denial
+    reply = request(command, 'content', **fields)
+    assert reply.get('errorCode') == 'SOURCE_LOGIN_REQUIRED' and reply['offerLogin'], reply
+    assert 'private rejection' not in str(reply)
+
+    # Neither a chapter containing the text nor an ambiguous code is an auth signal.
+    server.pages['/read'] = 200, dict(denial, body='请重新登录的故事。')
+    assert request(command, 'content', **fields)['result']['body'] == '请重新登录的故事。'
+    for data in (dict(denial, data=['第一章']), dict(code=401), dict(denial, code=403),
+                 dict(denial, msg='x' * 8193), dict(denial, items=['第一章'])):
+        server.pages['/read'] = 200, data
+        assert request(command, 'content', **fields).get('errorCode') != 'SOURCE_LOGIN_REQUIRED'
+
+    spec['ruleContent']['content'] = """@js:(function() {
+        var page = JSON.parse(result);
+        var more = JSON.parse(java.ajax(baseUrl.replace('/read', '/extra')));
+        return more.body || page.body || '';
+    })()"""
+    request(command, 'import', sources=spec)
+    for status in (401, 200):
+        server.pages['/extra'] = status, denial
+        server.pages['/read'] = 200, dict(body='可用的正文。')
+        before = len(server.calls)
+        assert request(command, 'content', **fields)['result']['body'] == '可用的正文。'
+        assert [r[0] for r in server.calls[before:]] == ['/read', '/extra']
+        server.pages['/read'] = 200, {}
+        reply = request(command, 'content', **fields)
+        assert reply.get('errorCode') == 'SOURCE_LOGIN_REQUIRED' and reply['offerLogin'], reply
+        assert 'private rejection' not in str(reply)
+        cached = request(command, 'content', source=source, url=fields['url'], cached_read=True)
+        assert cached['result']['body'] == '可用的正文。', cached
+        server.pages['/extra'] = 200, dict(body='重试成功。')
+        assert request(command, 'content', **fields)['result']['body'] == '重试成功。'
+    spec['ruleContent']['content'] = "@js:java.ajax(baseUrl.replace('/read', '/extra'))"
+    request(command, 'import', sources=spec)
+    for status, data in ((401, {'message': 'private rejection'}), (200, denial)):
+        server.pages['/extra'] = status, data
+        reply = request(command, 'content', **fields)
+        assert reply.get('errorCode') == 'SOURCE_LOGIN_REQUIRED' and reply['offerLogin'], reply
+        assert 'private rejection' not in str(reply)
+        cached = request(command, 'content', source=source, url=fields['url'], cached_read=True)
+        assert cached['result']['body'] == '重试成功。', cached
+    spec['ruleContent']['content'] = """@js:(function() {
+        var first = java.connect(baseUrl.replace('/read', '/extra'));
+        if (first.code() === 401) return JSON.parse(java.ajax(baseUrl.replace('/read', '/retry2'))).body;
+        return '';
+    })()"""
+    request(command, 'import', sources=spec)
+    server.pages['/extra'] = 401, denial
+    server.pages['/retry2'] = 200, dict(body='脚本已自行重试。')
+    assert request(command, 'content', **fields)['result']['body'] == '脚本已自行重试。'
+    spec.pop('loginUi')
+    spec.pop('loginUrl')
+    request(command, 'import', sources=spec)
+    server.pages['/extra'] = 200, denial
+    assert request(command, 'content', **fields).get('errorCode') != 'SOURCE_LOGIN_REQUIRED'
+    print('Scoped login errors, optional requests, ambiguous JSON, cached chapter and retry passed')
+
+
 def verify_reader_login(command, server, origin):
     for kind in ('form', 'web', 'none'):
         spec = make_sources(origin)[1]
@@ -233,6 +299,8 @@ if __name__ == '__main__':
         os.environ['KL_SOURCE_CACHE'] = tmp + '/private'
         os.environ['KL_SOURCE_SESSION'] = tmp + '/session'
         command = [str(args.worker.resolve()), tmp]
+        with replay() as (server, origin):
+            verify_denied_requests([command[0], tmp+'/denial'], server, origin)
         with replay() as (server, origin):
             verify_reader_login([command[0], tmp+'/reader'],server,origin)
         with replay() as (server, origin):

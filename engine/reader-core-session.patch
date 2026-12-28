@@ -11515,3 +11515,226 @@
 +        java_obj.set("deviceID", Func::new(js_device_id))?;
          java_obj.set("__http", Func::new(script_http::request))?;
          java_obj.set("__httpLoader", Func::new(script_http::loader))?;
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -124,6 +124,7 @@
+     rate_limit: Option<SourceHttpRateLimited>,
+     verification: bool,
+     failure: Option<anyhow::Error>,
++    denied_bodies: Vec<String>,
+ }
+
+ pub(crate) fn with_js_http_backoff<T>(
+@@ -132,7 +133,7 @@
+     evaluate: impl FnOnce() -> T,
+ ) -> anyhow::Result<T> {
+     JS_HTTP_BACKOFF.with(|cell| {
+-        let previous = cell.replace(Some(JsHttpBackoff { path, session_cookies, rate_limit: None, verification: false, failure: None }));
++        let previous = cell.replace(Some(JsHttpBackoff { path, session_cookies, rate_limit: None, verification: false, failure: None, denied_bodies: Vec::new() }));
+         let value = evaluate();
+         if let Some(scope) = cell.replace(previous) {
+             if let Some(limit) = scope.rate_limit { return Err(limit.into()); }
+@@ -142,6 +143,17 @@
+         }
+         Ok(value)
+     })
++}
++
++pub(crate) fn js_login_denied() -> bool {
++    JS_HTTP_BACKOFF.with(|cell| cell.borrow().as_ref().is_some_and(|s| !s.denied_bodies.is_empty()))
++}
++
++// Compare only within a parse. Never retain or log an error page as text.
++pub(crate) fn js_denied_body(text: &str) -> bool {
++    JS_HTTP_BACKOFF.with(|cell| cell.borrow().as_ref().is_some_and(|s| {
++        s.denied_bodies.contains(&md5_hex(text.trim()))
++    }))
+ }
+
+ pub(crate) fn take_js_http_failure() -> Option<anyhow::Error> {
+@@ -582,6 +594,16 @@
+         let checked = result.as_ref().ok().filter(|r| (200..300).contains(&r.code));
+         source_login::phone::response(bound.as_ref().map(|a| a.site.as_str()), checked.is_some(),
+             checked.map_or("", |r| r.body.as_str()));
++    } else if let Some(reply) = result.as_ref().ok().filter(|_| page.is_none()).filter(|reply| {
++        reply.code == 401 || (reply.code == 200 && crate::kindle_source_session::login_error_body(&reply.body))
++    }) {
++        // java.ajax exposes only the body. Keep the status scoped to this
++        // parse so optional requests can still fall back to usable results.
++        JS_HTTP_BACKOFF.with(|cell| {
++            if let Some(scope) = cell.borrow_mut().as_mut() {
++                scope.denied_bodies.push(md5_hex(reply.body.trim()));
++            }
++        });
+     }
+     if let Some(limit) = result.as_ref().err()
+         .and_then(|error| error.downcast_ref::<SourceHttpRateLimited>())
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -275,11 +275,20 @@
+     }
+
+     fn checked_js<T>(&self, source: &BookSource, parse: impl FnOnce() -> T) -> Result<T, AppError> {
++        self.checked_output(source, parse, |_| true)
++    }
++
++    fn checked_output<T>(&self, source: &BookSource, parse: impl FnOnce() -> T,
++                         usable: impl FnOnce(&T) -> bool) -> Result<T, AppError> {
+         take_js_timeout();
+         take_js_webview_requirement();
+         crate::parser::js::set_reading_revision(source);
+         let evaluated = crate::parser::js::with_source_comment(source.book_source_comment.as_deref(), || {
+-            with_js_http_backoff(self.backoff_path(source), source.enabled_cookie_jar != Some(false), parse)
++            with_js_http_backoff(self.backoff_path(source), source.enabled_cookie_jar != Some(false), || {
++                let value = parse();
++                let denied = crate::parser::js::js_login_denied() && Self::can_login(source) && !usable(&value);
++                (value, denied)
++            })
+         });
+         let timed_out = take_js_timeout();
+         let needs_webview = take_js_webview_requirement();
+@@ -287,20 +296,27 @@
+             Err(error) => Err(AppError::Internal(error)),
+             Ok(_) if timed_out => Err(AppError::Internal(BookRuleJsTimeout.into())),
+             Ok(_) if needs_webview => Err(AppError::Internal(BookPageWebView.into())),
+-            Ok(value) => Ok(value),
++            Ok((_, true)) =>
++                Err(AppError::Internal(BookPageHttpStatus(401).into())),
++            Ok((value, _)) => Ok(value),
+         }
+     }
+
+     // Catalogs and chapters are committed to the offline cache. Optional
+     // lookups such as search probes can still use a scripted fallback.
+     fn checked_page_js<T>(&self, source: &BookSource, parse: impl FnOnce() -> T) -> Result<T, AppError> {
+-        self.checked_js(source, || {
++        self.checked_page_output(source, parse, |_| true)
++    }
++
++    fn checked_page_output<T>(&self, source: &BookSource, parse: impl FnOnce() -> T,
++                              usable: impl FnOnce(&T) -> bool) -> Result<T, AppError> {
++        self.checked_output(source, || {
+             let value = parse();
+             match crate::parser::js::take_js_http_failure() {
+                 Some(error) => Err(AppError::Internal(error)),
+                 None => Ok(value),
+             }
+-        })?
++        }, |result| result.as_ref().map_or(true, usable))?
+     }
+
+     async fn fetch_source_url(
+@@ -347,11 +363,11 @@
+         let Some(script) = source.login_check_js.as_deref().filter(|s| !s.trim().is_empty()) else {
+             let page = self.fetch_with_rate_policy(source, spec, same_origin).await?;
+             expire(&page.url, page.status);
+-            return Self::check_status(page);
++            return Self::check_status(source, page);
+         };
+         let res = self.fetch_with_rate_policy(source, spec.clone(), same_origin).await?;
+         if same_origin && (300..400).contains(&res.status) {
+-            return Self::check_status(res);
++            return Self::check_status(source, res);
+         }
+         let status = res.status;
+         let url = res.url.clone();
+@@ -370,12 +386,20 @@
+             BookPageHttpStatus(status).into()
+         }))?;
+         expire(&page.url, page.status);
+-        Self::check_status(page)
+-    }
+-
+-    fn check_status(res: FetchResponse) -> Result<FetchResponse, AppError> {
++        Self::check_status(source, page)
++    }
++
++    fn can_login(source: &BookSource) -> bool {
++        [source.login_ui.as_deref(), source.login_url.as_deref()].into_iter()
++            .flatten().any(|s| !s.trim().is_empty())
++    }
++
++    fn check_status(source: &BookSource, res: FetchResponse) -> Result<FetchResponse, AppError> {
+         if !res.is_successful {
+             return Err(AppError::Internal(BookPageHttpStatus(res.status).into()));
++        }
++        if res.status == 200 && Self::can_login(source) && crate::kindle_source_session::login_error_body(&res.body) {
++            return Err(AppError::Internal(BookPageHttpStatus(401).into()));
+         }
+         Ok(res)
+     }
+@@ -525,7 +549,8 @@
+         if RuleEngine::search_response_is_detail(source, &res.url) {
+             check_detail_webview(source)?;
+             let book = crate::parser::js::with_reading_context(Some(&res.url), None, None, Default::default(), async {
+-                self.checked_js(source, || self.parser.book_info(source, &res.body, &res.url, &res.url))
++                self.checked_output(source, || self.parser.book_info(source, &res.body, &res.url, &res.url),
++                    |book| !book.name.trim().is_empty() && !crate::parser::js::js_denied_body(&book.name))
+             }).await?;
+             let result = search_book_from_book(book.clone());
+             #[cfg(unix)]
+@@ -538,7 +563,8 @@
+             check_rule_webview(&[&rule.book_list, &rule.name, &rule.author, &rule.intro, &rule.kind,
+                 &rule.last_chapter, &rule.update_time, &rule.book_url, &rule.cover_url, &rule.word_count])?;
+         }
+-        let books = self.checked_js(source, || self.parser.search_page(source, &res.body, &res.url, false))??;
++        let books = self.checked_output(source, || self.parser.search_page(source, &res.body, &res.url, false),
++            |r| r.as_ref().is_ok_and(|books| !books.is_empty()))??;
+         tracing::info!("found {} books", books.len());
+         Ok((books, None))
+     }
+@@ -561,7 +587,8 @@
+             .await;
+
+         let res = self.fetch_checked(source, spec).await?;
+-        Ok(self.checked_js(source, || self.parser.search_page(source, &res.body, &res.url, true))??)
++        Ok(self.checked_output(source, || self.parser.search_page(source, &res.body, &res.url, true),
++            |r| r.as_ref().is_ok_and(|books| !books.is_empty()))??)
+     }
+
+     pub fn explore_kinds(&self, source: &BookSource) -> Result<Vec<ExploreKind>, AppError> {
+@@ -691,7 +718,8 @@
+             let res = self
+                 .fetch_source_url(user_ns, source, book_url, &source.book_source_url)
+                 .await?;
+-            let book = self.checked_js(source, || self.parser.book_info(source, &res.body, &res.url, book_url))?;
++            let book = self.checked_output(source, || self.parser.book_info(source, &res.body, &res.url, book_url),
++                |book| !book.name.trim().is_empty() && !crate::parser::js::js_denied_body(&book.name))?;
+             Ok((book, res))
+         }).await
+     }
+@@ -938,9 +966,9 @@
+             if !pages.accept_redirect(&url, &response.url) {
+                 continue;
+             }
+-            let (chapters, links) = self.checked_page_js(source, || {
++            let (chapters, links) = self.checked_page_output(source, || {
+                 self.parser.chapter_list_page(source, &response.body, &response.url, group_volumes)
+-            })??;
++            }, |r| r.as_ref().is_ok_and(|(chapters, _)| !chapters.is_empty()))??;
+             if chapters.is_empty() {
+                 return Err(AppError::BadRequest("empty chapter list page".into()));
+             }
+@@ -991,7 +1019,7 @@
+         } else {
+             self.fetch_with_rate(source, spec).await?
+         };
+-        let response = Self::check_status(response)?;
++        let response = Self::check_status(source, response)?;
+         let stored = if direct_url(&response.url).as_ref() == Some(&target) {
+             Validator::from_response(&response).map(|validator| (key, validator))
+         } else {
+@@ -1257,9 +1285,11 @@
+                     continue;
+                 }
+             }
+-            let (mut content, markup, images) = self.checked_page_js(source, || {
++            let (mut content, markup, images) = self.checked_page_output(source, || {
+                 self.parser.content_page(source, &response.body, &response.url, &url, crate::kindle_illustrations::MAX_PICTURES.saturating_sub(footnotes.images.len()))
+-            })?.map_err(AppError::Internal)?;
++            }, |r| r.as_ref().is_ok_and(|(text, _, images)| {
++                crate::kindle_illustrations::has_prose(text, images) && !crate::parser::js::js_denied_body(text)
++            }))?.map_err(AppError::Internal)?;
+             let links = self.checked_page_js(source, || {
+                 self.parser.next_content_urls(source, &response.body, &response.url, chapter_url, next_chapter)
+             })??;

@@ -649,6 +649,9 @@ KL_TEST_AGGREGATE_HTTP=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_r
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_INPUT_REJECT=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/platform-dl/pw2
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_AGGREGATE_EXPIRY=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_AGGREGATE_RELOGIN=1 KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=download KL_TEST_READ_SCRIPT=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker"
 KL_TEST_SOURCE_PICKER=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/source-picker/pw3
 KL_TEST_SEARCH_SCOPE=1 KL_TEST_SOURCE_PICKER=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/search-scope/pw3
 KL_TEST_PAGE_LOGIN=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/search-paging/pw3
@@ -672,6 +675,10 @@ KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=window python3 -B tests/phone_input_repl
 ```
 
 `KL_TEST_AGGREGATE_HTTP` 将本机书山聚合样本中的站点地址改为隔离模拟器的回环地址，保留样本自己的登录、动态请求头、搜书与取书脚本。测试站从第一次匿名搜索起核对设备标识，变更时返回 401。手机退出前不接受带登录信息的搜书或正文请求。在线回放核对两章正文及退出后拒绝访问，下载回放在关闭 HTTP 服务后重开两章。测试站使用虚构数据，不代表真实站点已经验证。
+
+`KL_TEST_AGGREGATE_EXPIRY` 在搜索、详情、目录和正文阶段分别拒绝一次请求，逐个验证 HTTP 401 和 HTTP 200 中的 JSON 401。检查原有离线正文、登录入口、恢复后刷新结果和请求次数。`KL_TEST_AGGREGATE_RELOGIN` 在手机登录前让搜索返回 JSON 401，验证原地登录、重搜和断网重开。
+
+`KL_TEST_READ_SCRIPT` 用另一个虚构书源让第二章脚本内的请求返回 JSON 401。此时本机仍有账号，手机只负责填表。先检查手机退出后原账号仍在，再在 Kindle 确认，核对续传、页码和离线正文。
 
 加上 `KL_TEST_MIXED_SITES=1` 后，测试站返回书名、作者相同的两个版本，第二条才是目标站点。核对两条最新章节和不同的详情链接。下载回放点击第二行，在线回放直接使用第二条搜索结果。测试站拒绝其他版本的详情、目录和正文请求。
 

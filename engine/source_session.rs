@@ -19,6 +19,33 @@ const REQUEST_COOKIE_LIMIT: usize = 16 * 1024;
 const SEARCH_DETAIL_LIMIT: usize = 64 * 1024;
 const SEARCH_DETAIL_TTL: u64 = 300;
 
+// Some sources return an authentication error with HTTP 200. Recognize
+// only a small, explicit error envelope, never a word in a chapter or a
+// status field alongside usable data. Do not store its message or expire
+// the session based on an application-level error.
+pub(crate) fn login_error_body(body: &str) -> bool {
+    use serde_json::Value;
+    if body.len() > 8192 || !body.trim_start().starts_with('{') {
+        return false;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str(body) else {
+        return false;
+    };
+    let Some(code) = obj.get("code") else { return false };
+    (code.as_u64() == Some(401) || code.as_str() == Some("401"))
+        && obj.keys().all(|k| matches!(k.as_str(), "code" | "message" | "msg" | "data" | "timestamp"))
+        && ["message", "msg"].iter().any(|key| {
+            obj.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        })
+        && match obj.get("data") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::Object(o)) => o.is_empty(),
+            _ => false,
+        }
+}
+
 #[path = "kindle_site_cookie.rs"]
 pub(crate) mod site_cookie;
 

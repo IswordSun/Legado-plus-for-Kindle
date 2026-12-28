@@ -34,10 +34,12 @@ SPECIAL_TITLE = '海岛&灯塔+信#2'
 class AggregateSite(Pages):
     token = base64.b64encode(b'fictional-aggregate-session').decode()
 
-    def reply(self, status, event, data=None):
+    def reply(self, status, event, data=None, *, denial=False):
         # Keep account details, headers and generated IDs out of logs.
         self.server.calls.append((event, status))
-        body = json.dumps(dict(code=0 if status == 200 else 1, data=data), ensure_ascii=False).encode()
+        payload = (dict(code=401, message='请重新登录 private-response-detail', data=None)
+                   if denial else dict(code=0 if status == 200 else 1, data=data))
+        body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -72,11 +74,13 @@ class AggregateSite(Pages):
         if device != self.server.device:
             return self.reply(401, 'device changed')
         if not self.headers.get('x-novel-token') and url.path == '/api/search':
-            return self.reply(401, 'anonymous')
+            return self.reply(self.server.anonymous_status, 'anonymous', denial=self.server.anonymous_status == 200)
         if self.headers.get_all('x-novel-token') != [self.token]:
             return self.reply(401, 'wrong account')
         if not getattr(self.server, 'phone_stopped', False):
             return self.reply(409, 'phone still running')
+        if url.path == getattr(self.server, 'blocked', None):
+            return self.reply(self.server.block_status, 'denied', denial=True)
         book = dict(source='番茄小说', title='海岛来信', author='测试作者', book_id='island',
                     latest_chapter_title='第2章 灯塔',
                     tab='novel', sing='synthetic', desc='灯塔上的来信', tags='故事')
@@ -111,12 +115,13 @@ class AggregateSite(Pages):
 def signed_out(worker, source, server):
     start = len(server.calls)
     result = request(worker, 'search', source=source, key='海岛', page=1)
-    check(result.get('errorCode') == 'SOURCE_LOGIN_REQUIRED' and server.calls[start:] == [('anonymous', 401)],
+    check(result.get('errorCode') == 'SOURCE_LOGIN_REQUIRED'
+          and server.calls[start:] == [('anonymous', server.anonymous_status)],
           f'expected unauthenticated search, got {result.get("errorCode")} {server.calls[start:]}')
 
 
 def verify_requests(server, retry):
-    expected = [('anonymous', 401)] * (2 if retry else 1)
+    expected = [('anonymous', server.anonymous_status)] * (2 if retry else 1)
     expected.extend((event, 200) for event in ('login', 'search', 'detail', 'catalog', 'chapter1', 'chapter2'))
     check(server.calls == expected, f'unexpected aggregate requests: {server.calls}')
     print('Aggregate HTTP: same device on anonymous search, authenticated search, detail, TOC and both chapters')
@@ -127,3 +132,38 @@ def verify_title(worker, source, server):
     books = run(worker, 'search', source=source, key=SPECIAL_TITLE, page=2)
     check(len(books) == 1 and server.calls[start:] == [('page2', 200)], 'changed query or lost pagination')
     print('Aggregate HTTP: literal ampersand, plus and hash with page 2 passed')
+
+
+def verify_expiry(worker, source, server, saved):
+    url, toc, chapters, _ = saved
+    content = dict(source=source, url=chapters[0]['url'], book_url=url, toc_url=toc,
+                   book_name='海岛来信', chapter_name=chapters[0]['name'])
+    stages = [
+        ('search', 'search_sources', dict(source=source, key='海岛', page=1)),
+        ('detail', 'detail', dict(source=source, url=url, from_search=True)),
+        ('catalog', 'toc', dict(source=source, url=toc, book_url=url, refresh=True)),
+        ('content', 'content', dict(content, refresh=True)),
+    ]
+    errors = []
+    for status in (401, 200):
+        for path, op, fields in stages:
+            server.block_status, server.blocked = status, '/api/' + path
+            start = len(server.calls)
+            reply = request(worker, op, **fields)
+            server.blocked = None
+            check(server.calls[start:] == [('denied', status)], 'expected one rejection at ' + path)
+            check('private-response-detail' not in str(reply), 'private error returned to UI')
+            if op == 'search_sources':
+                summary = reply.get('result', {})
+                ok = summary.get('loginRequired') == summary.get('failed') == 1 and not summary['books']
+            else:
+                ok = reply.get('errorCode') == 'SOURCE_LOGIN_REQUIRED' and reply.get('offerLogin')
+            print('HTTP', status, path, 'login' if ok else reply.get('errorCode', 'no login action'))
+            if not ok:
+                errors.append((status, path))
+        offline = run(worker, 'content', **content, offline_open=True)
+        check('海岛来信第1章。海风吹过灯塔。' in offline.get('body', ''), 'lost offline chapter')
+    check(not errors, f'missing login actions: {errors}')
+    restored = run(worker, 'content', **content, refresh=True)
+    check(restored['body'] == offline['body'], 'failed to resume')
+    print('Aggregate HTTP: denied responses preserved cached chapter and retry succeeded')

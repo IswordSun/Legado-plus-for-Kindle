@@ -191,6 +191,12 @@ class ExpiringSite(BookSite):
             if stage == 'refresh' and reader == 'demo':
                 body.append('本章已修订。')
             self.answer(200, dict(body='\n'.join(body)))
+        elif self.server.script_chapter and self.path == '/json/part2':
+            self.answer(200, dict(fetch=True))
+        elif self.server.script_chapter and self.path == '/json/fulltext':
+            if reader != 'demo':
+                return self.answer(200, dict(code=401, msg='请登录', data=None))
+            self.answer(200, dict(body='临海第二章。'))
         elif self.path == '/json/part2' and reader == 'demo':
             self.answer(200, dict(body='临海第二章。'))
         else:
@@ -344,8 +350,13 @@ def check_renewal(worker, server, origin, source, reader_login):
         print('Reader',stage,'401, cancel, phone stopped, single retry, saved location and offline read passed')
         return
     calls = [call for call in server.calls if call[0] != '/json/toc']
-    check(calls == [('/json/part1','previous',200), ('/json/part2','previous',401),
-                    ('/json/part2','demo',200)], 'unexpected chapter requests: '+repr(calls))
+    expected = [('/json/part1','previous',200)]
+    for who in ('previous', 'demo'):
+        if server.script_chapter:
+            expected.extend([('/json/part2', who, 200), ('/json/fulltext', who, 200)])
+        else:
+            expected.append(('/json/part2', who, 401 if who == 'previous' else 200))
+    check(calls == expected, 'unexpected chapter requests: '+repr(calls))
     if stage == 'window':
         catalog = run(worker,'toc',source=source,url=origin+'/json/toc',book_url=origin+'/json/book')
         check(len(catalog)==3, 'download window must be smaller than the book')
@@ -357,7 +368,8 @@ def check_renewal(worker, server, origin, source, reader_login):
     context = 'Last page and saved position preserved' if reader_login else 'Restored download queue'
     if stage in ('download','window'):
         context = 'Reader '+stage+' resumed in place'
-    print(context + ', 401 on chapter 2, cancel, phone login, only chapter 2 fetched again, offline 2/2 passed')
+    denial = 'nested JSON 401' if server.script_chapter else 'HTTP 401'
+    print(context + ', ' + denial + ' on chapter 2, cancel, phone login, only chapter 2 fetched again, offline 2/2 passed')
 
 
 def exercise(args):
@@ -365,6 +377,9 @@ def exercise(args):
     detail = os.getenv('KL_TEST_DETAIL_LOGIN') == '1'
     reader_login = os.getenv('KL_TEST_READ_LOGIN') == '1'
     read_stage = os.getenv('KL_TEST_READ_STAGE')
+    script_chapter = os.getenv('KL_TEST_READ_SCRIPT') == '1'
+    check(not script_chapter or (reader_login and read_stage in (None, 'download', 'window')),
+          'scripted chapter needs a reader retry at chapter 2')
     check(read_stage is None or (reader_login and read_stage in ('toc','first','update','refresh','download','window')),
           'invalid reader login stage')
     download_login = os.getenv('KL_TEST_DOWNLOAD_LOGIN') == '1'
@@ -378,10 +393,16 @@ def exercise(args):
     generic = renew or catalog or paged or os.getenv('KL_TEST_INPUT_GENERIC') == '1'
     cancel = os.getenv('KL_TEST_CANCEL_INPUT') == '1'
     review = cancel or os.getenv('KL_TEST_INPUT_REVIEW') == '1'
+    confirm = review or script_chapter
     reject = os.getenv('KL_TEST_INPUT_REJECT') == '1'
     download = paged or os.getenv('KL_TEST_PHONE_DOWNLOAD') == '1'
     network = os.getenv('KL_TEST_AGGREGATE_HTTP') == '1'
     mixed = os.getenv('KL_TEST_MIXED_SITES') == '1'
+    expiry = os.getenv('KL_TEST_AGGREGATE_EXPIRY') == '1'
+    relogin = os.getenv('KL_TEST_AGGREGATE_RELOGIN') == '1'
+    check(not relogin or (network and download and os.getenv('KL_TEST_SEARCH_LOGIN') == '1'),
+          'aggregate JSON login retry needs search and download')
+    check(not expiry or (network and not download and not reject), 'expiry needs online aggregate login')
     check(not mixed or (network and not reject), 'mixed sites require successful aggregate HTTP login')
     multi = os.getenv('KL_TEST_MULTI_LOGIN') == '1'
     many = os.getenv('KL_TEST_MULTI_MANY') == '1'
@@ -389,7 +410,7 @@ def exercise(args):
     check(not network or not (generic or detail or multi or review or challenge),
           'use a separate aggregate HTTP test')
     check(challenge in (None,'ok','wrong','cancel'), 'unsupported challenge mode')
-    check(not challenge or not (review or reject), 'interactive login needs a valid form')
+    check(not challenge or not (confirm or reject), 'interactive login needs a valid form')
     check(challenge not in ('wrong','cancel') or not (renew or detail or download or multi),
           'failed verification needs a separate form')
     check(not many or multi, 'multiple candidates require global search')
@@ -412,6 +433,7 @@ def exercise(args):
             guest(args.port, args.key, [(server.server_port,server.server_port)] if server else []) as (client,shell):
         if network:
             server.mixed_sites = mixed
+            server.anonymous_status = 200 if relogin else 401
         print(shell('uname -r; cat /etc/prettyversion.txt').decode().strip(), flush=True)
         path = shell('umask 077; mktemp -d /dev/shm/kl-input-XXXXXX').decode().strip()
         check(re.fullmatch('/dev/shm/kl-input-[A-Za-z0-9]+',path), 'unexpected directory')
@@ -456,6 +478,13 @@ def exercise(args):
                                  searchUrl=extra['searchUrl'].replace('/json/',f'/blocked{i}/'))
                     sources.append(extra)
             if renew:
+                server.script_chapter = script_chapter
+                if script_chapter:
+                    sources[1]['ruleContent']['content'] = """@js:(function() {
+                        var page = JSON.parse(result);
+                        if (page.fetch) page = JSON.parse(java.ajax(baseUrl.replace('/part2', '/fulltext')));
+                        return page.body || '';
+                    })()"""
                 sources[1]['loginUrl'] = """@js:function login() {
                     if (result.get('口令') !== 'only-local') return false;
                     source.putLoginHeader({'X-Reader':result.get('邮箱')});
@@ -500,7 +529,8 @@ def exercise(args):
             flags = ' '.join(key+'=1' for key in ('KL_TEST_CANCEL_INPUT', 'KL_TEST_INPUT_REVIEW',
                              'KL_TEST_INPUT_REJECT', 'KL_TEST_PHONE_DOWNLOAD', 'KL_TEST_SEARCH_LOGIN','KL_TEST_PAGE_LOGIN',
                              'KL_TEST_SOURCE_PICKER','KL_TEST_SEARCH_SCOPE','KL_TEST_MIXED_SITES','KL_TEST_DOWNLOAD_LOGIN', 'KL_TEST_DETAIL_LOGIN', 'KL_TEST_READ_LOGIN',
-                             'KL_TEST_MULTI_LOGIN','KL_TEST_MULTI_MANY','KL_TEST_CATALOG_LOGIN','KL_TEST_CATALOG_SINGLE')
+                             'KL_TEST_MULTI_LOGIN','KL_TEST_MULTI_MANY','KL_TEST_CATALOG_LOGIN','KL_TEST_CATALOG_SINGLE',
+                             'KL_TEST_READ_SCRIPT')
                      if os.getenv(key) == '1' or (paged and key in ('KL_TEST_PHONE_DOWNLOAD','KL_TEST_SEARCH_LOGIN')))
             if challenge:
                 flags += ' KL_TEST_INPUT_CHALLENGE=' + challenge
@@ -518,12 +548,13 @@ def exercise(args):
             with ThreadPoolExecutor(1) as pool:
                 job = pool.submit(shell,command,timeout=180)
                 try:
-                    input_once(client,shell,path,job,args.evidence,generic,review,reject,challenge)
+                    input_once(client,shell,path,job,args.evidence,generic,confirm,reject,challenge)
                     if challenge:
                         wait_for(shell,path,job,'input-challenge.pgm')
-                    if review:
-                        check(run(worker,'source_login',source=primary,action='status')['status']=='signedOut',
-                              'filling a form must not sign in')
+                    if confirm:
+                        expected = 'signedIn' if script_chapter else 'signedOut'
+                        check(run(worker,'source_login',source=primary,action='status')['status']==expected,
+                              'filling a form must not change the current account')
                     if catalog:
                         check_before_catalog_login(server,single)
                         if not single:
@@ -532,7 +563,7 @@ def exercise(args):
                         server.phone_stopped = True
                     if review or download or renew or detail or multi or challenge or catalog:
                         shell(f'touch {path}/phone-stopped')
-                    marker = b'one-time phone input passed' if review else b'phone login result passed'
+                    marker = b'one-time phone input passed' if confirm else b'phone login result passed'
                     output = job.result()
                     check(marker in output, 'failed native confirmation')
                     if challenge:
@@ -579,7 +610,7 @@ def exercise(args):
                 return
             if network:
                 if not download:
-                    verify(worker, primary, key='海岛' if mixed else None, download=True, mixed=mixed)
+                    saved = verify(worker, primary, key='海岛' if mixed else None, download=True, mixed=mixed)
                 aggregate_http.verify_requests(server, os.getenv('KL_TEST_SEARCH_LOGIN') == '1')
                 if download:
                     server.shutdown()
@@ -587,6 +618,8 @@ def exercise(args):
                     check_download(worker, primary)
                 else:
                     aggregate_http.verify_title(worker, primary, server)
+                    if expiry:
+                        aggregate_http.verify_expiry(worker, primary, server, saved)
             elif catalog:
                 check_catalog(worker,server,books,single)
             elif paged:
