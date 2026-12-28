@@ -381,12 +381,26 @@ const char *kl_wifi_join(const kl_wifi_entry *entry, const char *password, int c
     snprintf(target,sizeof(target),"wifi:%s",entry->ssid);
     if (stop(ctx)) return NULL;
     int sent=!kl_core_lipc_service_set_string(KL_CORE_LIPC_CONNECTION_MANAGER,"ensureConnection",target);
-    long long until=now_ms()+12000;
-    for (int n=0;n<24 && now_ms()<until && !pause_job(500,stop,ctx);++n) {
+    /* Voyage can stay PENDING for 17 s while DHCP replaces the old lease.
+       Keep watching an unsettled link, without repeating either write. */
+    long long start=now_ms(), elapsed=0;
+    int pending=0;
+    while (start>=0 && elapsed<35000 && !pause_job(elapsed<12000 ? 500 : 1000,stop,ctx)) {
         char ssid[KL_SSID_SIZE], state[32];
-        if (!kl_core_lipc_service_get_string(KL_CORE_LIPC_WIFID,"cmState",state,sizeof(state)) &&
-            (!strcmp(state,"CONNECTED") || !strcmp(state,"CONNECTED_LOCAL")) &&
-            !kl_wifi_current(ssid,NULL,stop,ctx) && !strcmp(ssid,entry->ssid)) return NULL;
+        int known=!kl_core_lipc_service_get_string(KL_CORE_LIPC_WIFID,"cmState",state,sizeof(state));
+        int connected=known && (!strcmp(state,"CONNECTED") || !strcmp(state,"CONNECTED_LOCAL"));
+        int named=connected && !kl_wifi_current(ssid,NULL,stop,ctx);
+        elapsed=now_ms()-start;
+        if (elapsed<0 || stop(ctx)) break;
+        if (named && !strcmp(ssid,entry->ssid)) {
+            printf("library wifi join result=connected elapsed_ms=%lld\n",elapsed);
+            return NULL;
+        }
+        if (known) pending=!strcmp(state,"PENDING") || !strcmp(state,"CONNECTING") || (connected && !named);
+        if (elapsed>=12000 && !pending && known) break;
     }
+    if (stop(ctx)) return NULL;
+    printf("library wifi join result=unconfirmed sent=%d pending=%d elapsed_ms=%lld\n",sent,pending,elapsed);
+    if (pending) return "连接超时，尚未确认";
     return sent ? "未连上，请检查密码或信号" : "系统未确认连接请求";
 }

@@ -57,16 +57,24 @@ static void set_switch(job *j) {
     }
 }
 
-static void sample(job *j) {
+static void sample_network(job *j) {
     kl_shelf_snapshot *s = &j->result;
-    *s = unknown();
-    int radio = radio_enabled(), v;
+    int radio = radio_enabled();
+    s->ssid[0] = 0;
+    s->status.wifi = s->flight = -1;
     if (radio >= 0) s->flight = !radio;
     kl_core_wifi wifi;
     if (radio == 0) s->status.wifi = KL_CORE_WIFI_OFF;
     else if (radio == 1 && !canceled(j) && !kl_core_wifi_read(&wifi)) s->status.wifi = wifi.status;
     if (j->panel && !canceled(j) && s->status.wifi == KL_CORE_WIFI_CONNECTED)
         kl_wifi_current(s->ssid, j->networks, canceled, j);
+}
+
+static void sample(job *j) {
+    kl_shelf_snapshot *s = &j->result;
+    *s = unknown();
+    sample_network(j);
+    int v;
     if (!canceled(j) && !kl_core_bluetooth_read(&v)) s->status.bluetooth = v;
     if (!canceled(j) && !kl_core_lipc_get_int("battLevel", &v) && v <= 100) s->status.battery = v;
     if (!canceled(j) && !kl_core_lipc_get_int("isCharging", &v) && v <= 1) s->status.charging = v;
@@ -81,7 +89,9 @@ static int state(const kl_shelf_snapshot *s, enum control action) {
 static void *perform(void *context) {
     job *j = context;
     kl_core_lipc_cancel_on_thread(canceled, j);
-    if (j->action == LIGHT) {
+    if (j->action == PERIODIC && j->target) {
+        sample_network(j);
+    } else if (j->action == LIGHT) {
         if (kl_core_frontlight_set(&j->result.light, j->target) || j->result.light.level != j->target) {
             j->notice = "亮度未确认";
             if (kl_core_frontlight_read(&j->result.light)) j->result.light.max = 0;
@@ -175,29 +185,40 @@ static void finish(kl_shelf_controls *c, int cancel) {
         if (!periodic || network_changed || c->current.flight != j->result.flight ||
             c->current.light.level != j->result.light.level || c->current.light.max != j->result.light.max ||
             !kl_core_device_status_equal(&c->current.status, &j->result.status)) c->dirty = 1;
+        if (j->result.status.wifi != KL_CORE_WIFI_CONNECTING) c->wifi_checks = 0;
+        else if (!periodic || c->current.status.wifi != KL_CORE_WIFI_CONNECTING) {
+            c->wifi_checks = 15;
+            c->next_wifi_check = time(NULL) + 2;
+        }
         c->current = j->result;
         if (c->current.status.bluetooth >= 0) c->has_bluetooth = 1;
         if (!periodic) c->notice = j->notice;
         kl_wifi_picker *p = c->picker;
-        if (p && periodic && network_changed) p->list.current_row = 0;
-        if (p && !periodic) {
+        if (p) {
             if (j->networks || j->action == WIFI) {
                 p->list = j->networks ? *j->networks : (kl_wifi_list){0};
                 p->page = p->retry = 0;
             }
-            if (j->action == JOIN) {
-                /* The scan's CURRENT marker belongs to the previous network. */
+            if (j->action == JOIN || (periodic && network_changed))
                 p->list.current_row = 0;
-                if (!strcmp(j->entry.ssid, c->current.ssid)) {
-                    p->list.items[p->selected].saved = 1;
+            /* A timed-out join can still complete. Only dismiss feedback for
+               that exact network, never a subsequent password editor hint. */
+            int row = j->action == JOIN ? p->selected + 1 : periodic ? p->retry : 0;
+            if (row) {
+                kl_wifi_entry *entry = &p->list.items[row-1];
+                if (!strcmp(entry->ssid, c->current.ssid)) {
+                    entry->saved = 1;
                     p->retry = 0;
+                    if (periodic && p->notice == c->notice) p->notice = NULL;
                     c->notice = NULL;
-                } else {
-                    p->retry = p->selected + 1;
-                    if (!c->notice) c->notice = "连接未确认，请刷新";
+                    c->dirty = 1;
+                    if (periodic) printf("library wifi join result=connected-late\n");
+                } else if (!periodic) {
+                    p->retry = row;
+                    if (!c->notice) c->notice = "连接尚未确认";
                 }
             }
-            p->notice = c->notice;
+            if (!periodic) p->notice = c->notice;
         }
     }
     free(j->networks);
@@ -244,9 +265,17 @@ void kl_shelf_controls_visible(kl_shelf_controls *c, int visible) {
 /* Called only by the awake loop. Drawing a page can update the clock before
    this tick, so keep the last sample independent of the displayed minute. */
 void kl_shelf_controls_tick(kl_shelf_controls *c, time_t now) {
-    if (!c->visible || c->job || now < 0 || c->sample_minute == now/60) return;
-    c->sample_minute = now/60;
-    start(c, PERIODIC, 0);
+    if (!c->visible || c->job || now < 0) return;
+    if (c->sample_minute != now/60) {
+        c->sample_minute = now/60;
+        start(c, PERIODIC, 0);
+    } else if (c->open && c->wifi_checks && now >= c->next_wifi_check) {
+        /* Back stops the join worker, but wifid may still be acquiring a
+           lease. Only re-read Wi-Fi while the panel is visible. */
+        --c->wifi_checks;
+        c->next_wifi_check = now + 2;
+        start(c, PERIODIC, 1);
+    }
 }
 
 void kl_shelf_controls_poll(kl_shelf_controls *c) {
@@ -517,9 +546,10 @@ int kl_shelf_controls_draw(kl_shelf_controls *c, painter *p, time_t now) {
         icon(p, FLIGHT, w-inset-used+kl_core_ui_unit(w,27), bar/2, kl_core_ui_unit(w,34), 0);
     if (!c->open) chevron(p, bar/2, 1);
     else if (c->picker) {
-        const char *busy = !c->job || c->job->action == PERIODIC ? NULL : c->job->action == JOIN ? "正在连接…" :
+        const char *busy = !c->job || c->job->action == PERIODIC ? NULL : c->job->action == JOIN ? "正在等待系统确认…" :
             c->job->action == SCAN ? "正在扫描…" : "正在切换…";
-        if (kl_picker_draw(c->picker,p,bar,c->current.ssid,state(&c->current,WIFI)==1,busy)) return -1;
+        const char *joining = c->job && c->job->action == JOIN ? c->job->entry.ssid : NULL;
+        if (kl_picker_draw(c->picker,p,bar,c->current.ssid,state(&c->current,WIFI)==1,busy,joining)) return -1;
     } else if (draw_panel(c,p)) return -1;
     c->minute = now/60;
     c->dirty = 0;

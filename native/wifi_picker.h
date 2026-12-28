@@ -16,7 +16,8 @@ typedef struct kl_wifi_picker {
 } kl_wifi_picker;
 
 void kl_picker_reset(kl_wifi_picker *p);
-int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid, int on, const char *busy);
+int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid, int on,
+                   const char *busy, const char *joining);
 enum kl_picker_action kl_picker_tap(kl_wifi_picker *p, int w, int bar, int x, int y,
                                     const char *ssid, int on, int busy);
 #endif

@@ -9,7 +9,8 @@
 #include <unistd.h>
 
 static void wait_for_result(kl_shelf_controls *c) {
-    for (int i = 0; c->job && i < 800; ++i) {
+    int limit = access("delayed",F_OK) && access("ignore_join",F_OK) ? 800 : 2600;
+    for (int i = 0; c->job && i < limit; ++i) {
         nanosleep(&(struct timespec){.tv_nsec=10000000}, NULL);
         kl_shelf_controls_poll(c);
     }
@@ -57,7 +58,7 @@ static void render(kl_shelf_controls *c, kl_core_font *font, int w, int h) {
 
 static void check_connect(kl_wifi_picker *picker, kl_core_font *font, kl_core_ui_box key, int enabled) {
     painter screen={malloc(1072*1448),1072,1448,1072,font};
-    assert(screen.c && !kl_picker_draw(picker,&screen,64,"",1,NULL));
+    assert(screen.c && !kl_picker_draw(picker,&screen,64,"",1,NULL,NULL));
     int x=key.x+24, y=key.y+key.h/2;
     assert(screen.c[y*screen.s+x]==(enabled ? 24 : 189));
     assert(kl_picker_tap(picker,1072,64,x,y,"",1,0)==(enabled ? PICK_CREATE : PICK_NONE));
@@ -124,6 +125,55 @@ static void open_picker(kl_shelf_controls *c, kl_core_font *font) {
     int x=button.x+button.w/2, y=button.y+button.h/2;
     touch(c,x,y,x,y);
     assert(c->picker);
+}
+
+static void set_network(const char *ssid) {
+    FILE *f=fopen("current","w");
+    assert(f && fprintf(f,"%s\n",ssid)>0 && !fclose(f));
+}
+
+static void check_join_feedback(kl_shelf_controls *c, kl_core_font *font) {
+    /* Still connected to Guest: an accepted request alone is not success. */
+    write_value("ignore_join",1);
+    touch(c,350,440,350,440);
+    assert(!strcmp(c->current.ssid,"Guest") && c->picker->retry==1 && c->picker->notice);
+    off_t writes=size("writes");
+    set_network("Saved");
+    kl_shelf_controls_tick(c,(c->sample_minute+1)*60);
+    wait_for_result(c);
+    assert(c->picker->retry==1 && c->picker->notice && !strcmp(c->current.ssid,"Saved"));
+    set_network("Test AP");
+    kl_shelf_controls_tick(c,(c->sample_minute+1)*60);
+    wait_for_result(c);
+    assert(c->dirty && !c->notice && !c->picker->notice && !c->picker->retry);
+    assert(!strcmp(c->current.ssid,"Test AP") && size("writes")==writes);
+
+    /* Returning to the panel cancels the worker, not wifid. Verify that
+       the panel catches up without another scan, join or minute change. */
+    write_value("pending",1);
+    assert(kl_shelf_controls_touch(c,1072,350,660,350,660) && c->job);
+    for (int i=0; i<150 && size("writes")==writes; ++i)
+        nanosleep(&(struct timespec){.tv_nsec=10000000},NULL);
+    assert(size("writes")>writes);
+    render(c,font,600,800);
+    render(c,font,1072,1448);
+    touch(c,100,112,100,112);
+    assert(!c->picker && c->open && c->current.status.wifi==KL_CORE_WIFI_CONNECTING);
+    writes=size("writes");
+    set_network("Guest");
+    unlink("pending");
+    unlink("ignore_join");
+    time_t due=c->sample_minute*60+10;
+    c->next_wifi_check=due;
+    kl_shelf_controls_tick(c,due-1);
+    assert(!c->job);
+    kl_shelf_controls_tick(c,due);
+    wait_for_result(c);
+    assert(!strcmp(c->current.ssid,"Guest") && !c->wifi_checks && size("writes")==writes);
+    kl_shelf_controls_tick(c,due+2);
+    assert(!c->job);
+    open_picker(c,font);
+    render(c,font,1072,1448);
 }
 
 static void check_panel_layout(kl_shelf_controls c, kl_core_font *font) {
@@ -326,11 +376,20 @@ int main(int argc, char **argv) {
     check_connect(c.picker,font,keys.submit,0);
     touch(&c,x,y,x,y);
     assert(!strcmp(c.picker->password,"qqqqqqqq") && !*c.picker->keys.text);
+    /* Voyage 5.13.6 took 17 s from createProfile to cmStateChange.
+       No refresh tap or second connection request should be necessary. */
+    write_value("delayed",1);
+    write_value("local_only",1);
     touch(&c,sx,sy,sx,sy);
     assert(!c.picker->editing && !*c.picker->password && !c.picker->show_password &&
            !strcmp(c.current.ssid,"手机热点"));
+    assert(!c.notice && !c.picker->notice && !c.picker->retry && c.picker->list.items[1].saved);
+    assert(c.dirty && c.current.status.wifi==KL_CORE_WIFI_CONNECTED);
+    unlink("delayed");
+    unlink("local_only");
     touch(&c,350,550,350,550);
     assert(!strcmp(c.current.ssid,"Guest"));
+    check_join_feedback(&c,font);
     write_value("use_wpa",1);
     touch(&c,920,110,920,110);
     assert(c.picker->list.count==6 && c.picker->list.items[0].saved &&

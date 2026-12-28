@@ -12,7 +12,10 @@ case "$1:$2" in
   com.lab126.btfd:isAudibleAvailable) echo 1;;
   com.lab126.powerd:flMaxIntensity) echo 24;;
   com.lab126.wifid:scanState) echo idle;;
-  com.lab126.wifid:cmState) echo CONNECTED;;
+  com.lab126.wifid:cmState)
+    if test -f pending; then echo PENDING
+    elif test -f local_only; then echo CONNECTED_LOCAL
+    else echo CONNECTED; fi;;
   *) exit 1;;
 esac
 GET
@@ -22,7 +25,14 @@ echo "$@" >> writes
 test ! -f ignore || exit 0
 case "$1:$2:$3" in
   -s:com.lab126.wifid:scan) test -z "$4" && echo scan >> scans;;
-  -s:com.lab126.cmd:ensureConnection) echo "${4#wifi:}" > current;;
+  -s:com.lab126.cmd:ensureConnection)
+    test ! -e ignore_join || exit 0
+    if test -e delayed; then
+      touch pending
+      (sleep 17 && echo "${4#wifi:}" > current && rm pending) </dev/null >/dev/null 2>&1 &
+    else
+      echo "${4#wifi:}" > current
+    fi;;
   -i:com.lab126.wifid:enable)
     echo "$4" > enable
     rm -f wlan
@@ -132,5 +142,6 @@ font=${1:-"$PWD/.build/native-deps/LXGWWenKai-Regular.ttf"}
  test "$(grep -c 'wifid enable 1' writes)" = 4
  test "$(grep -c 'wifid enable 0' writes)" -ge 2
  test -e secured && test -e guest
+ test "$(grep -c 'cmd ensureConnection wifi:手机热点' writes)" = 1
  ! grep -q qqqqqqqq writes
 )

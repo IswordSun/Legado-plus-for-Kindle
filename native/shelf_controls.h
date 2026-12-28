@@ -17,7 +17,8 @@ typedef struct {
     kl_shelf_snapshot current;
     struct kl_shelf_job *job;
     struct kl_wifi_picker *picker;
-    time_t minute, sample_minute;
+    time_t minute, sample_minute, next_wifi_check;
+    int wifi_checks;
     const char *notice;
     int open, visible, dirty, refresh, has_bluetooth;
     int panel_bottom;

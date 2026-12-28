@@ -128,7 +128,8 @@ static int other_networks(const kl_wifi_list *list, const char *ssid, int *index
     return n;
 }
 
-int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid, int on, const char *busy) {
+int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid, int on,
+                   const char *busy, const char *joining) {
     int w=screen->w, h=p->height=screen->h;
     picker_geometry g=layout(w,h,bar);
     fill(screen,(box){0,bar,w,h-bar},255);
@@ -142,14 +143,14 @@ int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid
     box left=g.power;
     left.x+=pad; left.w-=side+2*pad;
     box right={g.power.x+g.power.w-side,g.power.y,side,g.row};
-    const char *name = on && *ssid ? ssid : on ? "Wi-Fi" : "Wi-Fi 已关闭";
-    const char *status = !on ? "开启 Wi-Fi" : *ssid ? "已连接" : "未连接";
+    const char *name = joining ? joining : on && *ssid ? ssid : on ? "Wi-Fi" : "Wi-Fi 已关闭";
+    const char *status = joining ? "连接中…" : !on ? "开启 Wi-Fi" : *ssid ? "已连接" : "未连接";
     if (text(screen,left,name,34,0,0) || text(screen,right,status,30,1,24)) return -1;
     const char *message=busy ? busy : p->notice ? p->notice :
         !on ? "开启 Wi-Fi 后选择网络" : *ssid ? "其他网络" : "选择网络";
     if (text(screen,g.info,message,30,0,73)) return -1;
     if (!on) return 0;
-    int index[KL_WIFI_LIMIT], n=other_networks(&p->list,ssid,index);
+    int index[KL_WIFI_LIMIT], n=other_networks(&p->list,joining ? joining : ssid,index);
     int pages=(n+g.rows-1)/g.rows;
     if (p->page>=pages) p->page=pages ? pages-1 : 0;
     int offset=p->page*g.rows;
