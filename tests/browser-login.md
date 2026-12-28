@@ -648,6 +648,7 @@ KL_TEST_AGGREGATE_HTTP=1 KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/aggregate-download/pw3
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_INPUT_REJECT=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/platform-dl/pw2
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SHELF_EDITION=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/shelf-reopen/pw3
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_AGGREGATE_EXPIRY=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
 KL_TEST_AGGREGATE_HTTP=1 KL_TEST_AGGREGATE_RELOGIN=1 KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212
@@ -681,6 +682,8 @@ KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=window python3 -B tests/phone_input_repl
 `KL_TEST_READ_SCRIPT` 用另一个虚构书源让第二章脚本内的请求返回 JSON 401。此时本机仍有账号，手机只负责填表。先检查手机退出后原账号仍在，再在 Kindle 确认，核对续传、页码和离线正文。
 
 加上 `KL_TEST_MIXED_SITES=1` 后，测试站返回书名、作者相同的两个版本，第二条才是目标站点。核对两条最新章节和不同的详情链接。下载回放点击第二行，在线回放直接使用第二条搜索结果。测试站拒绝其他版本的详情、目录和正文请求。
+
+再加上 `KL_TEST_SHELF_EDITION=1` 和 `KL_TEST_PHONE_DOWNLOAD=1`，下载后记录一次打开，返回搜索结果。只有第二条显示「已在书架」。重新打开详情，检查「查看任务」和「继续阅读」，重建任务队列后离线阅读。测试站应只收到一次详情请求，书架应只保留一本。另用 `python3 -B tests/search_shelf_replay.py <主机版工作进程路径>` 核对缓存简介、自定义封面、换源、移出书架、进度冲突和读操作不改写书架。
 
 运行 `python3 -B tests/source_device_replay.py "$host_worker"` 单独检查通用脚本的设备标识。测试使用内嵌数据，无需网站或手机，覆盖并发初始化、两种脚本方法、跨进程、切换书源和私有目录、存储不可用和损坏恢复。
 

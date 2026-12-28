@@ -206,7 +206,16 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     assert(!merge_search_books(&ui,mixed,strlen(mixed)) && ui.rows.count==2);
     assert(!ui.rows.items[0].last_chapter && ui.rows.items[1].last_chapter);
     cancel(&ui);
+    item retained={.source=ui.rows.items[1].source,.url=ui.rows.items[1].url};
+    assert(!cache.rows.count && !cache.rows.items);
+    cache.rows.items=&retained;
+    cache.rows.count=1;
+    assert(!result_on_shelf(&ui,&ui.rows.items[0]) && result_on_shelf(&ui,&ui.rows.items[1]));
     assert(!draw(&ui,font,display,g,1));
+    retained.cloud_only=1;
+    assert(!result_on_shelf(&ui,&ui.rows.items[1]));
+    cache.rows.items=NULL;
+    cache.rows.count=0;
     show(&ui,RESULTS);
     ui.source[0]=0;
     ui.search_requested=1;
@@ -244,7 +253,8 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     finish_library_login(&ui,KL_LOGIN_CANCEL);
     assert(ui.view==DETAIL && ui.detail_offer_login && !*shelf_request);
     assert(tap(&ui,display,font,g,panel.retry.x+panel.retry.w/2,panel.retry.y+panel.retry.h/2));
-    assert(ui.pending==GET_DETAIL && !ui.detail_offer_login && strstr(shelf_request,"\"from_search\":false"));
+    assert(ui.pending==GET_DETAIL && !ui.detail_offer_login && strstr(shelf_request,"\"from_search\":false") &&
+           strstr(shelf_request,"\"shelf_first\":true"));
     cancel(&ui);
     *shelf_request=0;
     panel=arrange_search_book(g,&ui);
@@ -261,6 +271,21 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     assert(ui.pending==ADD && ui.after_add==ADD_DOWNLOAD && strstr(shelf_request,"add_book"));
     cancel(&ui);
     *shelf_request=0;
+    strcpy(ui.added_id,"11111111111111111111111111111111");
+    strcpy(ui.added_binding,"22222222222222222222222222222222");
+    ui.book_opened=1;
+    assert(!draw(&ui,font,display,g,1));
+    tap_box(&ui,display,font,panel.add);
+    assert(ui.pending==GET_DETAIL && strstr(shelf_request,"\"shelf_first\":false") && *ui.book_toc);
+    cancel(&ui);
+    *shelf_request=0;
+    tap_box(&ui,display,font,panel.read);
+    assert(ui.pending==ADD && ui.after_add==ADD_OPEN && strstr(shelf_request,"\"existing\"") &&
+           strstr(shelf_request,ui.added_id) && strstr(shelf_request,ui.added_binding) && !strstr(shelf_request,"add_book"));
+    cancel(&ui);
+    *shelf_request=0;
+    search_shelf_changed(&ui);
+    assert(ui.view==RESULTS && !*ui.added_id && !*ui.added_binding && !*ui.book_toc);
     shelf_list_panel list=arrange_downloads(g);
     kl_download_task task={.state=KL_DOWNLOAD_FAILED,.error="SOURCE_LOGIN_CHECK_FAILED"};
     assert(list.capacity);
@@ -625,6 +650,34 @@ static void phone_detail_read(library *ui,kl_core_eink *display,kl_core_font *fo
     puts("detail login and online reading passed");
 }
 
+static void revisit_download(library *ui,kl_core_eink *display,kl_core_font *font,kl_download_task *task) {
+    /* Simulate a previous reader visit, keeping the download task alive. */
+    char cmd[160];
+    int n=snprintf(cmd,sizeof(cmd),"{\"op\":\"mark_book_opened\",\"id\":\"%s\",\"binding\":\"%s\"}",
+                   ui->added_id,ui->added_binding);
+    kl_worker job={0};
+    assert(n>0 && (size_t)n<sizeof(cmd) && !kl_worker_start(&job,ui->program,ui->state,cmd,n));
+    int result=0,ok=0;
+    for (int i=0;i<600 && !(result=kl_worker_poll(&job));++i) poll(NULL,0,50);
+    assert(result==1 && !kl_core_json_bool(job.reply,job.length,"ok",&ok) && ok);
+    kl_worker_close(&job);
+    geometry g=layout(display);
+    tap_box(ui,display,font,g.back);
+    assert(ui->view==RESULTS && ui->rows.count==2);
+    assert(!result_on_shelf(ui,&ui->rows.items[0]) && result_on_shelf(ui,&ui->rows.items[1]));
+    assert(!draw(ui,font,display,g,1));
+    save_screen("input-existing-list.pgm");
+    ui->auto_sync->returned_to_shelf=0;
+    assert(tap(ui,display,font,g,g.width/3,g.top+g.row+g.row/2) && ui->pending==GET_DETAIL);
+    wait_library(ui);
+    assert(ui->view==DETAIL && ui->book_opened && *ui->book_toc && search_book_task(ui)==task);
+    assert(!draw(ui,font,display,g,1));
+    save_screen("input-existing-detail.pgm");
+    tap_box(ui,display,font,arrange_search_book(g,ui).download);
+    assert(ui->downloads_open && ui->pending==IDLE && ui->downloads->count==1 && kl_download_saved(task));
+    close_downloads(ui);
+}
+
 static void phone_search_download(library *ui,kl_core_eink *display,kl_core_font *font,const char *source) {
     static kl_auto_sync sync;
     ui->auto_sync=&sync;
@@ -686,6 +739,7 @@ static void phone_search_download(library *ui,kl_core_eink *display,kl_core_font
     assert(tap(ui,display,font,g,x,y) && ui->downloads_open && ui->pending==IDLE);
     assert(queue->count==1 && kl_download_saved(task));
     close_downloads(ui);
+    if (getenv("KL_TEST_SHELF_EDITION")) revisit_download(ui,display,font,task);
     kl_download_close(queue);
     *queue=(kl_downloads){.program=ui->program,.state=ui->state,.progress=ui->progress};
     assert(tap(ui,display,font,g,x,y) && ui->pending==ADD);
@@ -695,6 +749,7 @@ static void phone_search_download(library *ui,kl_core_eink *display,kl_core_font
     assert(tap(ui,display,font,g,panel.read.x+panel.read.w/2,panel.read.y+panel.read.h/2));
     wait_library(ui);
     assert(!strcmp(ui->selection->id,ui->added_id) && !strcmp(ui->selection->binding,ui->added_binding));
+    if (getenv("KL_TEST_SHELF_EDITION")) assert(!sync.returned_to_shelf);
     kl_download_close(queue);
     free_list(&ui->rows);
     render_test_book(ui->selection,KL_CONTENT_OFFLINE_OPEN);

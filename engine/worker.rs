@@ -257,6 +257,8 @@ enum Request {
         source: String, url: String,
         #[serde(default)] fetch_cover: bool,
         #[serde(default)] from_search: bool,
+        #[serde(default)] shelf_first: bool,
+        #[serde(default)] existing: Option<shelf_groups::BookRef>,
     },
     PreviewBookLink { text: String },
     Toc {
@@ -779,6 +781,51 @@ async fn alternate_intro(core: &ReaderCore, book: &ShelfBook) -> Option<String> 
     None
 }
 
+fn shelf_intro_path(state: &Path, book: &ShelfBook, binding: &str) -> Result<PathBuf, serde_json::Error> {
+    let identity = serde_json::to_string(&(binding, &book.name, &book.author))?;
+    let key = reader_core::util::hash::md5_hex(&identity);
+    Ok(state.join("reader/cache/intros").join(format!("{key}.json")))
+}
+
+fn saved_intro(path: &Path) -> Option<String> {
+    sync::load::<String>(path, MAX_SHELF_INTRO * 2 + 2).ok().flatten()
+        .filter(|text| !text.is_empty() && text.len() <= MAX_SHELF_INTRO && !text.contains('\0'))
+}
+
+// A result can outlive a shelf sync. Match only the active edition, never
+// an old binding or an identically named book. An action on a displayed
+// edition must not fall through to a fresh lookup or re-add a removed book.
+fn search_edition(state: &Path, source: &str, url: &str, expected: Option<&shelf_groups::BookRef>)
+    -> Result<Option<Value>, Box<dyn Error>>
+{
+    json_source_name(source)?;
+    let changed = || Some(json!({"shelfChanged": true}));
+    let books = read_shelf(state)?;
+    let Some(book) = books.iter().find(|b| b.binding.source == source && b.binding.book_url == url) else {
+        return Ok(if expected.is_some() { changed() } else { None });
+    };
+    book.binding.validate()?;
+    let binding = book.binding.id()?;
+    if book.cloud_only || expected.is_some_and(|r| r.id != book.id || r.binding != binding) {
+        return Ok(changed());
+    }
+    let mut row = json!({
+        "onShelf": true, "id": book.id, "bindingId": binding, "source": source, "bookUrl": url,
+        "name": book.name, "author": book.author, "tocUrl": book.binding.toc_url,
+        "opened": book.last_opened != 0,
+    });
+    if let Some(cover) = covers::custom_cover(&state.join("covers"), &book.id)
+        .or_else(|| book.cover_file.clone().filter(|file| is_cover_file(file))) {
+        row["coverFile"] = json!(cover);
+    }
+    if expected.is_some() {
+        row["syncConflict"] = json!(sync::position_conflict(state, &binding));
+    } else if let Some(intro) = saved_intro(&shelf_intro_path(state, book, &binding)?) {
+        row["intro"] = json!(intro);
+    }
+    Ok(Some(row))
+}
+
 async fn shelf_intro(core: &ReaderCore, state: &Path, id: &str, binding: &str, full: bool)
     -> Result<Value, Box<dyn Error>>
 {
@@ -788,14 +835,8 @@ async fn shelf_intro(core: &ReaderCore, state: &Path, id: &str, binding: &str, f
     if book.binding.id()? != binding { return Err("book source changed before loading introduction".into()); }
     if !full && book.last_opened == 0 { return Ok(json!({})); }
     let reply = |text: &str| json!({"intro": if full { text } else { &text[..text.floor_char_boundary(512)] }});
-    let identity = serde_json::to_string(&(binding, &book.name, &book.author))?;
-    let key = reader_core::util::hash::md5_hex(&identity);
-    let path = state.join("reader/cache/intros").join(format!("{key}.json"));
-    if let Ok(Some(text)) = sync::load::<String>(&path, MAX_SHELF_INTRO * 2 + 2) {
-        if !text.is_empty() && text.len() <= MAX_SHELF_INTRO && !text.contains('\0') {
-            return Ok(reply(&text));
-        }
-    }
+    let path = shelf_intro_path(state, book, binding)?;
+    if let Some(text) = saved_intro(&path) { return Ok(reply(&text)); }
     let intro = if book.binding.source == local_books::SOURCE {
         let hash = local_books::book_hash(&book.binding.book_url)?;
         let path = local_books::library(state).join(hash).join("book.epub");
@@ -2250,7 +2291,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             search_hits(core, source.as_deref(), &key, page, None, batch).await
         }
         Request::TestSource { source, key } => test_source(core, &source, &key).await,
-        Request::Detail { source, url, fetch_cover, from_search } => {
+        Request::Detail { source, url, fetch_cover, from_search, .. } => {
             // Give the detail reply time to reach the UI before its 30-second deadline.
             let cover_deadline = Instant::now() + Duration::from_secs(24);
             let source = json_source_name(&source)?;
@@ -2621,6 +2662,13 @@ async fn run() -> Result<Value, Box<dyn Error>> {
     // contending with the foreground TOC worker for reader-init.lock.
     if let Request::ResumeWebdavBook { config, progress, id, binding } = request {
         return sync::resume_book(&state, &config, &progress, &id, &binding).await;
+    }
+    if let Request::Detail { source, url, shelf_first, existing, .. } = &request {
+        if *shelf_first || existing.is_some() {
+            if let Some(row) = search_edition(&state, source, url, existing.as_ref())? {
+                return Ok(row);
+            }
+        }
     }
     let core = init_core(&state).await?;
     dispatch(&core, &state, request).await

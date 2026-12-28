@@ -398,6 +398,8 @@ def exercise(args):
     download = paged or os.getenv('KL_TEST_PHONE_DOWNLOAD') == '1'
     network = os.getenv('KL_TEST_AGGREGATE_HTTP') == '1'
     mixed = os.getenv('KL_TEST_MIXED_SITES') == '1'
+    check(os.getenv('KL_TEST_SHELF_EDITION') != '1' or (mixed and download),
+          'existing edition needs mixed sites and a completed download')
     expiry = os.getenv('KL_TEST_AGGREGATE_EXPIRY') == '1'
     relogin = os.getenv('KL_TEST_AGGREGATE_RELOGIN') == '1'
     check(not relogin or (network and download and os.getenv('KL_TEST_SEARCH_LOGIN') == '1'),
@@ -530,7 +532,7 @@ def exercise(args):
                              'KL_TEST_INPUT_REJECT', 'KL_TEST_PHONE_DOWNLOAD', 'KL_TEST_SEARCH_LOGIN','KL_TEST_PAGE_LOGIN',
                              'KL_TEST_SOURCE_PICKER','KL_TEST_SEARCH_SCOPE','KL_TEST_MIXED_SITES','KL_TEST_DOWNLOAD_LOGIN', 'KL_TEST_DETAIL_LOGIN', 'KL_TEST_READ_LOGIN',
                              'KL_TEST_MULTI_LOGIN','KL_TEST_MULTI_MANY','KL_TEST_CATALOG_LOGIN','KL_TEST_CATALOG_SINGLE',
-                             'KL_TEST_READ_SCRIPT')
+                             'KL_TEST_READ_SCRIPT','KL_TEST_SHELF_EDITION')
                      if os.getenv(key) == '1' or (paged and key in ('KL_TEST_PHONE_DOWNLOAD','KL_TEST_SEARCH_LOGIN')))
             if challenge:
                 flags += ' KL_TEST_INPUT_CHALLENGE=' + challenge
@@ -677,6 +679,7 @@ def exercise(args):
                                  'input-retry.pgm','input-results.pgm','input-detail.pgm','input-expired.pgm','input-resumed.pgm',
                                  'input-detail-login.pgm','input-online-1.pgm','input-online-2.pgm',
                                  'input-multi.pgm','input-choices.pgm','input-last-source.pgm',
+                                 'input-existing-list.pgm','input-existing-detail.pgm',
                                  'input-download.pgm','input-added.pgm','input-offline-1.pgm','input-offline-2.pgm'):
                     data = shell(f'cd {path}; if test -s {filename}; then cat {filename}; fi')
                     if data:

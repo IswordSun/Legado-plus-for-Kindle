@@ -1964,6 +1964,10 @@ fn conflict(observed: &Observed) -> bool {
     !observed.resolved && observed.positions.len() > 1
 }
 
+pub(super) fn position_conflict(state: &Path, binding: &str) -> bool {
+    journal(state).is_ok_and(|j| j.books.get(binding).is_some_and(conflict))
+}
+
 pub(super) fn decorate(state: &Path, rows: &mut Value) {
     let Ok(journal) = journal(state) else { return; };
     if let Some(books) = rows.as_array_mut() {

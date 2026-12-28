@@ -144,6 +144,7 @@ typedef struct {
     unsigned unread_chapters;
     uint64_t group_mask;
     int pinned, selected, skip_shelf_refresh;
+    int shelf_match; /* Search result: 0 unknown, 1 present, -1 absent. */
     enum { CATALOG_NO_LOGIN, CATALOG_SIGN_IN, CATALOG_CHECK_FAILED } catalog_login;
     int enabled, opened, cover_checked, sync_conflict, remote_file, cloud_only;
     shelf_reading reading;
@@ -235,6 +236,8 @@ typedef struct {
     } source_test;
     char book_source[256], book_source_name[256], results_notice[192], import_notice[192];
     int detail_offer_login;
+    int book_opened;
+    char book_chapter[256];
     char book_url[KL_URL_CAP], book_title[256], book_author[256], book_intro[4096], book_toc[KL_URL_CAP];
     char added_id[33], added_binding[33];
     char switch_id[33], switch_binding[33], book_cover[KL_COVER_FILE_CAP], cover_id[33], cover_binding[33];
@@ -1613,10 +1616,40 @@ static void sync_positions(library *ui, const item *book, const char *revision) 
     }
 }
 
+/* The retained shelf is only a hint for drawing the list. The worker checks
+   the current binding when entering a detail and again before acting. */
+static int result_on_shelf(const library *ui, const item *entry) {
+    if (entry->shelf_match) return entry->shelf_match > 0;
+    if (!ui->shelf_cache || !entry->source || !entry->url) return 0;
+    const list *shelf = &ui->shelf_cache->rows;
+    for (size_t i = 0; i < shelf->count; ++i) {
+        const item *book = &shelf->items[i];
+        if (!book->remote_file && !book->cloud_only && book->source && book->url &&
+            !strcmp(book->source, entry->source) && !strcmp(book->url, entry->url)) return 1;
+    }
+    return 0;
+}
+
+static void mark_search_match(library *ui, int found) {
+    for (size_t i = 0; i < ui->rows.count; ++i) {
+        item *entry = &ui->rows.items[i];
+        if (entry->source && entry->url && !strcmp(entry->source, ui->book_source) && !strcmp(entry->url, ui->book_url))
+            entry->shelf_match = found ? 1 : -1;
+    }
+}
+
+static void search_shelf_changed(library *ui) {
+    mark_search_match(ui, 0);
+    ui->added_id[0] = ui->added_binding[0] = ui->book_toc[0] = 0;
+    ui->view = RESULTS;
+    ui->notice = "书架已变化，请重新选择此书";
+}
+
 static void request_search_detail(library *ui, int reuse_search) {
     char url[6 * KL_URL_CAP + 3], source[6 * sizeof(ui->book_source) + 3];
     ui->detail_offer_login = 0;
-    ui->book_intro[0] = ui->book_toc[0] = ui->book_cover[0] = 0;
+    ui->book_intro[0] = 0;
+    if (!ui->added_id[0]) ui->book_toc[0] = ui->book_cover[0] = 0;
     if (kl_core_json_quote(ui->book_url, url, sizeof(url)) < 0 ||
         kl_core_json_quote(ui->book_source, source, sizeof(source)) < 0) {
         ui->notice = "无法读取书籍地址";
@@ -1624,9 +1657,9 @@ static void request_search_detail(library *ui, int reuse_search) {
     }
     /* A retry must not reuse a detail response cached before login. Keep the
        selected hit even if the search was across sources or stopped early. */
-    char json[sizeof(url) + sizeof(source) + 96];
-    snprintf(json, sizeof(json), "{\"op\":\"detail\",\"source\":%s,\"url\":%s,\"from_search\":%s}",
-             source, url, reuse_search ? "true" : "false");
+    char json[sizeof(url) + sizeof(source) + 128];
+    snprintf(json, sizeof(json), "{\"op\":\"detail\",\"source\":%s,\"url\":%s,\"from_search\":%s,\"shelf_first\":%s}",
+             source, url, reuse_search ? "true" : "false", ui->added_id[0] ? "false" : "true");
     enqueue(ui, GET_DETAIL, "正在读取图书详情", json);
 }
 
@@ -1668,6 +1701,8 @@ static void open_row(library *ui, const item *entry, int right) {
         snprintf(ui->book_url, sizeof(ui->book_url), "%s", entry->url);
         snprintf(ui->book_title, sizeof(ui->book_title), "%s", entry->name);
         snprintf(ui->book_author, sizeof(ui->book_author), "%s", entry->author);
+        snprintf(ui->book_chapter, sizeof(ui->book_chapter), "%s", entry->last_chapter ? entry->last_chapter : "");
+        ui->book_opened = 0;
         ui->added_id[0] = ui->added_binding[0] = 0;
         if (ui->pending == FIND) pause_search(ui);
         ui->view = DETAIL;
@@ -2205,6 +2240,13 @@ static void add_book(library *ui, add_action action) {
         kl_core_json_quote(ui->book_url, url, sizeof(url)) < 0 ||
         kl_core_json_quote(ui->book_toc, toc, sizeof(toc)) < 0) return;
     char json[sizeof(source) + sizeof(title) + sizeof(author) + sizeof(url) + sizeof(toc) + 200];
+    if (ui->view == DETAIL && !ui->link.preview && ui->added_id[0]) {
+        snprintf(json, sizeof(json), "{\"op\":\"detail\",\"source\":%s,\"url\":%s,"
+                 "\"existing\":{\"id\":\"%s\",\"binding\":\"%s\"}}", source, url, ui->added_id, ui->added_binding);
+        ui->after_add = action;
+        enqueue(ui, ADD, "正在核对书架", json);
+        return;
+    }
     snprintf(json, sizeof(json), "{\"op\":\"add_book\",\"book\":{\"source\":%s,"
              "\"name\":%s,\"author\":%s,\"bookUrl\":%s,\"tocUrl\":%s,\"coverFile\":\"%s\"}}",
              source, title, author, url, toc, ui->book_cover);
@@ -3365,7 +3407,32 @@ static int receipt(library *ui) {
         ui->auto_sync->returned_to_shelf = 1;
         show(ui, SOURCES);
         return 1;
-    case GET_DETAIL:
+    case GET_DETAIL: {
+        if (ui->added_id[0]) {
+            /* A requested online synopsis must never replace the saved edition. */
+            read_intro(json, size, ui->book_intro, sizeof(ui->book_intro));
+            if (!ui->book_intro[0]) ui->notice = "书源暂无简介";
+            break;
+        }
+        int changed = 0, found = 0;
+        (void)kl_core_json_bool(json, size, "result.shelfChanged", &changed);
+        (void)kl_core_json_bool(json, size, "result.onShelf", &found);
+        if (changed) {
+            search_shelf_changed(ui);
+            break;
+        }
+        if (found) {
+            char id[33], binding[33];
+            if (kl_core_json_str(json, size, "result.id", id, sizeof(id)) || !safe_id(id) ||
+                !read_binding(json, size, "result.bindingId", id, binding)) {
+                ui->notice = "书架回执无效";
+                break;
+            }
+            strcpy(ui->added_id, id);
+            strcpy(ui->added_binding, binding);
+            (void)kl_core_json_bool(json, size, "result.opened", &ui->book_opened);
+        }
+        mark_search_match(ui, found);
         read_cover_file(json, size, "result.coverFile", ui->book_cover);
         optional_field(json, size, "result.name", ui->book_title, sizeof(ui->book_title));
         optional_field(json, size, "result.author", ui->book_author, sizeof(ui->book_author));
@@ -3373,6 +3440,7 @@ static int receipt(library *ui) {
         optional_field(json, size, "result.tocUrl", ui->book_toc, sizeof(ui->book_toc));
         if (!ui->book_toc[0]) snprintf(ui->book_toc, sizeof(ui->book_toc), "%s", ui->book_url);
         break;
+    }
     case PREPARE_SWITCH: {
         list rows = {.view = SWITCH_TOC};
         if (kl_core_json_str(json, size, "result.binding", ui->switch_binding, sizeof(ui->switch_binding)) ||
@@ -3407,6 +3475,12 @@ static int receipt(library *ui) {
     }
     case ADD:
     case APPLY_SWITCH: {
+        int existing = op == ADD && ui->view == DETAIL && !ui->link.preview && ui->added_id[0];
+        int changed = 0;
+        if (existing && !kl_core_json_bool(json, size, "result.shelfChanged", &changed) && changed) {
+            search_shelf_changed(ui);
+            break;
+        }
         char id[33], binding[33], source[sizeof(ui->book_source)], toc[KL_URL_CAP], book_url[KL_URL_CAP] = "";
         if (!kl_core_json_str(json, size, "result.id", id, sizeof(id)) && safe_id(id) &&
             read_binding(json, size, "result.bindingId", id, binding) &&
@@ -3415,8 +3489,8 @@ static int receipt(library *ui) {
             if (kl_core_json_str(json, size, "result.bookUrl", book_url, sizeof(book_url))) book_url[0] = '\0';
             char cover_file[KL_COVER_FILE_CAP];
             read_cover_file(json, size, "result.coverFile", cover_file);
-            ui->auto_sync->returned_to_shelf = 1;
-            if (op == ADD && !cover_file[0]) memcpy(cover_file, ui->book_cover, sizeof(cover_file));
+            if (!existing) ui->auto_sync->returned_to_shelf = 1;
+            if (!existing && op == ADD && !cover_file[0]) memcpy(cover_file, ui->book_cover, sizeof(cover_file));
             if (op == ADD && ui->link.preview) {
                 ui->view = SHELF;
                 show(ui, SHELF);
@@ -3428,14 +3502,29 @@ static int receipt(library *ui) {
             /* Adding a previous edition can return the book's current binding.
                Never start a download from a different source silently. */
             if (op == ADD && ui->view == DETAIL) {
+                if (existing) {
+                    int conflict = 0;
+                    if (strcmp(id, ui->added_id) || strcmp(binding, ui->added_binding)) {
+                        search_shelf_changed(ui);
+                        break;
+                    }
+                    if (ui->after_add == ADD_OPEN &&
+                        !kl_core_json_bool(json, size, "result.syncConflict", &conflict) && conflict) {
+                        ui->notice = "请在书架选择阅读进度";
+                        break;
+                    }
+                    optional_field(json, size, "result.name", ui->book_title, sizeof(ui->book_title));
+                    optional_field(json, size, "result.author", ui->book_author, sizeof(ui->book_author));
+                }
                 if (strcmp(source, ui->book_source) || strcmp(book_url, ui->book_url)) {
                     ui->notice = "书架已换源，请从书架打开此书";
                     break;
                 }
                 strcpy(ui->added_id, id);
                 strcpy(ui->added_binding, binding);
+                mark_search_match(ui, 1);
                 if (ui->after_add == ADD_DOWNLOAD) {
-                    ui->notice = "已加入书架";
+                    if (!existing) ui->notice = "已加入书架";
                     download_search_book(ui, (kl_download_ref){id, binding, ui->book_title, source, book_url, toc, ui->book_author});
                     break;
                 }
@@ -3447,7 +3536,7 @@ static int receipt(library *ui) {
                 if (task && strcmp(ui->switch_binding, binding)) kl_download_cancel(ui->downloads, task);
                 puts("source_switch=committed");
             }
-            ui->notice = op == ADD ? "已加入书架" : "已换源";
+            if (!existing) ui->notice = op == ADD ? "已加入书架" : "已换源";
         } else ui->notice = "书架回执无效";
         break;
     }
@@ -6908,20 +6997,24 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         search_book_panel panel = arrange_search_book(g, ui);
         int added = ui->added_id[0] != 0;
         const char *download = search_book_task(ui) ? "查看任务" : added ? "下载全书" : "加入并下载";
-        book_subtitle(subtitle, sizeof(subtitle), ui->book_source_name, ui->book_author);
+        const char *intro = added && !ui->book_intro[0] ? ui->book_chapter : ui->book_intro;
+        const char *prefix = added && !ui->book_intro[0] ? "已在书架 · " : "";
+        strcpy(subtitle, prefix);
+        book_subtitle(subtitle + strlen(prefix), sizeof(subtitle) - strlen(prefix), ui->book_source_name, ui->book_author);
         if (kl_core_font_size(font, kl_core_ui_text_size(g.width, 38)) ||
             kl_ellipsized_label(&p, (kl_core_ui_box){margin, g.top, g.width - 2 * margin, g.row}, ui->book_title, 0, 0) ||
             kl_core_font_size(font, kl_core_ui_text_size(g.width, 30)) ||
             kl_ellipsized_label(&p, (kl_core_ui_box){margin, g.top + g.row, g.width - 2 * margin, g.row / 2}, subtitle, 0, 0) ||
             (panel.intro.h > 0 && wrapped(&p, panel.intro,
-                panel.login.w ? "登录后会重新读取这本书的详情。" : ui->book_intro, 12, 0)) ||
+                panel.login.w ? "登录后会重新读取这本书的详情。" : intro, 12, 0)) ||
             (panel.retry.w && app_row(&p, panel.retry, "重试", NULL, !panel.login.w)) ||
             (panel.login.w && app_row(&p, panel.login, "登录书源", NULL, 1)) ||
             label(&p, g.back, "返回结果", 1, 0)) return -1;
-        if (ui->book_toc[0] && ((added ? label(&p, panel.add, "已加入书架", 1, 0) :
-                                app_row(&p, panel.add, "加入书架", NULL, 0)) ||
+        const char *add = !added ? "加入书架" : ui->detail_offer_login ? "登录书源" : "查看简介";
+        if (ui->book_toc[0] && ((added && ui->book_intro[0] ? label(&p, panel.add, "已在书架", 1, 0) :
+                                app_row(&p, panel.add, add, NULL, 0)) ||
                                app_row(&p, panel.download, download, NULL, 0) ||
-                               app_row(&p, panel.read, added ? "阅读" : "加入并阅读", NULL, 1))) return -1;
+                               app_row(&p, panel.read, !added ? "加入并阅读" : ui->book_opened ? "继续阅读" : "阅读", NULL, 1))) return -1;
         if (ui->pending == IDLE && kl_review_supported(ui->book_url) &&
             label(&p, g.previous, "查看书评", 1, 0)) return -1;
     } else {
@@ -6966,6 +7059,16 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             book_subtitle(subtitle, sizeof(subtitle), entry->source_name, entry->author);
             kl_core_ui_box subline = {margin, y + g.row / 2, body - 2 * margin, g.row / 2};
             kl_core_ui_box name = {margin, y, subline.w, g.row / 2};
+            if (ui->view == RESULTS && result_on_shelf(ui, entry)) {
+                unsigned normal = kl_core_font_current_size(p.font);
+                int gap = kl_core_ui_unit(g.width, 10);
+                if (kl_core_font_size(p.font, kl_core_ui_text_size(g.width, 26))) return -1;
+                int width = kl_reader_text_width(p.font, "已在书架") + 2 * gap;
+                kl_core_ui_box badge = {name.x + name.w - width, y + gap / 2, width, name.h - gap};
+                rounded(&p, badge, gap, 231);
+                if (label(&p, badge, "已在书架", 1, 0) || kl_core_font_size(p.font, normal)) return -1;
+                name.w -= width + gap;
+            }
             if (ui->view == SOURCES && ui->source_mode == SOURCE_BROWSE && entry->account) {
                 int side = g.width/5;
                 kl_core_ui_box login = {body-side, y+g.row/4, side-margin/3, g.row/2};
@@ -8169,15 +8272,17 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                (ui->view == RESULTS && ui->pending == FIND && ui->rows.count)) {
         if (ui->view == DETAIL) {
             search_book_panel panel = arrange_search_book(g, ui);
-            if (hit(panel.login, x, y)) {
+            if (hit(panel.login, x, y) || (ui->added_id[0] && ui->detail_offer_login && hit(panel.add, x, y))) {
                 ui->login = kl_login_open(ui->program, ui->state, ui->book_source, ui->book_source_name);
                 if (!ui->login) ui->notice = "无法打开书源登录";
             } else if (hit(panel.retry, x, y)) request_search_detail(ui, 0);
             else if (kl_review_supported(ui->book_url) && hit(g.previous, x, y))
                 kl_comments_open(&ui->comments, ui->program, ui->state, ui->book_url, "书评", NULL, NULL, NULL);
             else if (!ui->book_toc[0]) return 1;
-            else if (hit(panel.add, x, y) && !ui->added_id[0]) add_book(ui, ADD_ONLY);
-            else if (hit(panel.download, x, y)) {
+            else if (hit(panel.add, x, y)) {
+                if (!ui->added_id[0]) add_book(ui, ADD_ONLY);
+                else if (!ui->book_intro[0]) request_search_detail(ui, 0);
+            } else if (hit(panel.download, x, y)) {
                 kl_download_task *task = search_book_task(ui);
                 if (task) open_downloads(ui, (size_t)(task - ui->downloads->tasks));
                 else add_book(ui, ADD_DOWNLOAD);
