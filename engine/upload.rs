@@ -291,7 +291,7 @@ async fn confirm(State(auth): State<Arc<Authorization>>,
     if !receipt { return Ok(StatusCode::NO_CONTENT.into_response()); }
     // A notification is never an authorization. Only report the reader's
     // verdict for this request, never the credentials or previous account.
-    let verdict = match timeout(Duration::from_secs(15), reader_verdict()).await {
+    let verdict = match timeout(Duration::from_secs(15), reader_verdict(true)).await {
         Ok(Ok(b'Y')) => "verified",
         Ok(Ok(b'P')) => "siteSessionRequired",
         Ok(Ok(b'N')) => "unverified",
@@ -300,7 +300,7 @@ async fn confirm(State(auth): State<Arc<Authorization>>,
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(json!({"result":verdict}))).into_response())
 }
 
-async fn reader_verdict() -> io::Result<u8> {
+pub(super) async fn reader_verdict(notify: bool) -> io::Result<u8> {
     use std::os::fd::FromRawFd;
     use tokio::io::AsyncReadExt;
     // Same private --interactive socket as the source worker, owned here
@@ -310,7 +310,7 @@ async fn reader_verdict() -> io::Result<u8> {
     let socket = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
     socket.set_nonblocking(true)?;
     let mut socket = tokio::net::UnixStream::from_std(socket)?;
-    socket.write_all(b"?").await?;
+    if notify { socket.write_all(b"?").await?; }
     socket.read_u8().await
 }
 
@@ -332,13 +332,13 @@ async fn open_portal(state: &Path, address: Ipv4Addr, netmask: Ipv4Addr)
 }
 
 pub(super) async fn phone_input(state: &Path, address: Ipv4Addr, netmask: Ipv4Addr,
-                                source: String, revision: String) -> Result<Value, Box<dyn Error>> {
+                                source: String, revision: String, login: bool) -> Result<Value, Box<dyn Error>> {
     if source.trim().is_empty() || source.len() > 255 || source.chars().any(char::is_control)
         || revision.len() != 8 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid source label".into());
     }
     let (_lock, _firewall, listener, stop) = open_portal(state, address, netmask).await?;
-    let mode = phone_reading::Mode::Input { source, revision };
+    let mode = phone_reading::Mode::Input { source, revision, login };
     phone_reading::serve(listener, address, netmask.into(), mode, stop).await
 }
 

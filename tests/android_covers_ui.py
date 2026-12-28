@@ -160,10 +160,10 @@ def exercise(dav):
         change = wait(dav)
         raw = thumbnail(dav, change["value"])
         with Image.open(BytesIO(raw)) as im:
-            assert im.mode == "L" and im.height == 540 and im.width < im.height
+            assert im.mode == "RGB" and im.height == 540 and im.width < im.height
         custom = tile("saved")
         assert custom != original
-    print("PASS rotated preview and confirmed shelf change, automatic WebDAV grayscale thumbnail")
+    print("PASS rotated preview and confirmed shelf change, automatic WebDAV RGB thumbnail")
 
     adb("shell", "am", "force-stop", PACKAGE)
     launch()

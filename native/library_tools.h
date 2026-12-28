@@ -187,6 +187,21 @@ static int tools_receipt(library *ui, int valid, const char *json, size_t size) 
     return 1;
 }
 
+static void apply_source_filter(library *ui, source_filter by, const char *value) {
+    library_tools *t = &ui->tools;
+    if (strlen(value) >= sizeof(t->filter)) { ui->notice = "筛选词太长"; return; }
+    t->filter_by = by;
+    strcpy(t->filter, value);
+    if (by == FILTER_GROUP) {
+        show(ui, SOURCES);
+        return;
+    }
+    t->page = TOOLS_CLOSED;
+    ui->notice = NULL;
+    ui->page = 0;
+    filter_source_rows(ui);
+}
+
 static void submit_tool(library *ui) {
     library_tools *t = &ui->tools;
     if (kl_core_text_input_confirm(&ui->link.entry) < 0) { ui->notice = "请先确认候选字"; return; }
@@ -201,9 +216,8 @@ static void submit_tool(library *ui) {
                  name,rule_fields[t->field].key,t->revision,value);
         tool_request(ui,JOB_WRITE_RULE,"正在保存",request);
     } else if (t->page == SOURCE_FILTER) {
-        if (strlen(text) >= sizeof(t->filter)) return;
-        strcpy(t->filter,text);
-        show(ui,SOURCES);
+        if (!*text) { ui->notice = "请输入查找关键词"; return; }
+        apply_source_filter(ui,t->filter_by,text);
     } else if (t->page == SOURCE_KEYWORD) {
         if (!*text) { ui->notice = "请输入检测用书名"; return; }
         t->checked = t->next = t->total = t->uncertain = t->failed = 0;
@@ -234,6 +248,7 @@ static void tools_back(library *ui) {
     ui->notice = NULL;
     if (t->page == WORD_TOOLS) { words_back(ui); return; }
     if (t->page == SOURCE_EDIT) t->page = SOURCE_FIELDS;
+    else if (t->page == SOURCE_FILTER) t->page = SOURCE_FILTER_MENU;
     else if (t->page == SOURCE_LINK || t->page == SOURCE_SUBSCRIBE || t->page == SUBSCRIPTIONS) t->page = SOURCE_TOOLS;
     else if (t->page == SUBSCRIPTION_ACTIONS) t->page = SUBSCRIPTIONS;
     else if (t->page == STORAGE_CONFIRM) t->page = STORAGE_HOME;
@@ -278,16 +293,37 @@ static kl_core_ui_box tool_clear(link_geometry panel) {
     return clear;
 }
 
-static const char *const source_kinds[] = {"小说", "音频", "漫画", "文件", "段评", "章评", "未分组"};
-enum { KIND_COUNT = sizeof(source_kinds) / sizeof(source_kinds[0]) };
+/* Keep all shortcuts accessible on short landscape displays. Only text
+   searches open the keyboard. Drawing and hit testing share this table. */
+static const struct {
+    const char *label;
+    source_filter by;
+    int row, column, columns;
+} filter_choices[] = {
+    {"按名称查找", FILTER_NAME, 0,0,2}, {"按分组查找", FILTER_GROUP, 0,1,2},
+    {"已登录", FILTER_SIGNED_IN, 2,0,4}, {"需重新登录", FILTER_EXPIRED, 2,1,4},
+    {"未登录", FILTER_SIGNED_OUT, 2,2,4}, {"支持登录", FILTER_LOGIN, 2,3,4},
+    {"小说", FILTER_GROUP, 4,0,4}, {"漫画", FILTER_GROUP, 4,1,4},
+    {"音频", FILTER_GROUP, 4,2,4}, {"文件", FILTER_GROUP, 4,3,4},
+    {"段评", FILTER_GROUP, 5,0,3}, {"章评", FILTER_GROUP, 5,1,3}, {"未分组", FILTER_GROUP, 5,2,3},
+};
+enum { FILTER_CHOICES = sizeof(filter_choices)/sizeof(filter_choices[0]) };
 
-static kl_core_ui_box kind_filter_box(const library *ui, geometry g, link_geometry panel, int i) {
-    kl_core_text_keyboard_layout keyboard;
-    int gap = kl_core_ui_unit(g.width, 12), w = (panel.hint.w + gap) / KIND_COUNT;
-    int y = panel.hint.y + panel.hint.h + gap;
-    if (kl_core_text_keyboard_geometry_with_options(&ui->link.entry,g.width,g.height,0,&keyboard) ||
-        y + panel.match.h + gap > keyboard.panel.y) return (kl_core_ui_box){0};
-    return (kl_core_ui_box){panel.hint.x+i*w,y,w-gap,panel.match.h};
+static kl_core_ui_box source_filter_box(geometry g,int i) {
+    kl_core_ui_box row = tool_row(g,filter_choices[i].row);
+    int gap = kl_core_ui_unit(g.width,12);
+    int col = filter_choices[i].column, count = filter_choices[i].columns;
+    int left = (row.w+gap)*col/count, right = (row.w+gap)*(col+1)/count;
+    return (kl_core_ui_box){row.x+left,row.y,right-left-gap,row.h};
+}
+
+static int draw_source_filters(painter *p,geometry g) {
+    if (draw_link_header(p,g,arrange_link(g),"筛选书源") ||
+        label(p,tool_row(g,1),"本机登录状态",0,0) ||
+        label(p,tool_row(g,3),"类型与功能",0,0)) return -1;
+    for (int i=0; i<FILTER_CHOICES; i++)
+        if (app_row(p,source_filter_box(g,i),filter_choices[i].label,NULL,0)) return -1;
+    return 0;
 }
 
 #include "library_upgrade.h"
@@ -295,8 +331,9 @@ static kl_core_ui_box kind_filter_box(const library *ui, geometry g, link_geomet
 static int draw_tools(painter *p, geometry g, library *ui) {
     if (ui->tools.page == APP_UPGRADE) return upgrade_draw(p,g,ui);
     if (ui->tools.page == WORD_TOOLS) return words_draw(p,g,ui);
+    if (ui->tools.page == SOURCE_FILTER_MENU) return draw_source_filters(p,g);
     const library_tools *t = &ui->tools;
-    const char *titles[] = {"","导入与订阅","分组筛选","编辑书源","修改规则","链接导入","添加订阅",
+    const char *titles[] = {"","导入与订阅",t->filter_by == FILTER_NAME ? "按名称查找" : "按分组查找","编辑书源","修改规则","链接导入","添加订阅",
         "批量检测","正在检测","检测结果","订阅管理","管理订阅","连载更新","存储与备份","确认操作","恢复完成","批量设置分组"};
     link_geometry panel = arrange_link(g);
     const char *title = t->page == SOURCE_EDIT ? rule_fields[t->field].name : titles[t->page];
@@ -312,9 +349,9 @@ static int draw_tools(painter *p, geometry g, library *ui) {
             placeholder = "输入用于检测的书名";
             hint = ui->source_selected ? "仅检测选中的已启用书源" : "检测列表中所有已启用书源";
         } else if (t->page == SOURCE_FILTER) {
-            submit = "筛选";
-            placeholder = "输入平台、分组或类型";
-            hint = "输入分组关键词，或点选下方类型";
+            submit = "查找";
+            placeholder = t->filter_by == FILTER_NAME ? "输入书源名称" : "输入分组或平台名称";
+            hint = "输入名称中的一部分即可查找";
         } else if (t->page == SOURCE_SUBSCRIBE) {
             submit = "订阅";
             hint = "仅订阅可信来源 · 每天更新，保留本机修改";
@@ -333,10 +370,6 @@ static int draw_tools(painter *p, geometry g, library *ui) {
             app_row(p,clear,"清空",NULL,0) ||
             app_row(p,panel.paste,"粘贴",NULL,0) || app_row(p,panel.match,submit,NULL,1) ||
             kl_ellipsized_label(p,panel.hint,ui->notice ? ui->notice : hint,0,58)) return -1;
-        if (t->page == SOURCE_FILTER) for (int i=0; i<KIND_COUNT; ++i) {
-            kl_core_ui_box key = kind_filter_box(ui,g,panel,i);
-            if (key.w && app_row(p,key,source_kinds[i],NULL,0)) return -1;
-        }
         return kl_core_text_keyboard_render_with_options(&ui->link.entry,p->font,p->c,p->w,p->h,p->s,submit,0);
     }
     int count = tool_count(t);
@@ -417,14 +450,16 @@ static void tap_tools(library *ui, geometry g, int x, int y) {
     }
     if (ui->pending != IDLE) return;
     if (t->page == WORD_TOOLS) { words_tap(ui,g,x,y); return; }
-    if (editing_tool(t->page)) {
-        if (t->page == SOURCE_FILTER) for (int i=0; i<KIND_COUNT; ++i) {
-            if (hit(kind_filter_box(ui,g,panel,i),x,y)) {
-                strcpy(t->filter,source_kinds[i]);
-                show(ui,SOURCES);
-                return;
-            }
+    if (t->page == SOURCE_FILTER_MENU) {
+        for (int i=0; i<FILTER_CHOICES; i++) if (hit(source_filter_box(g,i),x,y)) {
+            t->filter_by = filter_choices[i].by;
+            if (!filter_choices[i].row) tool_editor(ui,SOURCE_FILTER,"");
+            else apply_source_filter(ui,t->filter_by,filter_choices[i].label);
+            return;
         }
+        return;
+    }
+    if (editing_tool(t->page)) {
         kl_core_text_keyboard_action a = kl_core_text_keyboard_hit_with_options(&ui->link.entry,g.width,g.height,x,y,0);
         if (hit(panel.match,x,y) || a.kind == KL_CORE_TEXT_KEYBOARD_SUBMIT) submit_tool(ui);
         else if (hit(tool_clear(panel),x,y)) { kl_core_text_input_clear(&ui->link.entry); ui->notice = NULL; }

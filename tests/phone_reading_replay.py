@@ -1,6 +1,7 @@
 """Phone-only sessions and two explicit chapter transfers on disposable emulators.
 
 Use ../Legado-plus-for-Android/assistant/check.sh --lab and the site-cookie fixture worker.
+KL_PLUS_LAB=1 KL_TEST_PHONE_SHELF=1 checks public references and independent reading.
 KL_TEST_READING_GENERIC=1 uses a direct HTTPS source, manual link entry
 and leaving the app instead of following a link and tapping stop.
 No real devices, real accounts, or external websites. Never save a pairing QR.
@@ -10,6 +11,7 @@ from contextlib import closing
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO
+import json
 import os
 import re
 import secrets
@@ -20,8 +22,9 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from android_companion_replay import (LAB, adb, check_companion_activity, control, reverse,
-                                      start_pair, verify_emulator, website)
+from android_companion_replay import (LAB, PACKAGE, adb, check_companion_activity, control, reverse,
+                                      start_pair, verify_emulator, verify_stopped, website)
+import phone_shelf_replay as shelf
 from browser_authorize_simulator import (LOGIN, SCREENS, ApprovalSite, arguments, check, code_spec,
                                          forward, guest, polling_spec, replay, request, site_sample)
 
@@ -71,6 +74,26 @@ class Chapters(BaseHTTPRequestHandler):
         if not self.server.allowed or self.headers.get('Cookie') != 'reading=' + self.server.token:
             return self.page('请先登录', 401)
         self.server.reads.append(self.path)
+        if self.server.shelf:
+            return self.page(f'''<main id="shelf"><h1>我的书架</h1>
+                <button onclick="openPage('detail', '/page/{shelf.BOOK}')">查看详情</button>
+                <ul><li><a href="/page/{shelf.BOOK}?secret=private-query">{shelf.TITLE}</a>
+                <a href="/reader/{shelf.CHAPTER}2#ignored">继续阅读</a></li>
+                <li><a href="/page/{shelf.OTHER}">{shelf.TITLE}</a>
+                <a href="/reader/123">第一章</a></li></ul>
+                <a href="https://other.invalid/page/8899">其他站点</a>
+                <div hidden><a href="/page/999">隐藏内容</a></div></main>
+                <main hidden id="detail"><h1>{shelf.TITLE}</h1>
+                <button onclick="openPage('chapter', '/reader/{shelf.CHAPTER}2')">进入阅读</button>
+                <a href="/reader/123">第一章</a></main>
+                <main hidden id="chapter"><header>
+                <a href="/page/{shelf.BOOK}">{shelf.TITLE}</a></header>
+                <button onclick="openPage('shelf', '/read/1')">回书架</button>
+                <aside><a href="/page/999">推荐书</a></aside></main>
+                <script>function openPage(id, path) {{
+                    history.replaceState(null, '', path);
+                    document.querySelectorAll('main').forEach(m => m.hidden = m.id !== id);
+                }}</script>''')
         first = self.path == '/read/1'
         chapter = '第一章' if first else '第二章'
         # Test both semantic and class-based layouts, including a chapter
@@ -175,6 +198,60 @@ def pair(client, run, path, job, site, evidence, heartbeat):
         start_pair(qr)
         control('打开阅读网站', tap=True)
         site_button((24, 76, 57), tap=False)
+        if site.shelf:
+            control('同步书目', tap=True)
+            control('补填书目')
+            if heartbeat:
+                # Browser.webTarget maps only the lab's HTTPS guest to localhost.
+                rendered = f'https://localhost:{site.server_port}'
+                for field, value in [('完整书名', 'ManualBook'),
+                                     ('书籍详情链接', rendered + '/page/123456'),
+                                     ('读到的章节链接（选填）', rendered + '/reader/234567')]:
+                    control(field, tap=True)
+                    check_activity()
+                    adb('shell', 'input', 'text', value)
+                capture('manual')
+                control('核对书目', tap=True)
+                time.sleep(.45)
+                capture('manual-check')
+                control('ManualBook\n书号尾号 23456  ·  含章节位置')
+            control('取消', tap=True)
+            site_button((24, 76, 57), tap=True)
+            wait_for_page(site, 1)
+            if os.environ.get('KL_TEST_PHONE_PAGES') == '1':
+                for mode in ('仅书目','含章节位置'):
+                    site_button((24, 76, 57), tap=True)
+                    time.sleep(.5)
+                    control('同步书目', tap=True)
+                    time.sleep(.45)
+                    capture('detail' if mode=='仅书目' else 'chapter')
+                    control('海岛来信\n书号尾号 67890  ·  '+mode)
+                    control('取消', tap=True)
+                site_button((24, 76, 57), tap=True)
+                time.sleep(.5)
+            control('同步书目', tap=True)
+            control('选择书目 · 最多 8 本')
+            control('取消', tap=True)
+            run(f'cd {path}; test ! -e review.ready && test ! -e state/kindle-shelf.json')
+            control('同步书目', tap=True)
+            control('海岛来信\n书号尾号 67890  ·  含章节位置', tap=True)
+            control('海岛来信\n书号尾号 67891  ·  仅书目', tap=True)
+            time.sleep(.3)
+            capture('preview')
+            control('发送到 Kindle', tap=True)
+            control('请在 Kindle 上确认')
+            capture('sent')
+            wait_for('review.ready', 20)
+            adb('shell', 'am', 'force-stop', PACKAGE)
+            verify_stopped()
+            run(f'cd {path}; test ! -e state/kindle-shelf.json && touch phone.stopped')
+            check(b'phone reading passed' in job.result(timeout=75), 'native import failed')
+            verify_stopped()
+            state = run(f'cd {path}; for item in state private runtime mem cache progress; do '
+                        'if test -e "$item"; then find "$item" -type f -exec cat {} \\;; fi; done')
+            for private in (site.token, qr.split('.')[-1], 'private-query', '隐藏内容', '其他站点'):
+                check(private.encode() not in state, 'unexpected private data')
+            return
         control('发送本章', tap=True)
         control('本页未找到可发送的正文')
         check(not site.allowed and not site.reads, 'unexpected login before user action')
@@ -232,6 +309,8 @@ def exercise(args):
         site.token = secrets.token_hex(16)
         site.reads = []
         site.generic = os.environ.get('KL_TEST_READING_GENERIC') == '1'
+        site.shelf = os.environ.get('KL_TEST_PHONE_SHELF') == '1'
+        check(not site.shelf or (not site.generic and PACKAGE=='org.legado.plus.lab'), 'use the isolated Plus lab')
         context = ssl.create_default_context(cafile=str(LAB / 'ca.crt'))
         with closing(HTTPSConnection('localhost', site.server_port, context=context, timeout=5)) as conn:
             conn.request('GET', '/read/1')
@@ -253,6 +332,9 @@ def exercise(args):
                    f'KL_SOURCE_MEMORY={path}/mem KL_SOURCE_CACHE={path}/cache')
             cmd = client + [f'{env} {path}/worker {path}/state']
             rows = [site_sample(args.sample, origin, site.origin), code_spec(origin), polling_spec(origin)]
+            if site.shelf:
+                rows[0] = shelf.fixture(args.sample, site.origin)
+                env += ' KL_TEST_PHONE_SHELF=1'
             if site.generic:
                 row = code_spec(origin)
                 row.pop('loginUi')
@@ -280,11 +362,22 @@ def exercise(args):
                             'if test "$(readlink /proc/$pid/exe)" = "$PWD/ui"; then '
                             'kill -TERM "$pid" || true; fi; fi')
             check(not server.calls, 'unexpected website verification or authorization exchange')
+            if site.shelf:
+                saved = json.loads(run(f'cat {path}/state/kindle-shelf.json'))
+                toc = shelf.verify(cmd, primary, saved)
+                ident = saved[0]['id']
+                check(re.fullmatch('[0-9a-f]{32}', ident), 'invalid shelf key')
+                position = json.loads(run(f'cat {path}/progress/{ident}.json'))
+                assert position['chapter']==toc[1]['url'] and position['offset']==0
+                verify_stopped()
+                check(site.reads==['/read/1'], 'phone fetched other chapters')
+                print('PASS phone closed before approval, correct edition and chapter, next chapter on Kindle alone')
+                return
             mode = 'direct link, background stop' if site.generic else 'sample, manual stop'
             print(f'Phone-only fixture ({mode}): login, blocked form, two approved chapters, native paging passed')
         finally:
             if args.evidence:
-                for frame in ('connected', 'first', 'second', 'stopped'):
+                for frame in ('connected', 'first', 'second', 'stopped', 'review', 'import'):
                     file = f'reading-{frame}.pgm'
                     pgm = run(f'cd {path}; if test -s {file}; then cat {file}; fi')
                     if pgm:

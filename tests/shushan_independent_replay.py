@@ -19,7 +19,7 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def row(sample_path):
+def row(sample_path, *, public_search=False):
     spec = sample(Path(sample_path))
     # Keep all fixture destinations on loopback, including optional features
     # of the shared library. Never write to the sample.
@@ -72,10 +72,10 @@ def row(sample_path):
     if (result.indexOf('https://127.0.0.1:1/api/search?keyword=') !== 0 ||
         result.indexOf('&tab=novel') === -1)
         throw Error('unexpected search');
-    fixtureAuth(buildHeaders.call(this));
+    %s
     result = 'data:application/json;base64,' +
         java.base64Encode(JSON.stringify({code:0, data:{list:[fixtureBook()]}}));
-    </js>"""
+    </js>""" % ("" if public_search else "fixtureAuth(buildHeaders.call(this));")
     return spec
 
 
@@ -92,7 +92,7 @@ def check_url(url, kind, **expected):
         check(fields.get(key) == value, kind + ' URL lost field ' + key)
 
 
-def verify(command, file, *, key=None, discovery=False):
+def verify(command, file, *, key=None, discovery=False, download=False, mixed=False):
     status = run(command, 'source_login', source=file, action='status')
     check(status['status'] == 'signedIn', 'no persistent aggregate login')
     if discovery:
@@ -105,8 +105,14 @@ def verify(command, file, *, key=None, discovery=False):
         result = run(command, 'search_sources', source=file, key=key, page=1)
         check(result['total'] == 1 and not result['failed'], 'failed scoped shelf')
         hits = result['books']
-    check(len(hits) == 1 and hits[0]['name'] == '海岛来信', 'missing search result')
-    url = hits[0]['bookUrl']
+    if mixed:
+        check(len(hits) == 2 and hits[0]['bookUrl'] != hits[1]['bookUrl'] and
+              all((hit['name'], hit['author']) == ('海岛来信', '测试作者') for hit in hits) and
+              [hit.get('lastChapter') for hit in hits] == ['灯塔书库 · 第1章 港湾', '番茄小说 · 第2章 灯塔'],
+              'indistinguishable multi-site results')
+    else:
+        check(len(hits) == 1 and hits[0]['name'] == '海岛来信', 'missing search result')
+    url = hits[-1]['bookUrl']
     check_url(url, 'details', tab='novel', sing='synthetic')
     detail = run(command, 'detail', source=file, url=url, from_search=True)
     check(detail['name'] == '海岛来信' and detail['author'] == '测试作者', 'wrong detail')
@@ -116,11 +122,18 @@ def verify(command, file, *, key=None, discovery=False):
     check([c['name'] for c in chapters] == ['第1章', '第2章'], 'wrong catalog')
     for number, chapter in enumerate(chapters, 1):
         check_url(chapter['url'], 'content', item_id='letter'+str(number), chapter_index=number)
-        content = run(command, 'content', source=file, url=chapter['url'], book_url=url,
-                      toc_url=toc, book_name=detail['name'], chapter_name=chapter['name'],
-                      refresh=True)
+        fields = dict(source=file, url=chapter['url'], book_url=url, toc_url=toc,
+                      book_name=detail['name'], chapter_name=chapter['name'])
+        if download and number == 2:
+            check(run(command, 'content', **fields, offline_open=True).get('missing'),
+                  'unread chapter already cached')
+            check(run(command, 'content', **fields, cache_only=True).get('cached'), 'download failed')
+            content = run(command, 'content', **fields, offline_open=True)
+        else:
+            content = run(command, 'content', **fields, refresh=True)
         check(f'海岛来信第{number}章。海风吹过灯塔。' in content['body'], 'wrong chapter')
-    print('Independent', 'shelf' if discovery else 'search', 'detail, catalog and two chapters passed')
+    print('Independent', 'shelf' if discovery else 'search', 'detail, catalog and two chapters passed',
+          '(online, uncached, download and offline open)' if download else '')
     return url, toc, chapters, content
 
 

@@ -196,11 +196,11 @@ static int render(fz_context *ctx, fz_document *doc, fz_display_list *list, view
         if (links) {
             pixmap = fz_new_pixmap(ctx, fz_device_rgb(ctx), v.width, v.height, NULL, 0);
             cover = 1;
-        } else if (cover) {
-            pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), clip, NULL, 0);
         } else
 #endif
-        pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_gray(ctx), clip, NULL, 0);
+        // Keep the master cover in color for other displays. Ordinary Kindle
+        // pages and scaled inline images retain their one-channel memory budget.
+        pixmap = fz_new_pixmap_with_bbox(ctx, cover == 1 ? fz_device_rgb(ctx) : fz_device_gray(ctx), clip, NULL, 0);
         fz_clear_pixmap_with_value(ctx, pixmap, 255);
         draw = fz_new_draw_device(ctx, fz_identity, pixmap);
         fz_matrix transform = fz_make_matrix(scale, 0, 0, scale, x - bounds.x0 * scale, y - bounds.y0 * scale);
@@ -252,6 +252,7 @@ int main(int argc, char *argv[]) {
     int cover = argc == 3 && !strcmp(argv[1], "cover");
     int outline = argc == 3 && !strcmp(argv[1], "outline");
     int epub_cover = argc > 3 && !strcmp(argv[1], "epub-cover");
+    if (argc > 3 && !strcmp(argv[1], "epub-inline")) epub_cover = 2;
     int epub_links = argc > 3 && !strcmp(argv[1], "epub-render-links");
     int epub = epub_cover || epub_links || (argc > 3 && !strcmp(argv[1], "epub-render"));
     int spread = epub && !strcmp(argv[3], "spread");

@@ -74,9 +74,15 @@ typedef struct {
 typedef struct {
     kl_worker job;
     int active, receipt, reading, connected;
-    int input, review;
+    int input, review, login;
     char account[1025], password[1025];
     phone_chapter chapter;
+    char *selection;
+    char titles[8][193];
+    char suffixes[8][6];
+    const char *results[8];
+    int selected, completed, updated, kept, reviewing, importing, first, limit;
+    box more;
     char pairing[112];
     time_t started, checked;
     const char *error;
@@ -87,10 +93,13 @@ typedef struct {
 struct kl_login {
     const char *program, *state, *notice;
     char source[256], title[256], revision[65], layout[33];
+    char approved_revision[65];
     field *fields;
     web_form *web;
     web_browser browser;
     int count, page, pages, edit, redraw, signed_in, confirm, touched, x, y;
+    /* The one-shot phone connection can end before the source's login job. */
+    enum { INPUT_NONE, INPUT_SUBMITTED, INPUT_VERIFIED } phone_form;
     int opening, retry, web_only, unverified, device_grant, site_confirmed;
     enum frame_type frame;
     enum phone_mode phone, submitted_phone;
@@ -136,6 +145,7 @@ static void close_portal(kl_login *d) {
     if (p->job.reply) erase(p->job.reply,p->job.capacity);
     kl_worker_close(&p->job);
     phone_chapter_clear(&p->chapter);
+    free(p->selection);
     erase(p,sizeof(*p));
     d->redraw=1;
 }
@@ -143,7 +153,7 @@ static void close_portal(kl_login *d) {
 static void open_input(kl_login *d) {
     browser_portal *p=&d->portal;
     p->input=p->active=1;
-    p->error="无法开启手机填表，请返回重试";
+    p->error="无法开启手机登录，请返回重试";
     if (portal_wifi(p->ip,p->mask)) {
         p->error="请先连接 Wi-Fi，再返回重试";
         return;
@@ -153,6 +163,8 @@ static void open_input(kl_login *d) {
     int n=snprintf(request,sizeof(request),
         "{\"op\":\"phone_input\",\"address\":\"%s\",\"netmask\":\"%s\",\"source\":%s,\"revision\":\"%.8s\"}",
         p->ip,p->mask,source,d->revision);
+    /* Never let a paired phone replace an existing account without local review. */
+    p->job.interactive=!d->signed_in;
     if (n>0 && (size_t)n<sizeof(request) && !kl_worker_start(&p->job,d->program,d->state,request,n)) {
         p->error=NULL;
         p->started=seconds();
@@ -340,6 +352,7 @@ static int start_request(kl_login *d, const char *action, int index, const accou
     int status = -1;
     if (n < 0 || (size_t)n >= cap) goto finish;
     if (index >= 0) {
+        memcpy(d->approved_revision,d->revision,sizeof(d->revision));
         n += snprintf(request+n, cap-n, ",\"revision\":\"%s\",\"layout\":\"%s\",\"index\":%d,\"form\":{",
                       d->revision, d->layout, index);
         int count = 0;
@@ -377,7 +390,9 @@ static int start_request(kl_login *d, const char *action, int index, const accou
     }
     d->deadline = seconds()+30;
     d->submitted_phone=PHONE_NONE;
+    d->phone_form = !status && input ? INPUT_SUBMITTED : INPUT_NONE;
     d->device_grant=0;
+    d->site_confirmed=0;
     d->unverified=0;
     d->notice = index < 0 ? "正在读取书源…" : "正在提交…";
 finish:
@@ -403,8 +418,16 @@ kl_login *kl_login_open(const char *program, const char *state, const char *sour
     return d;
 }
 
-int kl_login_site_confirmed(const kl_login *d) {
-    return d && d->site_confirmed && d->signed_in && !d->unverified && !d->job.pid;
+int kl_login_completed(const kl_login *d, int action) {
+    /* A verified web grant stays on screen until the user goes back.
+       A pre-existing session or simply opening the website is insufficient. */
+    return action == KL_LOGIN_SUCCESS ||
+           (action == KL_LOGIN_CANCEL && d && d->site_confirmed &&
+            d->signed_in && !d->unverified && !d->job.pid);
+}
+
+const char *kl_login_phone_source(const kl_login *d) {
+    return d && d->phone_form == INPUT_VERIFIED ? d->source : NULL;
 }
 
 static int option(const char *s, size_t n, void *owner) {
@@ -429,8 +452,10 @@ static int add(const char *s, size_t n, void *owner) {
 static void portal_receipt(kl_login *d,const char *outcome) {
     browser_portal *p=&d->portal;
     if (!p->receipt) return;
-    char result=(!strcmp(outcome,"authorized") ||
+    char result=((!p->login && !strcmp(outcome,"authorized")) ||
                 (!strcmp(outcome,"success") && d->signed_in)) ? 'Y' :
+                p->login && !strcmp(outcome,"continueOnKindle") ? 'C' :
+                p->login && !*outcome ? '?' :
                 !strcmp(outcome,"siteSessionRequired") ? 'P' : 'N';
     send(fileno(p->job.sidecar),&result,1,MSG_NOSIGNAL|MSG_DONTWAIT);
     close_portal(d);
@@ -441,11 +466,17 @@ static int reply(kl_login *d, const char *s, size_t n) {
     d->notice = "未能完成操作，请检查书源和网络";
     if (!s || kl_core_json_str(s,n,"result.outcome",outcome,sizeof(outcome)) ||
         kl_core_json_str(s,n,"result.status",status,sizeof(status))) {
+        d->phone_form=INPUT_NONE;
         portal_receipt(d,"");
         return KL_LOGIN_WAIT;
     }
+    char name[sizeof(d->title)];
+    if (!kl_core_json_str(s,n,"result.sourceName",name,sizeof(name)) && *name)
+        strcpy(d->title,name);
     d->signed_in = !strcmp(status,"signedIn");
     d->site_confirmed = !strcmp(outcome,"authorized");
+    d->phone_form = d->phone_form == INPUT_SUBMITTED && d->signed_in &&
+                    (!strcmp(outcome,"success") || d->site_confirmed) ? INPUT_VERIFIED : INPUT_NONE;
     portal_receipt(d,outcome);
     if (!strcmp(outcome,"success") && d->signed_in) return KL_LOGIN_SUCCESS;
     if (!strcmp(outcome,"logout")) return KL_LOGIN_LOGOUT;
@@ -453,6 +484,8 @@ static int reply(kl_login *d, const char *s, size_t n) {
     if (!strcmp(outcome,"info")) {
         kl_core_json_str(s,n,"result.kind",kind,sizeof(kind));
         d->web_only = !strcmp(kind,"loginWeb");
+        if (d->web_only && kl_core_json_str(s,n,"result.revision",d->approved_revision,sizeof(d->approved_revision)))
+            d->approved_revision[0]=0;
         d->confirm = d->web_only || !strcmp(kind,"loginForm");
         d->notice = d->web_only ? "手机浏览器的登录状态不会同步到本机" :
                     d->confirm ? "仅向信任的书源提交账号信息" :
@@ -918,6 +951,51 @@ static int edit_answer(kl_login *d,int manual) {
     return KL_LOGIN_WAIT;
 }
 
+static int selected_book(const char *s,size_t n,void *owner) {
+    browser_portal *p=owner;
+    char chapter[25],book[25];
+    if (p->selected>=8 || kl_core_json_str(s,n,"title",p->titles[p->selected],193) ||
+        kl_core_json_str(s,n,"bookId",book,sizeof(book)) || !*book ||
+        kl_core_json_str(s,n,"chapterId",chapter,sizeof(chapter))) return -1;
+    size_t len=strlen(book);
+    strcpy(p->suffixes[p->selected],len>5?book+len-5:book);
+    p->results[p->selected++]=*chapter?"含章节":"仅书目";
+    return 0;
+}
+
+static int selected_result(const char *s,size_t n,void *owner) {
+    browser_portal *p=owner;
+    char status[32];
+    if (p->completed>=p->selected || kl_core_json_str(s,n,"status",status,sizeof(status))) return -1;
+    if (!strcmp(status,"located") || !strcmp(status,"added")) ++p->updated;
+    if (!strcmp(status,"kept")) ++p->kept;
+    p->results[p->completed++]=!strcmp(status,"located")?"已定位章节":
+        !strcmp(status,"added")?"已加入书架":!strcmp(status,"kept")?"保留原记录":
+        !strcmp(status,"missing")?"未找到章节":!strcmp(status,"unreadable")?"正文不可读":
+        !strcmp(status,"timeout")?"请求超时":"未能匹配";
+    return 0;
+}
+
+static void import_selection(kl_login *d) {
+    browser_portal *p=&d->portal;
+    char source[sizeof(d->source)*6+3];
+    p->error="请重新打开书源，再同步书目";
+    if (strlen(d->approved_revision)!=64 || strspn(d->approved_revision,"0123456789abcdef")!=64 ||
+        kl_core_json_quote(d->source,source,sizeof(source))<0) return;
+    size_t cap=strlen(p->selection)+sizeof(source)+256;
+    char *request=malloc(cap);
+    if (!request) return;
+    int len=snprintf(request,cap,"{\"op\":\"phone_shelf\",\"source\":%s,\"revision\":\"%s\",\"books\":%s}",
+                     source,d->approved_revision,p->selection);
+    if (len>0 && (size_t)len<cap && !kl_worker_start(&p->job,d->program,d->state,request,len)) {
+        p->error=NULL;
+        p->importing=1;
+        p->started=seconds();
+        p->first=0;
+    }
+    free(request);
+}
+
 static int reading_frame(const kl_worker *frame,void *context) {
     kl_login *d=context;
     browser_portal *p=&d->portal;
@@ -953,9 +1031,18 @@ static int reading_frame(const kl_worker *frame,void *context) {
         p->connected=1;
         erase(p->qr,sizeof(p->qr));
         erase(p->pairing,sizeof(p->pairing));
-    } else if (!strcmp(type,"fill") && p->input && p->connected && !*p->account) {
+    } else if ((!strcmp(type,"fill") || !strcmp(type,"login")) && p->input && p->connected && !*p->account) {
+        p->login=!strcmp(type,"login");
+        if (p->login && (!p->job.interactive || d->signed_in)) return -1;
         if (kl_core_json_str(s,n,"account",p->account,sizeof(p->account)) || !*p->account ||
             kl_core_json_str(s,n,"password",p->password,sizeof(p->password)) || !*p->password) return -1;
+    } else if (!strcmp(type,"shelf") && p->reading && p->connected && !p->selection) {
+        kl_core_json_field books={"books",{0}};
+        if (kl_core_json_fields(s,n,&books,1) || !books.value.text || books.value.length>16384 ||
+            kl_core_json_array_view(s,n,"books",selected_book,p) || !p->selected) return -1;
+        p->selection=strndup(books.value.text,books.value.length);
+        if (!p->selection) return -1;
+        phone_chapter_clear(&p->chapter);
     } else if (!strcmp(type,"chapter") && p->reading && p->connected) {
         phone_chapter *c=&p->chapter;
         phone_chapter_clear(c);
@@ -972,6 +1059,17 @@ static int reading_frame(const kl_worker *frame,void *context) {
 static int poll_portal(kl_login *d) {
     browser_portal *p=&d->portal;
     if (p->error) return KL_LOGIN_WAIT;
+    if (p->reviewing) {
+        if (!p->importing) return KL_LOGIN_WAIT;
+        int ready=kl_worker_poll(&p->job);
+        if (!ready && seconds()-p->started<135) return KL_LOGIN_WAIT;
+        if (ready<=0 || kl_core_json_array_view(p->job.reply,p->job.length,"result.books",selected_result,p) ||
+            p->completed!=p->selected) p->error="同步中断，请检查书架和书源";
+        kl_worker_close(&p->job);
+        p->importing=0;
+        d->redraw=1;
+        return KL_LOGIN_WAIT;
+    }
     if (p->review) {
         if (seconds()-p->started>=120) {
             close_portal(d);
@@ -982,11 +1080,35 @@ static int poll_portal(kl_login *d) {
     }
     int reading=p->reading;
     int input=p->input;
-    const char *error=input?"手机填表已取消或超时，请返回重试":!reading?"授权页已关闭，请返回重试":
+    const char *error=input?"手机登录已取消或超时，请返回重试":!reading?"授权页已关闭，请返回重试":
         p->connected?"手机伴读已结束":"伴读未连接，请返回重试";
     int done=(reading || input)?kl_worker_poll_frames(&p->job,reading_frame,d):kl_worker_poll(&p->job);
+    if (!done && input && p->login) {
+        /* Only this already-approved local form determines the action, field
+           names and revision. The portal gets a one-byte verdict, never a session. */
+        account_form form;
+        p->input=p->active=0;
+        p->receipt=1;
+        int failed=!account_fields(d,&form) || start_request(d,"submit",form.button,&form);
+        erase(p->account,sizeof(p->account));
+        erase(p->password,sizeof(p->password));
+        if (p->job.reply) erase(p->job.reply,p->job.capacity);
+        if (failed) {
+            portal_receipt(d,"");
+            d->notice="无法提交，请重试";
+        }
+        d->redraw=1;
+        return KL_LOGIN_WAIT;
+    }
     const char *reply=p->job.reply;
     const char *line=p->job.length ? memchr(reply,'\n',p->job.length) : NULL;
+    if (done>0 && reading && p->selection) {
+        kl_worker_close(&p->job);
+        p->reviewing=1;
+        p->connected=0;
+        d->redraw=1;
+        return KL_LOGIN_WAIT;
+    }
     if (done<0 || (reading && done)) goto failed;
     if (!reading && !input && !*p->address && line) {
         if (!portal_ready(p,line-reply)) goto failed;
@@ -1003,7 +1125,7 @@ static int poll_portal(kl_login *d) {
     }
     if (!done) {
         if (!*p->address && now-p->started>10) goto failed;
-        if (*p->address && p->job.interactive) {
+        if (!input && *p->address && p->job.interactive) {
             char marker;
             if (recv(channel(&p->job),&marker,1,MSG_DONTWAIT)==1) {
                 if (marker!='?') goto failed;
@@ -1017,6 +1139,7 @@ static int poll_portal(kl_login *d) {
         }
         return KL_LOGIN_WAIT;
     }
+    if (input && p->login) goto failed;
     if (input) {
         if (!*p->account || !*p->password || !account_fields(d,NULL)) goto failed;
         if (p->job.reply) erase(p->job.reply,p->job.capacity);
@@ -1314,6 +1437,16 @@ static ino_t assist_ready(void) {
 
 static int tap(kl_login *d,int w,int h,int x,int y) {
     if (has(d->back,x,y)) return back(d);
+    if (d->portal.reviewing && !d->portal.error && !d->portal.importing) {
+        browser_portal *p=&d->portal;
+        if (has(p->more,x,y)) p->first=p->first+p->limit<p->selected?p->first+p->limit:0;
+        else if (has(d->approve,x,y)) {
+            if (p->completed) return KL_LOGIN_SHELF;
+            import_selection(d);
+        }
+        d->redraw=1;
+        return KL_LOGIN_WAIT;
+    }
     if (d->portal.review && has(d->approve,x,y)) {
         account_form form;
         if (seconds()-d->portal.started>=120 || !account_fields(d,&form)) return back(d);
@@ -1440,7 +1573,7 @@ int kl_login_wait(const kl_login *d) {
        only needed to notice a changed Wi-Fi interface, or to reap on EOF. */
     if ((d->portal.reading || d->portal.input) && d->portal.job.pid) return kl_login_reading_fd(d)<0?10:3000;
     if (d->portal.review) return 1000;
-    if (d->portal.active && !d->portal.error) return *d->portal.address?350:60;
+    if (d->portal.active && !d->portal.error && !d->portal.reviewing) return *d->portal.address?350:60;
     if (d->browser.poll_at && d->edit<0 && !d->touched) {
         int64_t remaining=d->browser.poll_at-login_ms();
         return remaining>0?(int)remaining:0;
@@ -1528,6 +1661,11 @@ static int dispatch_login(kl_login *d, int w, int h, const kl_core_event *e) {
         if (browser_command(d,"poll",NULL)!=KL_LOGIN_WAIT) return KL_LOGIN_CANCEL;
     }
     int prompt=waiting_form(d) ? 0 : challenge(d,channel(d->reader ? d->reader : &d->job));
+    if (prompt && d->portal.login) {
+        /* Close the form channel immediately. Only the Kindle handles the
+           challenge, and the source must still confirm the final result. */
+        portal_receipt(d, prompt > 0 ? "continueOnKindle" : "");
+    }
     if (prompt<0 && !d->opening) return KL_LOGIN_CANCEL;
     if (prompt>0 && d->browser.poll_at && d->browser.deferred) {
         d->browser.deferred=0;
@@ -1768,7 +1906,7 @@ static int input_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     int w=p->w, inner=w-2*pad;
     if (a->error || !*a->address)
         return text(p,(box){pad,p->h/2-line/2,inner,line},
-                    a->error?a->error:"正在开启手机填表…",32,1,0);
+                    a->error?a->error:"正在开启手机登录…",32,1,0);
     int row=line*3/4, y=line+gap;
     char revision[64];
     snprintf(revision,sizeof(revision),"书源版本  %.8s",d->revision);
@@ -1790,7 +1928,7 @@ static int input_screen(kl_login *d,painter *p,int pad,int line,int gap) {
         y+=(p->h-y-3*row)/2;
         return text(p,(box){pad,y,inner,row},"手机已连接",38,1,0) ||
                text(p,(box){pad,y+row,inner,row},"请在手机上核对书源并填写账号",32,1,0) ||
-               text(p,(box){pad,y+2*row,inner,row},"填好后，回到这里确认登录",30,1,0);
+               text(p,(box){pad,y+2*row,inner,row},a->job.interactive?"在手机上提交后，此处将自动登录":"填好后，回到这里确认登录",30,1,0);
     }
     int available=p->h-y-3*row-3*gap;
     if (available>inner*2/3) available=inner*2/3;
@@ -1799,9 +1937,13 @@ static int input_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     y+=(p->h-y-modules*dot-3*row-3*gap)/2;
     show_qr(p,a->qr,y,dot,gap);
     y+=modules*dot+2*gap;
-    return text(p,(box){pad,y,inner,row},"用安卓端书源助手扫码填表",36,1,0) ||
+    return text(p,(box){pad,y,inner,row},"用安卓端书源助手扫码",36,1,0) ||
            text(p,(box){pad,y+row,inner,row},"两台设备请连接同一可信 Wi-Fi",30,1,0) ||
-           text(p,(box){pad,y+2*row,inner,row},"请勿分享配对码",28,1,0);
+           text(p,(box){pad,y+2*row,inner,row},a->job.interactive?"扫码后可登录此书源，请勿分享配对码":"请勿分享配对码",28,1,0);
+}
+
+static int offers_shelf(const kl_login *d) {
+    return *d->approved_revision && (!strcmp(d->host,"fanqienovel.com") || !strcmp(d->host,"www.fanqienovel.com"));
 }
 
 static int reading_screen(kl_login *d,painter *p,int pad,int line,int gap) {
@@ -1810,6 +1952,42 @@ static int reading_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     if (a->error || !*a->address)
         return text(p,(box){pad,p->h/2-line/2,inner,line},
                     a->error?a->error:"正在开启手机伴读…",32,1,0);
+    if (a->reviewing) {
+        int y=line+gap,row=line*4/5;
+        int side=inner/3,digits=inner/5;
+        char summary[96];
+        snprintf(summary,sizeof(summary),"已同步 %d 本  ·  保留原记录 %d 本  ·  未同步 %d 本",
+                 a->updated,a->kept,a->selected-a->kept-a->updated);
+        a->more=d->approve=(box){0};
+        const char *hint=a->importing?"正在用本机书源核对书目和正文…":
+            a->completed?summary:"从章首接着读，保留同章或更靠后的本机进度";
+        if (text(p,(box){pad,y,inner,line},hint,30,1,0)) return -1;
+        y+=line+gap;
+        fill(p,(box){pad,y,inner,row},239);
+        if (text(p,(box){pad+gap,y,inner-side-digits-gap,row},"书名",28,0,0) ||
+            text(p,(box){pad+inner-side-digits,y,digits,row},"书号尾号",28,1,0) ||
+            text(p,(box){pad+inner-side,y,side,row},a->completed?"同步结果":"同步内容",28,1,0)) return -1;
+        y+=row;
+        a->limit=(p->h-y-line-2*gap)/row;
+        if (a->limit<1) a->limit=1;
+        for (int i=a->first;i<a->selected && i<a->first+a->limit;++i,y+=row) {
+            if (text(p,(box){pad+gap,y,inner-side-digits-2*gap,row},a->titles[i],32,0,0) ||
+                text(p,(box){pad+inner-side-digits,y,digits,row},a->suffixes[i],28,1,0) ||
+                text(p,(box){pad+inner-side,y,side,row},a->results[i],28,1,0)) return -1;
+            fill(p,(box){pad,y+row,inner,1},205);
+        }
+        if (a->importing) return 0;
+        int split=a->limit<a->selected, bottom=p->h-line-gap;
+        if (split) {
+            a->more=(box){pad,bottom,inner/3,line};
+            rounded(p,a->more,gap,235);
+            if (text(p,a->more,a->first+a->limit<a->selected?"下一页":"回到首页",30,1,0)) return -1;
+        }
+        int offset=split?inner/3+gap:0;
+        d->approve=(box){pad+offset,bottom,inner-offset,line};
+        rounded(p,d->approve,gap,24);
+        return text(p,d->approve,a->completed?"查看书架":"同步到书架",32,1,1);
+    }
     if (a->chapter.body) {
         phone_chapter *c=&a->chapter;
         box body={pad,line+gap,inner,p->h-2*(line+gap)};
@@ -1838,9 +2016,12 @@ static int reading_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     y=host.y+host.h+2*gap;
     if (modules) show_qr(p,a->qr,y,dot,gap);
     y+=side+2*gap;
+    const char *hint=offers_shelf(d)?
+        (a->connected?"点「同步书目」或预览本章":"同步书目后，本机独立取可读章节"):
+        (a->connected?"预览本章并确认发送":"伴读期间请保持手机应用在前台");
     return text(p,(box){pad,y,inner,row},a->connected?"在手机完成登录，打开要读的章节":"请让两台设备连接同一可信 Wi-Fi",32,1,0) ||
-           text(p,(box){pad,y+row,inner,row},a->connected?"点击「发送本章」，在这里翻页阅读":"手机负责登录，Kindle 只接收确认的正文",30,1,0) ||
-           text(p,(box){pad,y+2*row,inner,row},"结束伴读后，本机不保留章节",28,1,0);
+           text(p,(box){pad,y+row,inner,row},hint,30,1,0) ||
+           text(p,(box){pad,y+2*row,inner,row},"网页登录状态留在手机",28,1,0);
 }
 
 static int portal_screen(kl_login *d,painter *p,int pad,int line,int gap) {
@@ -1906,6 +2087,7 @@ static int phone_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     show_qr(p,d->qr,y,dot,gap);
     y+=side;
     const char *hint=d->device_grant ? "手机扫码授权一次，Kindle 即可独立阅读" :
+                     offers_shelf(d) ? "点「手机同步」配对并选书，登录留在手机" :
                      d->phone==PHONE_LINK ? "在手机上打开网页，登录状态不会同步" :
                      d->phone==PHONE_SCAN ? "用对应的手机应用扫码，在手机上确认登录" :
                      d->phone==PHONE_CODE ? "用手机扫码授权，获取授权码" :
@@ -1930,10 +2112,10 @@ static int phone_screen(kl_login *d,painter *p,int pad,int line,int gap) {
             d->submit.y+=line+gap;
             rounded(p,d->device,gap,235);
             rounded(p,d->assist,gap,235);
-            rounded(p,d->companion,gap,24);
+            rounded(p,d->companion,gap,offers_shelf(d)?24:235);
             if (text(p,d->device,"本机登录",32,1,0) ||
                 text(p,d->assist,"电脑辅助",32,1,0) ||
-                text(p,d->companion,"手机伴读",32,1,1)) return -1;
+                text(p,d->companion,offers_shelf(d)?"手机同步":"手机伴读",32,1,offers_shelf(d))) return -1;
         }
         d->cookie=(box){d->submit.x+width+gap,d->submit.y,width,line};
         rounded(p,d->cookie,gap,235);
@@ -1942,7 +2124,7 @@ static int phone_screen(kl_login *d,painter *p,int pad,int line,int gap) {
         d->submit.w=(button_width-gap)/2;
         d->companion=(box){d->submit.x+d->submit.w+gap,d->submit.y,d->submit.w,line};
         rounded(p,d->companion,gap,235);
-        if (text(p,d->companion,"手机伴读",32,1,0)) return -1;
+        if (text(p,d->companion,offers_shelf(d)?"手机同步":"手机伴读",32,1,0)) return -1;
     }
     rounded(p,d->submit,gap,device?235:24);
     return text(p,(box){pad,y,inner,line},hint,32,1,0) || text(p,d->submit,button,device?32:34,1,!device);
@@ -2100,13 +2282,14 @@ static int draw(kl_login *d,painter *p) {
     d->phone_input=d->approve=(box){0};
     if (d->portal.input) {
         if (text(p,d->back,"‹ 返回",32,0,0) ||
-            text(p,(box){side+pad,0,w-2*(side+pad),line},"手机填表",36,1,0)) return -1;
+            text(p,(box){side+pad,0,w-2*(side+pad),line},"手机登录",36,1,0)) return -1;
         fill(p,(box){0,line,w,1},195);
         return input_screen(d,p,pad,line,gap);
     }
     if (d->portal.reading) {
-        const char *heading=d->portal.chapter.body?d->portal.chapter.title:"手机伴读";
-        if (text(p,d->back,d->portal.connected?"‹ 结束伴读":"‹ 返回",32,0,0) ||
+        const char *heading=d->portal.reviewing?"同步书目":d->portal.chapter.body?d->portal.chapter.title:
+            offers_shelf(d)?"手机同步":"手机伴读";
+        if (text(p,d->back,d->portal.connected?"‹ 断开连接":"‹ 返回",32,0,0) ||
             text(p,(box){side+pad,0,w-2*(side+pad),line},heading,34,1,0)) return -1;
         fill(p,(box){0,line,w,1},195);
         return reading_screen(d,p,pad,line,gap);
@@ -2118,7 +2301,9 @@ static int draw(kl_login *d,painter *p) {
                       d->assist_state ? "电脑辅助" :
                       d->submitted_phone==PHONE_DEVICE || d->phone==PHONE_WEB ? "网页登录" :
                       d->phone==PHONE_LINK ? "手机网页" : d->phone==PHONE_SCAN ? "扫码登录" :
-                      d->phone ? "手机授权" : d->edit==MAX_FIELDS ? "书源验证" : "书源登录";
+                      d->phone ? "手机授权" :
+                      d->edit==MAX_FIELDS && d->phone_form==INPUT_SUBMITTED ? kl_source_caption(d->title,"书源验证") :
+                      d->edit==MAX_FIELDS ? "书源验证" : "书源登录";
     if (text(p,d->back,"‹ 返回",32,0,0) ||
         text(p,(box){side+pad,0,w-2*(side+pad),line},title,36,1,0)) return -1;
     fill(p,(box){0,line,w,1},195);
@@ -2141,7 +2326,7 @@ static int draw(kl_login *d,painter *p) {
     if (account_fields(d,NULL)) {
         d->phone_input=(box){w-pad-side,line+gap,side,line};
         rounded(p,d->phone_input,gap,235);
-        if (text(p,d->phone_input,"手机填表",32,1,0)) return -1;
+        if (text(p,d->phone_input,"手机登录",32,1,0)) return -1;
         title_width-=side+gap;
     }
     if (text(p,(box){pad,line+gap,title_width,line},kl_source_caption(d->title,"书源登录"),44,0,0)) return -1;

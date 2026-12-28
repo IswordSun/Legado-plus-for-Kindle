@@ -84,6 +84,61 @@ CHECK = """
 """
 
 
+def verify_reader_login(command, server, origin):
+    for kind in ('form', 'web', 'none'):
+        spec = make_sources(origin)[1]
+        if kind == 'form':
+            spec.update(loginUi=[dict(name='登录',type='button',action='login()')],
+                        loginUrl='@js:function login() { return false; }')
+        elif kind == 'web':
+            spec.update(loginUrl='https://example.invalid/login')
+        for interstitial in (False, True):
+            if interstitial:
+                spec.update(loginCheckJs=CHECK)
+            source, = request(command,'import',sources=spec)['result']['files']
+            for op, opts in [('toc', {}), ('toc', {'refresh': True}), ('content', {}),
+                             ('content', {'refresh': True}), ('content', {'cache_only': True})]:
+                server.pages['/protected'] = (200, {'body':'登录提示'}) if interstitial else (401, {})
+                reply = request(command, op, source=source, url=origin+'/protected', **opts)
+                assert reply['errorCode'] == ('SOURCE_LOGIN_CHECK_FAILED' if interstitial else 'SOURCE_LOGIN_REQUIRED'), reply
+                assert reply['offerLogin'] == (kind != 'none') and 'private login detail' not in str(reply), reply
+                assert ('sourceName' in reply) == (kind != 'none'), reply
+            if not interstitial:
+                for op in ('toc','content'):
+                    for status in (403, 503):
+                        server.pages['/protected'] = status, {}
+                        reply = request(command, op, source=source, url=origin+'/protected', refresh=True)
+                        assert reply['errorCode']=='SOURCE_HTTP_FAILED' and 'offerLogin' not in reply, reply
+    print('Form, web and no-login: first read, refresh, background fetch, 401, interstitial, 403 and 503 passed')
+
+
+def verify_shelf_login(command, server, origin):
+    spec = make_sources(origin)[1]
+    spec.update(loginCheckJs=CHECK, loginUi=[dict(name='登录',type='button',action='login()')],
+                loginUrl='@js:function login() { return false; }')
+    source, = request(command,'import',sources=spec)['result']['files']
+    book = request(command,'add_book',book=dict(name=BOOK,author='青禾',source=source,
+                   bookUrl=origin+'/book',tocUrl=origin+'/list'))['result']
+    ref = dict(id=book['id'],binding=book['bindingId'])
+    assert request(command,'refresh_shelf_catalog',**ref)['result']['total']==1
+    server.pages['/list'] = 200, {'body':'登录提示'}
+    for batch in (False,True):
+        reply = request(command,'refresh_shelf_catalog',batch=batch,**ref)
+        assert reply['errorCode']=='SOURCE_LOGIN_CHECK_FAILED' and reply['offerLogin'], reply
+        assert reply['sourceName']==spec['bookSourceName'] and 'private login detail' not in str(reply)
+    assert request(command,'update_settings',hours=1)['ok']
+    scheduled = request(command,'update_tick')['result']
+    assert scheduled['status']=='failed' and 'offerLogin' not in scheduled, scheduled
+    spec.pop('loginUi')
+    spec.pop('loginUrl')
+    assert request(command,'import',sources=spec)['result']['files']==[source]
+    reply = request(command,'refresh_shelf_catalog',**ref)
+    assert reply['errorCode']=='SOURCE_LOGIN_CHECK_FAILED' and not reply['offerLogin'], reply
+    cached = request(command,'toc',source=source,url=book['tocUrl'],book_url=book['bookUrl'])
+    assert len(cached['result'])==1 and cached['result'][0]['url']==origin+'/read', cached
+    print('Manual catalog login capability, silent scheduled failure and preserved catalog passed')
+
+
 def verify(command, server, origin):
     def run(op, **params):
         reply = request(command, op, **params)
@@ -178,6 +233,10 @@ if __name__ == '__main__':
         os.environ['KL_SOURCE_CACHE'] = tmp + '/private'
         os.environ['KL_SOURCE_SESSION'] = tmp + '/session'
         command = [str(args.worker.resolve()), tmp]
+        with replay() as (server, origin):
+            verify_reader_login([command[0], tmp+'/reader'],server,origin)
+        with replay() as (server, origin):
+            verify_shelf_login([command[0], tmp+'/catalog'],server,origin)
         with replay() as (server, origin):
             fields, expected = verify(command, server, origin)
             verify_variants(command, server, origin)

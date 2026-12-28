@@ -141,6 +141,8 @@ int kl_book_cached(const kl_worker *worker);
 enum { KL_SOURCE_WAIT_MAX = 24 * 60 * 60, KL_RETRY_STAMP = 24 };
 time_t kl_book_retry_at(const kl_worker *worker, time_t now);
 int kl_book_retry_stamp(time_t now, time_t retry, char stamp[KL_RETRY_STAMP]);
+int kl_book_login_required(const char *code);
+void kl_book_read_error(const kl_worker *worker, char *code, size_t capacity);
 const char *kl_book_rule_problem(const char *code);
 size_t kl_book_find_chapter(const kl_book *book, const char *url);
 int kl_book_position_path(char *path, size_t capacity, const char *progress, const char *id, const char *binding);

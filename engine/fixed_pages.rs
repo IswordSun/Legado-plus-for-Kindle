@@ -217,24 +217,46 @@ pub(super) fn install(directory: &Path, original: &Path, extension: &str, fallba
 }
 
 // Use the same isolated, memory-limited rasterizer for large inline illustrations.
-pub(super) fn epub_image(directory: &Path, path: &str, media: fixed_epub::Media, width: usize, height: usize)
+pub(super) fn epub_image(directory: &Path, path: &str, media: fixed_epub::Media, width: usize, height: usize, cover: bool)
     -> Result<Vec<u8>, Box<dyn Error>>
 {
     let page = fixed_epub::Page::cover(path, media);
     let args = fixed_epub::View::single(0, &page).arguments([width, height, 0, 0, 0, 0].map(|n| n.to_string()));
-    decoder("epub-cover", &directory.join("book.epub"), &args, width * height + 128 * 1024)
+    let (mode, channels) = if cover { ("epub-cover", 3) } else { ("epub-inline", 1) };
+    decoder(mode, &directory.join("book.epub"), &args, width * height * channels + 128 * 1024)
 }
 
-pub(super) fn install_epub(directory: &Path, extension: &str, book: &epub::Publication,
-                            index: fixed_epub::Index, cover: Option<fixed_epub::Page>) -> Result<(), Box<dyn Error>> {
+fn epub_preview(directory: &Path, index: &fixed_epub::Index, cover: Option<&fixed_epub::Page>)
+    -> Result<Option<Vec<u8>>, Box<dyn Error>>
+{
     let cover_png = |page| {
         let args = fixed_epub::View::single(0, page).arguments(["224", "336", "0", "0", "0", "0"].map(str::to_owned));
         decoder("epub-cover", &directory.join("book.epub"), &args, 512 * 1024)
     };
-    let mut png = cover.as_ref().and_then(|page| cover_png(page).ok());
-    if png.is_none() {
-        png = index.pages.first().and_then(Option::as_ref).map(cover_png).transpose()?;
+    if let Some(png) = cover.and_then(|page| cover_png(page).ok()) { return Ok(Some(png)); }
+    index.pages.first().and_then(Option::as_ref).map(cover_png).transpose()
+}
+
+pub(super) fn original_preview(directory: &Path, width: usize, height: usize) -> Option<Vec<u8>> {
+    if !directory.join(INDEX).is_file() {
+        return epub::scaled_cover(directory, width, height);
     }
+    let book = load(directory).ok()?;
+    if let Some(layout) = book.epub {
+        // The designated cover may be separate from the first page.
+        let mut file = File::open(directory.join("book.epub")).ok()?;
+        let epub::Inspected::Fixed(_, _, cover) = epub::inspect(&mut file, &book.title).ok()? else { return None; };
+        return epub_preview(directory, &layout, cover.as_ref()).ok().flatten();
+    }
+    let name = match book.extension.as_str() {
+        "pdf" => "original.pdf", "cbz" => "original.cbz", _ => return None,
+    };
+    decoder("cover", &directory.join(name), &[], 512 * 1024).ok()
+}
+
+pub(super) fn install_epub(directory: &Path, extension: &str, book: &epub::Publication,
+                            index: fixed_epub::Index, cover: Option<fixed_epub::Page>) -> Result<(), Box<dyn Error>> {
+    let png = epub_preview(directory, &index, cover.as_ref())?;
     let book = Publication { title: book.title.clone(), author: book.author.clone(), extension: extension.into(),
         pages: index.pages.len(), epub: Some(index) };
     write_book(directory, book, png.as_deref())

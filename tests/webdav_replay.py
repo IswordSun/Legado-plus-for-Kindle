@@ -15,7 +15,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 from urllib.parse import quote, unquote
-from zlib import compress, crc32
+from zlib import compress, crc32, decompress
 
 from source_replay import request
 from local_fb2_replay import fb2, zipped_fb2
@@ -774,7 +774,9 @@ def cloud_cover_roundtrip(root, worker):
         version, raw = http.covers[path]
         thumbnail = b64decode(json.loads(raw), validate=True)
         assert sha256(thumbnail).hexdigest() == image and unpack(">II", thumbnail[16:24]) == (360, 540)
-        assert thumbnail[25] == 0  # 8-bit grayscale
+        assert thumbnail[24:26] == bytes((8, 2))  # RGB over a white matte
+        assert decompress(thumbnail[41:41+int.from_bytes(thumbnail[33:37], "big")]) == (
+            b"\0" + bytes([132, 157, 182]) * 360) * 540
 
         http.covers[path] = (version, json.dumps(b64encode(b"damaged").decode()).encode())
         assert sync(b)["added"] == 2 and all(not row.get("coverFile") for row in b.shelf())

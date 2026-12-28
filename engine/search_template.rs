@@ -4,6 +4,36 @@ use std::{borrow::Cow, sync::LazyLock};
 
 pub(super) const KEY: &str = "{{key}}";
 
+// Some scripts concatenate the literal search term into a query, leaving
+// page templates for the next pass. Defer only complete, unchanged values
+// until address() knows the charset. Never re-run the source's script.
+pub(super) fn defer_script_key(rule: &mut String, key: &str) {
+    if !key.contains(['&', '#', '%', '+', '{', '<']) { return; }
+    let (address, _) = super::split_url_options(rule);
+    let Some((prefix, _)) = address.split_once('?') else { return };
+    if prefix.contains('#') || prefix.starts_with("data:") { return; }
+    let mut cursor = prefix.len() + 1;
+    let mut end = address.len();
+    while let Some(offset) = rule[cursor..end].find(['=', '&', '#']) {
+        cursor += offset + 1;
+        match rule.as_bytes()[cursor - 1] {
+            b'#' => break,
+            b'&' => continue,
+            _ => (),
+        }
+        if rule[cursor..end].strip_prefix(key)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(['&', '#']))
+        {
+            rule.replace_range(cursor..cursor + key.len(), KEY);
+            end = end - key.len() + KEY.len();
+            cursor += KEY.len();
+        }
+        // Skip any '=' inside this value. Stop at a real fragment.
+        let Some(next) = rule[cursor..end].find(['&', '#']) else { break };
+        cursor += next;
+    }
+}
+
 // Old imports saved e.g. "?{{key}}={{key}}". Only repair exact repeated
 // pairs in a search query at request time. Never rewrite the stored source.
 pub(super) fn restore_query(rule: &str) -> Option<String> {

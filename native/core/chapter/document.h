@@ -78,13 +78,6 @@ typedef struct {
        Empty responses, plain whitespace and recovered markup are not pages. */
     int empty_page;
 } kl_core_document;
-/* Bilingual and translation-only views use the carrier's base underline
-   range. Original text uses that range when it is a foreign translation. */
-static inline int kl_core_document_foreign_view(const kl_core_document *doc,kl_core_text_display display){
-    return doc->native_foreign&&doc->translation_mark_count&&
-        (display==KL_CORE_TEXT_WITH_TRANSLATION||display==KL_CORE_TEXT_TRANSLATION_ONLY||
-         (display==KL_CORE_TEXT_ORIGINAL&&!doc->native_cht2s));
-}
 int kl_core_document_image_styles(kl_core_document *doc,const char *html,size_t len,const char *css,size_t css_len);
 int kl_core_document_epub_styles(kl_core_document *doc,const char *html,size_t len,const char *css,size_t css_len);
 int kl_core_document_imported_epub_styles(kl_core_document *doc,const char *html,size_t len,const char *css,size_t css_len);

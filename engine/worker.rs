@@ -72,6 +72,8 @@ mod shelf_catalog;
 mod book_export;
 #[path = "kindle_book_link.rs"]
 mod book_link;
+#[path = "kindle_phone_shelf.rs"]
+mod phone_shelf;
 #[path = "kindle_android_sync.rs"]
 mod android_sync;
 #[path = "kindle_android_books.rs"]
@@ -99,6 +101,64 @@ const MAX_SHELF_INTRO: usize = 2048;
 #[derive(Debug, thiserror::Error)]
 #[error("response exceeds 4 MiB")]
 struct ChapterEncodingRequired;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{resource} unavailable ({code})")]
+struct SourceAccessIssue {
+    resource: &'static str,
+    code: &'static str,
+    login_source: Option<String>,
+}
+
+impl SourceAccessIssue {
+    async fn new(core: &ReaderCore, source: &str, resource: &'static str, code: &'static str) -> Self {
+        use reader_core::model::book_source::BookSource;
+        use reader_core::parser::js::source_login;
+        // Consult only the failed book's source, even in a multi-source operation.
+        // Do not run the source's login script to find out whether it has a form.
+        let spec = core.read_source(source, None).await.ok()
+            .and_then(|text| serde_json::from_str::<BookSource>(&text).ok());
+        let login_source = spec.filter(|s| {
+            let kind = source_login::kind(s.login_ui.as_deref(), s.login_url.as_deref(), s.login_check_js.as_deref());
+            matches!(kind, Some("loginForm" | "loginWeb")) &&
+                (matches!(code, "SOURCE_LOGIN_REQUIRED" | "SOURCE_LOGIN_CHECK_FAILED") ||
+                 source_login::status(&s.book_source_url) != "signedIn")
+        }).map(|s| s.book_source_name);
+        Self { resource, code, login_source }
+    }
+}
+
+// Only explicit authentication errors need a second source lookup. Keep the
+// original error (including Retry-After) for all other failures.
+async fn reading_result<T>(core: &ReaderCore, source: &str, resource: &'static str,
+                           result: Result<T, ReaderCoreError>) -> Result<T, Box<dyn Error>> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => match error_code(&error) {
+            code @ ("SOURCE_LOGIN_REQUIRED" | "SOURCE_LOGIN_CHECK_FAILED") =>
+                Err(SourceAccessIssue::new(core, source, resource, code).await.into()),
+            _ => Err(error.into()),
+        },
+    }
+}
+
+// Some scripts swallow failed detail requests and construct a catalog address
+// from an empty JSON value. An ordinary missing tocUrl still uses the book URL.
+fn empty_inline_catalog(toc: &str) -> bool {
+    let Some((header, tail)) = toc.trim().split_once(',') else { return false };
+    if !header.starts_with("data:") || !header.ends_with(";base64") { return false; }
+    // An optional request-options object follows the encoded payload.
+    let payload = tail.split(',').next().unwrap_or_default().trim();
+    if payload.is_empty() { return true; }
+    if payload.len() > 256 { return false; }
+    let Ok(data) = BASE64.decode(payload) else { return false };
+    match serde_json::from_slice::<Value>(&data) {
+        Ok(Value::Object(map)) => map.is_empty(),
+        Ok(Value::Array(items)) => items.is_empty(),
+        Ok(Value::Null) => true,
+        _ => false,
+    }
+}
 
 #[derive(Default)]
 struct ResponseSize(usize);
@@ -172,6 +232,7 @@ enum Request {
     UploadBooks { address: Ipv4Addr, netmask: Option<Ipv4Addr> },
     AuthorizeBrowser { address: Ipv4Addr, netmask: Ipv4Addr, mode: String, url: String, qr: Option<String> },
     PhoneInput { address: Ipv4Addr, netmask: Ipv4Addr, source: String, revision: String },
+    PhoneShelf { source: String, revision: String, books: Vec<phone_shelf::Selection> },
     FixedPage { url: String, index: usize, view: fixed_pages::Viewport, #[serde(default)] raw: bool },
     Sources,
     SetSource { source: String, enabled: bool },
@@ -185,6 +246,10 @@ enum Request {
         source_offset: usize,
         #[serde(default, rename = "sourceResume")]
         source_resume: Option<String>,
+        #[serde(default, rename = "retryLogin")]
+        retry_login: Option<String>,
+        #[serde(default, rename = "loginOffset")]
+        login_offset: Option<usize>,
         #[serde(default)]
         preview: bool,
     },
@@ -447,6 +512,18 @@ struct SearchHit {
     source: String,
     source_name: String,
     book_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_chapter: Option<String>,
+}
+
+// A rule can include the upstream site in the latest chapter caption. Keep
+// this display-only text separate from both the account and the book binding.
+fn search_chapter_label(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let mut text = raw[..raw.floor_char_boundary(255)].split_whitespace().collect::<Vec<_>>().join(" ");
+    text.retain(|ch| !ch.is_control());
+    let text = text.trim_end_matches([' ', '·']);
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn read_shelf(state: &Path) -> Result<Vec<ShelfBook>, Box<dyn Error>> {
@@ -949,6 +1026,8 @@ struct SearchBatch<'a> {
     offset: usize,
     preview: bool,
     resume: Option<&'a str>,
+    retry_login: Option<&'a str>,
+    login_offset: Option<usize>,
 }
 
 // One byte per source in the sorted, enabled list. Keep this in the current
@@ -956,6 +1035,8 @@ struct SearchBatch<'a> {
 const MAX_RESUME_SOURCES: usize = 16384;
 const SEARCH_PENDING: u8 = b'p';
 const SEARCH_DELIVERED: u8 = b's';
+const SEARCH_SCRIPT_LOGIN: u8 = b'a';
+const SEARCH_LOGIN_PAGE: usize = 8;
 const SEARCH_ERRORS: [(&str, &str); 10] = [
     ("WEBVIEW_REQUIRED", "webViewRequired"),
     ("SCRIPT_TIMEOUT", "jsTimedOut"),
@@ -975,11 +1056,7 @@ fn search_cursor(context: &sha2::Sha256, states: &[u8]) -> String {
     format!("{id:x}{}", std::str::from_utf8(states).expect("ASCII search states"))
 }
 
-fn resume_states(context: &sha2::Sha256, token: &str, states: &mut [u8]) {
-    let Some(saved) = token.as_bytes().get(64..) else { return };
-    if saved.len() != states.len() || !saved.is_ascii() || search_cursor(context, saved) != token {
-        return;
-    }
+fn resume_states(saved: &[u8], states: &mut [u8]) {
     // Complete outstanding work before retrying failures, even if a slow
     // source preceded a fast one. Never spend each deadline on the same errors.
     if saved.contains(&SEARCH_PENDING) {
@@ -988,6 +1065,35 @@ fn resume_states(context: &sha2::Sha256, token: &str, states: &mut [u8]) {
         for (state, &old) in states.iter_mut().zip(saved) {
             if old == SEARCH_DELIVERED { *state = old; }
         }
+    }
+}
+
+fn can_login(item: &reader_core::dto::BookSourceMeta) -> bool {
+    item.file_name.len() < 256 && item.capabilities.iter().any(|kind| matches!(kind.as_str(), "loginForm" | "loginWeb"))
+}
+
+fn login_candidate(item: &reader_core::dto::BookSourceMeta, state: u8) -> bool {
+    let error = SEARCH_ERRORS.get(state.wrapping_sub(b'0') as usize).map(|e| e.0);
+    (matches!(error, Some("SOURCE_LOGIN_REQUIRED" | "SOURCE_LOGIN_CHECK_FAILED")) ||
+     state == SEARCH_SCRIPT_LOGIN) && can_login(item)
+}
+
+// Page the choices locally. No extra network requests and no unbounded list of
+// source names in either the response or the Kindle UI.
+fn search_logins(summary: &mut Value, sources: &[reader_core::dto::BookSourceMeta], states: &[u8], offset: usize) {
+    let mut rows = Vec::new();
+    let mut count = 0;
+    for (item, &state) in sources.iter().zip(states) {
+        if !login_candidate(item, state) { continue; }
+        if count >= offset && rows.len() < SEARCH_LOGIN_PAGE {
+            rows.push(json!({"source": item.file_name, "name": &item.name[..item.name.floor_char_boundary(255)],
+                             "script": state == SEARCH_SCRIPT_LOGIN}));
+        }
+        count += 1;
+    }
+    if count > 0 {
+        summary["loginSources"] = Value::Array(rows);
+        summary["loginCount"] = json!(count);
     }
 }
 
@@ -1013,8 +1119,14 @@ async fn search_hits(
     let start = if batch.resume.is_none() && batch.offset < sources.len() { batch.offset } else { 0 };
     let total = sources.len() - start;
     let mut states = vec![SEARCH_PENDING; total];
-    let resumable = start == 0 && source.is_none() && (2..=MAX_RESUME_SOURCES).contains(&total) &&
+    let resumable = start == 0 && source.is_none() && (1..=MAX_RESUME_SOURCES).contains(&total) &&
+        (total > 1 || alternate.is_none()) &&
         (batch.preview || batch.resume.is_some() || alternate.is_some());
+    let targeted = batch.retry_login.is_some() || batch.login_offset.is_some();
+    if targeted && (!resumable || batch.resume.is_none() || alternate.is_some() ||
+                    (batch.retry_login.is_some() && batch.login_offset.is_some())) {
+        return Ok(json!({"staleSearch": true}));
+    }
     let mut context = sha2::Sha256::default();
     if resumable {
         use sha2::Digest;
@@ -1024,14 +1136,38 @@ async fn search_hits(
             context.update(serde_json::to_vec(&(&item.file_name, &item.name, item.file_size, item.modified_at))?);
         }
         if let Some(token) = batch.resume {
-            resume_states(&context, token, &mut states);
+            let saved = token.as_bytes().get(64..).filter(|saved| saved.len() == total &&
+                saved.is_ascii() && search_cursor(&context, saved) == token);
+            if targeted {
+                // Do not fall back to a fresh full search on a stale login.
+                let Some(saved) = saved else { return Ok(json!({"staleSearch": true})); };
+                if let Some(offset) = batch.login_offset {
+                    let mut result = json!({});
+                    search_logins(&mut result, &sources, saved, offset);
+                    return Ok(result);
+                }
+                states.copy_from_slice(saved);
+            } else if let Some(saved) = saved {
+                resume_states(saved, &mut states);
+            }
         }
     }
-    let reserve = if resumable { total + 1024 } else { 1024 };
+    let retry = if let Some(file) = batch.retry_login {
+        let Some(index) = sources.iter().position(|item| item.file_name == file) else {
+            return Ok(json!({"staleSearch": true}));
+        };
+        if !login_candidate(&sources[index], states[index]) {
+            return Ok(json!({"staleSearch": true}));
+        }
+        states[index] = SEARCH_PENDING;
+        Some(index)
+    } else { None };
+    // Each choice has two strings of at most 255 UTF-8 bytes, possibly JSON escaped.
+    let reserve = if resumable { total + 1024 + SEARCH_LOGIN_PAGE * 3200 } else { 1024 };
     let per_source = Duration::from_secs(if source.is_some() { 15 } else { 8 });
     let deadline = Instant::now() + Duration::from_secs(24);
-    let pending = sources.into_iter().skip(start).enumerate().zip(states.clone())
-        .filter_map(|(job, state)| (state == SEARCH_PENDING).then_some(job));
+    let pending = sources.iter().skip(start).enumerate().zip(states.clone())
+        .filter_map(|(job, state)| (state == SEARCH_PENDING && retry.is_none_or(|i| job.0 == i)).then_some(job));
     let mut jobs = stream::iter(pending).map(|(index, item)| async move {
         let result = timeout(per_source, async {
             if batch.personal {
@@ -1076,8 +1212,13 @@ async fn search_hits(
                     Ok(Err(error)) => error_code(&error),
                     _ => "",
                 };
-                states[index] = SEARCH_ERRORS.iter().position(|&(name, _)| name == code)
-                    .map_or(b'x', |n| b'0' + n as u8);
+                states[index] = if code == "SOURCE_SCRIPT_FAILED" && resumable && alternate.is_none() &&
+                    can_login(item) && reader_core::parser::js::source_login::status(&item.url) != "signedIn" {
+                    // Some scripts fail without an HTTP status. Never describe this as a confirmed expiry.
+                    SEARCH_SCRIPT_LOGIN
+                } else {
+                    SEARCH_ERRORS.iter().position(|&(name, _)| name == code).map_or(b'x', |n| b'0' + n as u8)
+                };
                 continue;
             }
         };
@@ -1097,6 +1238,7 @@ async fn search_hits(
                 name: book.name, author: book.author, book_url: book.book_url,
                 source: item.file_name.clone(),
                 source_name: item.name[..item.name.floor_char_boundary(255)].to_owned(),
+                last_chapter: search_chapter_label(book.last_chapter.as_deref()),
             };
             let size = serde_json::to_vec(&hit)?.len() + 1;
             if hits.len() >= MAX_SEARCH_HITS || encoded_bytes + size > MAX_RESPONSE - reserve {
@@ -1130,6 +1272,9 @@ async fn search_hits(
     });
     if resumable && (failed > 0 || unfinished > 0) {
         summary["sourceResume"] = json!(search_cursor(&context, &states));
+        if failed > 0 && alternate.is_none() {
+            search_logins(&mut summary, &sources, &states, 0);
+        }
     }
     // Older callers only understand a contiguous prefix of finished sources.
     if let Some(next) = states.iter().position(|&s| s == SEARCH_PENDING).filter(|&next| next > 0) {
@@ -1605,6 +1750,7 @@ async fn switch_sources(core: &ReaderCore, state: &Path, id: &str, batch: Search
             matches.push(serde_json::to_value(SearchHit {
                 name: current.name.clone(), author: current.author.clone(), source: binding.source.clone(),
                 book_url: binding.book_url.clone(), source_name: source.name[..source.name.floor_char_boundary(255)].to_owned(),
+                last_chapter: None,
             })?);
         }
     }
@@ -2016,6 +2162,8 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
         Request::ImportSourcesUrl { url, subscribe } => source_tools::import_link(core, state, &url, subscribe).await,
         Request::SourceView { filter } => source_tools::view(core, filter).await,
         Request::SetSourceGroup { sources, group } => source_tools::assign(core, state, sources, group).await,
+        Request::PhoneShelf { source, revision, books } =>
+            phone_shelf::receive(core, state, &source, &revision, books).await,
         Request::SourceLogin { source, action, index, revision, layout, form } => {
             // A synced edit must not replace the approved script while it is running.
             let guard = open_state_lock(state, "kindle-sources.lock")?;
@@ -2028,6 +2176,11 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             let spec = serde_json::from_str(&text).map_err(|_| "invalid source")?;
             let mut result = reader_core::parser::js::source_login::run(&spec, state, &action, index,
                 &form.unwrap_or(Value::Null), layout.as_deref(), &hash).map_err(|_| "source login failed")?;
+            // The reader and download queue know the book title, not the source label.
+            // Identify the exact source revision whose form the user is approving.
+            if action == "status" || action == "open" {
+                result["sourceName"] = json!(spec.book_source_name);
+            }
             result["revision"] = json!(hash);
             Ok(result)
         }
@@ -2091,8 +2244,9 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             let batch = SearchBatch { personal: true, ..Default::default() };
             search_hits(core, Some(&source), "", page, None, batch).await
         }
-        Request::SearchSources { source, key, page, source_offset, source_resume, preview } => {
-            let batch = SearchBatch { offset: source_offset, preview, resume: source_resume.as_deref(), personal: false };
+        Request::SearchSources { source, key, page, source_offset, source_resume, preview, retry_login, login_offset } => {
+            let batch = SearchBatch { offset: source_offset, preview, resume: source_resume.as_deref(),
+                retry_login: retry_login.as_deref(), login_offset, personal: false };
             search_hits(core, source.as_deref(), &key, page, None, batch).await
         }
         Request::TestSource { source, key } => test_source(core, &source, &key).await,
@@ -2101,10 +2255,24 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             let cover_deadline = Instant::now() + Duration::from_secs(24);
             let source = json_source_name(&source)?;
             let detail = if from_search {
-                core.kindle_book_info_from_search(source, &url).await?
+                core.kindle_book_info_from_search(source, &url).await
             } else {
-                core.book_info(source, &url, None).await?
+                core.book_info(source, &url, None).await
             };
+            let detail = match detail {
+                Ok(detail) => detail,
+                Err(error) => {
+                    let code = error_code(&error);
+                    if matches!(code, "SOURCE_LOGIN_REQUIRED" | "SOURCE_LOGIN_CHECK_FAILED" | "SOURCE_SCRIPT_FAILED") {
+                        return Err(SourceAccessIssue::new(core, source, "book detail", code).await.into());
+                    }
+                    return Err(error.into());
+                }
+            };
+            if detail.name.trim().is_empty() && detail.author.trim().is_empty() &&
+                detail.toc_url.as_deref().is_some_and(empty_inline_catalog) {
+                return Err(SourceAccessIssue::new(core, source, "book detail", "SOURCE_DETAIL_INCOMPLETE").await.into());
+            }
             let mut result = serde_json::to_value(&detail)?;
             if fetch_cover {
                 let cover = covers::find(core, source, &url, &detail.name, &detail.author, detail.cover_url.as_deref());
@@ -2131,8 +2299,9 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
                 let chapters = if let Some(book) = target.as_ref().filter(|_| refresh) {
                     shelf_catalog::refresh_chapters(core, state, book, scope, info).await?.0
                 } else {
-                    with_reading_context(scope.book_url, Some(&url), None, info,
-                        core.kindle_legado_toc(source, &url, refresh, scope, validate_toc)).await?
+                    let result = with_reading_context(scope.book_url, Some(&url), None, info,
+                        core.kindle_legado_toc(source, &url, refresh, scope, validate_toc)).await;
+                    reading_result(core, source, "catalog", result).await?
                 };
                 if let Some(window) = offline_window {
                     offline_catalog(core, state, source, scope.book_url, &url, &chapters, window).await?
@@ -2200,8 +2369,9 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
                         chapter_title: chapter_name.unwrap_or_default(), chapter_index: chapter_index.unwrap_or(0),
                         is_vip: chapter_vip.unwrap_or(false), next_chapter: next,
                     };
-                    read_book_chapter(core, state, name, book_url.as_deref(),
-                        toc_url.as_deref(), &url, info, refresh).await?
+                    let result = read_book_chapter(core, state, name, book_url.as_deref(),
+                        toc_url.as_deref(), &url, info, refresh).await;
+                    reading_result(core, name, "chapter", result).await?
                 };
                 if chapter.body.trim().is_empty() { return Err("empty chapter content".into()); }
                 let mut result = json!({"body": chapter.body});
@@ -2391,7 +2561,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             update_shelf(state, ShelfUpdate::Switch { id, current, target, bookmark: None })
         }
         Request::SwitchSources { id, source_offset, source_resume } => {
-            let batch = SearchBatch { offset: source_offset, preview: false, resume: source_resume.as_deref(), personal: false };
+            let batch = SearchBatch { offset: source_offset, resume: source_resume.as_deref(), ..Default::default() };
             switch_sources(core, state, &id, batch).await
         }
         Request::PrepareSwitch { id, source, url, progress } =>
@@ -2439,7 +2609,7 @@ async fn run() -> Result<Value, Box<dyn Error>> {
         return upload::authorize(&state, address, netmask, &mode, &url, qr, option.is_some()).await;
     }
     if let Request::PhoneInput { address, netmask, source, revision } = request {
-        return upload::phone_input(&state, address, netmask, source, revision).await;
+        return upload::phone_input(&state, address, netmask, source, revision, option.is_some()).await;
     }
     if let Request::AppUpdate { install } = request {
         return app_update::run(&state, install.as_deref()).await;
@@ -2546,7 +2716,14 @@ async fn main() -> io::Result<()> {
             None if error.is::<reader_core::service::sync_webdav::StrongEtagRequired>() =>
                 json!({ "ok": false, "error": error.to_string(), "errorCode": "WEBDAV_STRONG_ETAG_REQUIRED" }),
             None => {
-                if let Some(import) = error.downcast_ref::<SourceImportError>() {
+                if let Some(issue) = error.downcast_ref::<SourceAccessIssue>() {
+                    let mut response = json!({ "ok": false, "error": issue.to_string(), "errorCode": issue.code,
+                                               "offerLogin": issue.login_source.is_some() });
+                    if let Some(name) = &issue.login_source {
+                        response["sourceName"] = json!(name);
+                    }
+                    response
+                } else if let Some(import) = error.downcast_ref::<SourceImportError>() {
                     json!({ "ok": false, "error": import.to_string(), "errorCode": import.code() })
                 } else if let Some(import) = error.downcast_ref::<dictionaries::ImportError>() {
                     json!({ "ok": false, "error": import.to_string(), "errorCode": import.code() })

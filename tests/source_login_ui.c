@@ -49,6 +49,8 @@ static kl_core_event up;
 static int stage;
 kl_login *login_from_library(kl_core_eink *, kl_core_font *, const char *, const char *, const char *, int);
 void personal_shelf_layout(kl_core_eink *,kl_core_font *);
+void run_download(kl_downloads *,kl_download_task *);
+void check_phone_search(kl_login **,kl_core_eink *,kl_core_font *,const char *);
 
 int present_buffer(kl_core_eink *display,int intent,uint32_t footer) {
     return !kl_core_eink_draw_page(display);
@@ -399,6 +401,26 @@ static void expect_command(kl_login *d,const char *command) {
 // and a long authority split over several lines in the browser header.
 static void assist_layout(void) {
     kl_login d={.edit=-1};
+    const char opened[]="{\"result\":{\"outcome\":\"opened\",\"status\":\"signedIn\"}}";
+    const char grant[]="{\"result\":{\"outcome\":\"authorized\",\"status\":\"signedIn\"}}";
+    const char success[]="{\"result\":{\"outcome\":\"success\",\"status\":\"signedIn\"}}";
+    d.phone_form=INPUT_SUBMITTED;
+    assert(reply(&d,opened,strlen(opened))==KL_LOGIN_WAIT && !kl_login_completed(&d,KL_LOGIN_CANCEL));
+    assert(!kl_login_phone_source(&d));
+    assert(reply(&d,success,strlen(success))==KL_LOGIN_SUCCESS && !kl_login_phone_source(&d));
+    d.phone_form=INPUT_SUBMITTED;
+    assert(reply(&d,grant,strlen(grant))==KL_LOGIN_WAIT && kl_login_completed(&d,KL_LOGIN_CANCEL));
+    assert(kl_login_phone_source(&d));
+    kl_login code={.edit=MAX_FIELDS,.phone_form=INPUT_SUBMITTED,.redraw=1};
+    strcpy(code.title,"📖 灯塔书库 · 验证长书源名称在不同尺寸下不影响返回和键盘");
+    assert(!kl_core_text_input_init_with_limit(&code.entry,"",96));
+    kl_core_text_input_set_mode(&code.entry,KL_CORE_TEXT_NUMBER);
+    assert(!kl_login_paint(&code,&screen,app.reader.chrome));
+    assert(code.back.w>0 && code.back.h>0 && code.back.x+code.back.w<screen.xres/2);
+    assert(!kl_login_completed(&d,KL_LOGIN_LOGOUT) && !kl_login_completed(&d,KL_LOGIN_SHELF));
+    d.unverified=1;
+    assert(!kl_login_completed(&d,KL_LOGIN_CANCEL));
+    d=(kl_login){.edit=-1};
     d.job.pid=1; // display the interactive choices only
     int w=screen.xres,h=screen.yres;
     const char *host="wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww.example.invalid";
@@ -445,6 +467,33 @@ static void assist_layout(void) {
     assert(!kl_login_paint(&d,&screen,app.reader.chrome));
     d.redraw=d.portal.connected=1;
     assert(!kl_login_paint(&d,&screen,app.reader.chrome));
+    assert(!offers_shelf(&d));
+    strcpy(d.host,"fanqienovel.com");
+    memset(d.approved_revision,'a',64);
+    assert(offers_shelf(&d));
+    d.redraw=d.portal.reviewing=1;
+    d.portal.connected=0;
+    const char *book="{\"title\":\"海岛来信 · 书名很长的第一个版本\",\"bookId\":\"1234567890\",\"chapterId\":\"123\"}";
+    for (int i=0;i<8;++i) assert(!selected_book(book,strlen(book),&d.portal));
+    assert(!strcmp(d.portal.suffixes[0],"67890"));
+    assert(!kl_login_paint(&d,&screen,app.reader.chrome));
+    assert(d.approve.w && d.approve.y+d.approve.h<=h && d.portal.limit>=1);
+    if (d.portal.limit<8) {
+        box more=d.portal.more;
+        assert(more.w && more.x+more.w<d.approve.x);
+        assert(!tap(&d,w,h,more.x+1,more.y+1));
+        assert(d.portal.first==d.portal.limit && !kl_login_paint(&d,&screen,app.reader.chrome));
+    }
+    d.redraw=d.portal.importing=1;
+    assert(!kl_login_paint(&d,&screen,app.reader.chrome) && !d.approve.w && !d.portal.more.w);
+    d.portal.importing=0;
+    d.portal.completed=8;
+    d.redraw=1;
+    assert(!kl_login_paint(&d,&screen,app.reader.chrome) && d.approve.y+d.approve.h<=h);
+    assert(tap(&d,w,h,d.approve.x+1,d.approve.y+1)==KL_LOGIN_SHELF);
+    d.portal.reviewing=0;
+    d.portal.connected=1;
+    strcpy(d.host,host);
     d.portal.chapter.body=calloc(PHONE_CHAPTER_BYTES+1,1);
     assert(d.portal.chapter.body);
     strcpy(d.portal.chapter.title,"手机伴读");
@@ -994,6 +1043,78 @@ static void phone_reading_tick(kl_login *d,int64_t until) {
     assert(!kl_login_paint(d,&screen,app.reader.chrome));
 }
 
+static void await_reading_reply(kl_worker *job) {
+    int ready;
+    int64_t until=login_ms()+20000;
+    while (!(ready=kl_worker_poll(job))) {
+        assert(login_ms()<until);
+        poll(NULL,0,10);
+    }
+    assert(ready>0);
+}
+
+void render_test_book(const kl_selection *selected,kl_content_mode mode) {
+    kl_book book={0};
+    strcpy(book.source,selected->source);
+    strcpy(book.book_url,selected->book_url);
+    strcpy(book.toc_url,selected->toc);
+    strcpy(book.reading_name,selected->title);
+    strcpy(book.reading_author,selected->author);
+    kl_worker job={0};
+    assert(!kl_book_request_toc(&book,0,0,&job,app.program,app.worker_state));
+    await_reading_reply(&job);
+    assert(!kl_book_take_toc(&book,&job) && book.linear_count==2);
+    kl_worker_close(&job);
+    kl_core_reader_style style;
+    kl_core_reader_style_default(&style,app.font,42);
+    style.ppi=app.ppi;
+    for (size_t i=0;i<2;++i) {
+        assert(!kl_book_request(&book,i,mode,&job,app.program,app.worker_state,0));
+        await_reading_reply(&job);
+        prepared_chapter chapter={0};
+        assert(!prepare_chapter(&chapter,&job,&style,screen.xres,screen.yres,app.menu_font,
+                                app.font,book.chapters[i].name,0));
+        kl_worker_close(&job);
+        assert(strstr(chapter.text,i ? "海岛来信第2章" : "海岛来信第1章"));
+        assert(!kl_core_reader_render_body(&chapter.reader,screen.render_buffer,screen.line_length));
+        if (mode==KL_CONTENT_READ) save_screen(i ? "input-online-2.pgm" : "input-online-1.pgm");
+        else save_screen(i ? "input-offline-2.pgm" : "input-offline-1.pgm");
+        release_prepared(&chapter);
+    }
+    kl_book_close(&book);
+}
+
+static int read_shared_entry(const char *json,size_t n,void *opaque) {
+    kl_book *book=opaque;
+    char id[33],binding[33],path[128];
+    assert(!book->source[0]);
+    assert(!kl_core_json_str(json,n,"id",id,sizeof(id)));
+    assert(!kl_core_json_str(json,n,"bindingId",binding,sizeof(binding)));
+    assert(!kl_core_json_str(json,n,"source",book->source,sizeof(book->source)));
+    assert(!kl_core_json_str(json,n,"bookUrl",book->book_url,sizeof(book->book_url)));
+    assert(!kl_core_json_str(json,n,"tocUrl",book->toc_url,sizeof(book->toc_url)));
+    assert(!kl_core_json_str(json,n,"name",book->reading_name,sizeof(book->reading_name)));
+    assert(!kl_core_json_str(json,n,"author",book->reading_author,sizeof(book->reading_author)));
+    assert(!kl_book_position_path(path,sizeof(path),"progress",id,binding));
+    kl_worker job={0};
+    assert(!kl_book_request_toc(book,1,0,&job,app.program,app.worker_state));
+    await_reading_reply(&job);
+    assert(!kl_book_take_toc(book,&job));
+    kl_worker_close(&job);
+    kl_position saved;
+    size_t index=kl_book_position(book,path,&saved);
+    assert(index==1 && !saved.anchor && !strcmp(kl_chapter_label(&book->chapters[index]),"第2章"));
+    size_t next=kl_book_adjacent_chapter(book,index,1);
+    assert(next==2 && !kl_book_request(book,next,KL_CONTENT_REFRESH,&job,app.program,app.worker_state,0));
+    await_reading_reply(&job);
+    size_t length;
+    char *content=kl_book_take_content(&job,&length);
+    assert(content && length && strstr(content,"海岛来信第3章"));
+    free(content);
+    kl_worker_close(&job);
+    return 0;
+}
+
 static void phone_reading_tests(kl_login *d) {
     int previously_signed=d->signed_in;
     wifi_unavailable=1;
@@ -1011,6 +1132,31 @@ static void phone_reading_tests(kl_login *d) {
     while (!d->portal.connected) phone_reading_tick(d,until);
     assert(!*d->portal.pairing && !d->portal.qr[0]);
     save_screen("reading-connected.pgm");
+    if (getenv("KL_TEST_PHONE_SHELF")) {
+        while (!d->portal.reviewing) phone_reading_tick(d,until);
+        assert(d->portal.selected==2 && !d->portal.job.pid && d->approve.w);
+        save_screen("reading-review.pgm");
+        FILE *done=fopen("review.ready","wx");
+        assert(done && !fclose(done));
+        while (access("phone.stopped",F_OK)) {assert(login_ms()<until);poll(NULL,0,50);}
+        assert(!run_action(d,d->approve) && d->portal.importing);
+        while (d->portal.importing) phone_reading_tick(d,until);
+        assert(!d->portal.error && d->portal.completed==2);
+        save_screen("reading-import.pgm");
+        assert(!strcmp(d->portal.results[0],"已定位章节"));
+        assert(!strcmp(d->portal.results[1],"未能匹配"));
+        assert(run_action(d,d->approve)==KL_LOGIN_SHELF);
+        kl_book book={0};
+        kl_worker job={0};
+        const char request[]="{\"op\":\"shelf\"}";
+        assert(!kl_worker_start(&job,app.program,app.worker_state,request,sizeof(request)-1));
+        await_reading_reply(&job);
+        assert(!kl_core_json_array_view(job.reply,job.length,"result",read_shared_entry,&book));
+        assert(*book.source);
+        kl_book_close(&book);
+        kl_worker_close(&job);
+        return;
+    }
     int w=screen.xres,h=screen.yres;
     phone_chapter *c=&d->portal.chapter;
     for (int i=0;i<2;++i) {
@@ -1179,8 +1325,211 @@ static void sample_account(const char *name) {
     kl_login_close(&d);
 }
 
+static void wait_reader_request(void) {
+    int64_t until=login_ms()+45000;
+    while (app.worker.pid) {
+        assert(login_ms()<until);
+        poll(NULL,0,10);
+        finish_request(&app);
+    }
+}
+
+static void reader_login_layout(void) {
+    kl_book book={.source="test.legado.json",.book_url="local",.linear_count=2,.new_count=1};
+    app.book=&book;
+    app.reader.width=screen.xres;
+    app.reader.height=screen.yres;
+    for (int i=0;i<2;i++) {
+        book.count=i?2:0;
+        failure_layout l=arrange_failure(&app);
+        assert(l.retry.x+l.retry.w<screen.xres && l.retry.y+l.retry.h<screen.yres);
+        assert(failure_hit(&l,l.retry.x+l.retry.w/2,l.retry.y+l.retry.h/2)==OPEN_RETRY);
+        if (i) assert(l.directory.w && l.directory.x+l.directory.w<l.retry.x);
+        else assert(!l.directory.w);
+    }
+    toc_layout t=arrange_toc(&app);
+    assert(t.update.w>0 && t.refresh.w>0 && t.update.x+t.update.w<t.refresh.x &&
+           t.refresh.x+t.refresh.w<t.updates.x && t.refresh.y+t.refresh.h<t.rows.y);
+    assert(t.download.w>0 && t.download.x+t.download.w<t.update.x);
+    kl_download_task task={.state=KL_DOWNLOAD_FAILED,.error="SOURCE_LOGIN_CHECK_FAILED"};
+    assert(!strcmp(toc_download_label(&task,0),"登录续传"));
+    task.updates=1;
+    assert(!strcmp(toc_download_label(&task,1),"登录续传"));
+    assert(!strcmp(toc_download_label(&task,0),"下载整本"));
+    task.updates=0;
+    const char *ordinary[]={"NETWORK_FAILED","RATE_LIMITED","SOURCE_LOGIN_UNAVAILABLE"};
+    for (size_t j=0;j<sizeof(ordinary)/sizeof(*ordinary);++j) {
+        strcpy(task.error,ordinary[j]);
+        assert(!strcmp(toc_download_label(&task,0),"重试下载"));
+    }
+    int x=screen.xres-kl_core_ui_unit(screen.xres,98),y=kl_core_ui_unit(screen.xres,45);
+    assert(kl_reader_menu_hit(&app.reader,x,y,1,KL_OFFLINE_LOGIN)==KL_MENU_DOWNLOAD);
+    app.book=NULL;
+}
+
+static worker_job refresh_case;
+static size_t login_anchor;
+static int download_case,window_case;
+
+static void reader_queue(void) {
+    static kl_downloads downloads;
+    static char id[33],binding[33],path[128];
+    size_t len=0;
+    char *json=kl_read_text("book.json",65536,&len);
+    assert(json && !kl_core_json_str(json,len,"id",id,sizeof(id)));
+    assert(!kl_core_json_str(json,len,"bindingId",binding,sizeof(binding)));
+    free(json);
+    assert(!mkdir("progress",0700));
+    assert(!kl_book_position_path(path,sizeof(path),"progress",id,binding));
+    app.position=path;
+    app.shelf_id=id;
+    app.shelf_binding=binding;
+    app.shelf_title=app.book->reading_name;
+    downloads=(kl_downloads){.program=app.program,.state=app.worker_state,.progress="progress"};
+    app.downloads=&downloads;
+}
+
+static void expire_reader_download(void) {
+    kl_download_task *task=reader_download(&app,1);
+    assert(task && reader_offline_state(&app)==KL_OFFLINE_AVAILABLE);
+    if (window_case) assert(!kl_download_prepare(app.downloads,task,2));
+    else assert(reader_download_action(&app)==KL_OFFLINE_DOWNLOADING);
+    run_download(app.downloads,task);
+    assert(kl_download_needs_login(task) && task->done==1 && task->total==2);
+    assert(!app.prefetch_attempted);
+    prefetch_next(&app);
+    assert(!app.worker.pid && !app.prefetch_attempted);
+    assert(reader_offline_state(&app)==KL_OFFLINE_LOGIN && !app.request_failed);
+    assert(!strcmp(toc_download_label(task,0),"登录续传"));
+    assert(!paint(&app,&screen,1,READER_MENU,PAINT_SCENE));
+    save_screen("input-download-menu.pgm");
+    assert(!paint_toc(&app,&screen,0,KL_CORE_EINK_UI));
+}
+
+static void retry_reader_case(int after_cancel) {
+    if (download_case) {
+        if (window_case==after_cancel) toggle_download(&app,0);
+        else assert(reader_download_action(&app)==KL_OFFLINE_LOGIN);
+        assert(app.download_login);
+    } else if (refresh_case) select_refresh(&app,refresh_case);
+    else retry_reading(&app);
+    assert(app.login);
+}
+
+static kl_login *login_during_read(const char *source) {
+    static kl_book book;
+    static kl_settings_menu settings;
+    kl_core_font_close(app.reader.chrome);
+    app.reader.chrome=NULL;
+    app.book=&book;
+    app.settings=&settings;
+    app.next_status_check=UINT64_MAX;
+    assert(!kl_book_open(&book,"book.json") && !strcmp(source,book.source));
+    const char *where=getenv("KL_TEST_READ_STAGE");
+    window_case=where && !strcmp(where,"window");
+    download_case=window_case || (where && !strcmp(where,"download"));
+    if (download_case) reader_queue();
+    assert(!open_reading(&app,NULL,0,screen.xres,screen.yres));
+    wait_reader_request();
+    int opening=where && (!strcmp(where,"toc") || !strcmp(where,"first"));
+    if (opening) {
+        assert(opening_failed(&app) && !app.content && app.current==SIZE_MAX);
+        assert(app.requested==(!strcmp(where,"toc")?SIZE_MAX:0));
+    } else {
+        assert(app.current==0 && app.content && strstr(app.content,"临海第一章"));
+        size_t pages=app.reader.layout.page_count;
+        assert(pages>1);
+        for (size_t i=1;i<pages;++i) assert(turn_page(&app,1)==1 && app.reader.page==i);
+        login_anchor=app.reader.anchor;
+        assert(login_anchor && !save_position(&app));
+        if (where && !strcmp(where,"refresh")) refresh_case=REFRESH_CHAPTER;
+        if (where && !strcmp(where,"update")) refresh_case=REFRESH_TOC;
+        if (!download_case) {
+            if (refresh_case) select_refresh(&app,refresh_case);
+            else assert(turn_page(&app,1)>0);
+            wait_reader_request();
+            assert(app.current==0 && app.requested==(refresh_case?0:1));
+        }
+    }
+    if (download_case) expire_reader_download();
+    else if (refresh_case) {
+        assert(!app.request_failed && app.refresh_login==refresh_case);
+        assert(!paint_toc(&app,&screen,0,KL_CORE_EINK_UI));
+    } else {
+        assert(app.login_required && app.request_failed);
+        assert(!paint(&app,&screen,1,READER_TEXT,PAINT_SCENE));
+    }
+    save_screen("input-expired.pgm");
+    retry_reader_case(0);
+    while (app.login->job.pid) {
+        poll(NULL,0,10);
+        assert(!kl_login_event(app.login,screen.xres,screen.yres,NULL));
+    }
+    assert(!kl_login_completed(app.login,KL_LOGIN_CANCEL));
+    finish_reader_login(&app,KL_LOGIN_CANCEL);
+    assert(!app.login && !app.worker.pid && app.refresh_login==refresh_case);
+    if (opening) assert(opening_failed(&app) && app.login_required && access(app.position,F_OK));
+    else {
+        assert(app.current==0 && app.reader.page+1==app.reader.layout.page_count && app.reader.anchor==login_anchor);
+        assert(book.count==(window_case?3:2) && strstr(app.content,"临海第一章") && !strstr(app.content,"修订"));
+        kl_position saved;
+        assert(kl_book_position(&book,app.position,&saved)==0 && saved.anchor==login_anchor);
+        if (download_case) {
+            kl_download_task *task=reader_download(&app,0);
+            assert(!app.download_login && kl_download_needs_login(task) && task->done==1);
+        } else if (!refresh_case) assert(app.request_failed && app.login_required);
+    }
+    retry_reader_case(1);
+    return app.login;
+}
+
+static void resume_after_phone_login(int action) {
+    for (int i=0;i<1200 && access("phone-stopped",F_OK);++i) poll(NULL,0,50);
+    assert(!access("phone-stopped",F_OK));
+    finish_reader_login(&app,action);
+    int turn=!download_case && !refresh_case && login_anchor;
+    if (download_case) {
+        kl_download_task *task=reader_download(&app,0);
+        assert(!app.login && !app.download_login && !app.worker.pid && task);
+        assert(task->state==KL_DOWNLOAD_QUEUED && task->done==1 && task->window==(window_case?2:0));
+        run_download(app.downloads,task);
+        assert(task->state==KL_DOWNLOAD_COMPLETE && task->done==2 && task->total==2);
+        if (window_case) {
+            assert(task->window==2 && task->first==0 && !kl_download_saved(task));
+            assert(task->anchor && !strcmp(task->anchor,app.book->chapters[0].url));
+        } else assert(kl_download_saved(task));
+        assert(app.reader.page+1==app.reader.layout.page_count);
+        puts("reader download resumed without moving");
+    } else {
+        assert(!app.login && app.worker.pid && app.job==refresh_case);
+        if (turn) assert(app.requested==1 && app.direction==1);
+        wait_reader_request();
+    }
+    assert(!app.login_required && !app.request_failed && !app.refresh_login && app.current==(size_t)turn);
+    assert(app.content && strstr(app.content,turn?"临海第二章":"临海第一章"));
+    if (refresh_case==REFRESH_CHAPTER) assert(strstr(app.content,"修订"));
+    if (refresh_case==REFRESH_TOC) assert(app.book->count==3 && app.book->new_count==1);
+    kl_position saved;
+    assert(!save_position(&app));
+    assert(kl_book_position(app.book,app.position,&saved)==(size_t)turn);
+    assert(app.reader.anchor==((download_case || refresh_case)?login_anchor:0) && saved.anchor==app.reader.anchor);
+    if (download_case || refresh_case==REFRESH_TOC) assert(!paint_toc(&app,&screen,0,KL_CORE_EINK_UI));
+    else assert(!paint(&app,&screen,1,READER_TEXT,PAINT_SCENE));
+    save_screen("input-resumed.pgm");
+    if (download_case) {
+        assert(!paint(&app,&screen,1,READER_TEXT,PAINT_SCENE));
+        save_screen("input-same-page.pgm");
+        kl_download_close(app.downloads);
+    }
+    close_reading(&app);
+    kl_book_close(app.book);
+    puts("reader login and chapter resume passed");
+}
+
 static void phone_input_test(const char *name) {
-    kl_login *d=login_from_library(&screen,app.reader.chrome,app.program,app.worker_state,name,0);
+    int reading_login=getenv("KL_TEST_READ_LOGIN")!=NULL;
+    kl_login *d=reading_login ? login_during_read(name) :
+        login_from_library(&screen,app.reader.chrome,app.program,app.worker_state,name,0);
     while (d->job.pid) {
         poll(NULL,0,10);
         assert(!kl_login_event(d,screen.xres,screen.yres,NULL));
@@ -1189,19 +1538,66 @@ static void phone_input_test(const char *name) {
     assert(!run_action(d,d->submit));
     account_form form;
     assert(d->phone_input.w && account_fields(d,&form));
+    if (getenv("KL_TEST_DOWNLOAD_LOGIN")) assert(!strcmp(d->title,"灯塔书库"));
     save_screen("input-form.pgm");
     wifi_unavailable=1;
     assert(!run_action(d,d->phone_input) && d->portal.error && !d->portal.job.pid);
     assert(!run_action(d,d->back) && !d->portal.active && account_fields(d,NULL));
     wifi_unavailable=0;
+    int review=getenv("KL_TEST_CANCEL_INPUT") || getenv("KL_TEST_INPUT_REVIEW");
+    /* Existing accounts must still require confirmation before replacement. */
+    if (review) d->signed_in=1;
     assert(!run_action(d,d->phone_input) && d->portal.input);
     int64_t until=login_ms()+150000;
     while (!*d->portal.pairing) phone_reading_tick(d,until);
     FILE *out=fopen("portal.tmp","wx");
     assert(out && fprintf(out,"%s\n",d->portal.pairing)>0);
     assert(!fclose(out) && !rename("portal.tmp","portal.txt"));
+    if (!review) {
+        while (!d->job.pid) phone_reading_tick(d,until);
+        assert(!*d->portal.account && !*d->portal.password && d->portal.receipt);
+        assert(!*form.account->value && !*form.password->value);
+        int action=KL_LOGIN_WAIT;
+        while (d->job.pid && !action && d->edit!=MAX_FIELDS) {
+            assert(login_ms()<until);
+            poll(NULL,0,10);
+            action=kl_login_event(d,screen.xres,screen.yres,NULL);
+        }
+        assert(!d->portal.job.pid && !d->portal.receipt);
+        const char *challenge_mode=getenv("KL_TEST_INPUT_CHALLENGE");
+        if (challenge_mode) {
+            assert(!action && d->job.pid && d->edit==MAX_FIELDS && !d->signed_in);
+            assert(!kl_login_phone_source(d) && !*d->portal.account && !*d->portal.password && !*d->portal.pairing);
+            assert(!kl_login_paint(d,&screen,app.reader.chrome));
+            save_screen("input-challenge.pgm");
+            /* The user still has to respond on Kindle after the phone disconnects. */
+            while (access("phone-stopped",F_OK)) {
+                assert(login_ms()<until);
+                poll(NULL,0,50);
+            }
+            if (!strcmp(challenge_mode,"cancel")) {
+                action=run_action(d,d->back);
+                assert(action==KL_LOGIN_CANCEL && !kl_login_completed(d,action));
+            } else {
+                action=run_action(d,submit_key(d,!strcmp(challenge_mode,"wrong")?"0000":"3569"));
+                assert(!*d->entry.text);
+            }
+            puts("Kindle challenge after disconnect passed");
+        }
+        if (getenv("KL_TEST_INPUT_REJECT") || (challenge_mode && strcmp(challenge_mode,"ok"))) {
+            assert(action!=KL_LOGIN_SUCCESS && !d->signed_in && !kl_login_phone_source(d));
+            kl_login_close(&d);
+        } else {
+            assert(action==KL_LOGIN_SUCCESS && d->signed_in && kl_login_phone_source(d));
+            assert(!strcmp(kl_login_phone_source(d),name));
+            if (reading_login) resume_after_phone_login(action);
+            else check_phone_search(&d,&screen,app.reader.chrome,name);
+        }
+        puts("phone login result passed");
+        return;
+    }
     while (!d->portal.review) phone_reading_tick(d,until);
-    assert(!d->portal.job.pid && !d->job.pid && !d->signed_in);
+    assert(!d->portal.job.pid && !d->job.pid && d->signed_in);
     assert(!*form.account->value && !*form.password->value && !*d->portal.pairing);
     assert(!strcmp(d->portal.password,"only-local"));
     save_screen("input-review.pgm");
@@ -1216,6 +1612,8 @@ static void phone_input_test(const char *name) {
     } else {
         assert(run_action(d,d->approve)==KL_LOGIN_SUCCESS);
         assert(!*d->portal.password && !*d->portal.account && !*form.password->value);
+        assert(kl_login_phone_source(d) && !strcmp(kl_login_phone_source(d),name));
+        check_phone_search(&d,&screen,app.reader.chrome,name);
     }
     kl_login_close(&d);
     puts("one-time phone input passed");
@@ -1253,11 +1651,11 @@ int login_from_shelf(kl_login *d) {
         poll(NULL,0,10);
         assert(!kl_login_event(d,screen.xres,screen.yres,NULL));
     }
-    assert(d->signed_in && d->confirm && !kl_login_site_confirmed(d));
+    assert(d->signed_in && d->confirm && !kl_login_completed(d,KL_LOGIN_CANCEL));
     assert(!kl_login_paint(d,&screen,app.reader.chrome) && !run_action(d,d->submit) && d->count==29);
     while (!d->fields[18].cell.h && d->page+1<d->pages) assert(!run_action(d,d->next));
     device_tests(d);
-    assert(kl_login_site_confirmed(d));
+    assert(kl_login_completed(d,KL_LOGIN_CANCEL));
     return run_action(d,d->back);
 }
 
@@ -1414,6 +1812,12 @@ int main(int argc,char **argv) {
     screen=(kl_core_eink){.xres=w,.yres=h,.line_length=w,.page_count=1,.render_buffer=calloc(w,h)};
     app.reader.chrome=kl_core_font_open(app.menu_font,32);
     assert(screen.render_buffer && app.reader.chrome);
+    if (getenv("KL_TEST_RESTORE_SEARCH")) {
+        assert(!login_from_library(&screen,app.reader.chrome,app.program,app.worker_state,argv[7],0));
+        kl_core_font_close(app.reader.chrome);
+        puts("search scope checked");
+        return 0;
+    }
     if (getenv("KL_TEST_PERSONAL_SHELF")) {
         if (getenv("KL_TEST_DEVICE_LOGIN")) sample_account(argv[7]);
         assert(!login_from_library(&screen,app.reader.chrome,app.program,app.worker_state,argv[7],1));
@@ -1424,6 +1828,7 @@ int main(int argc,char **argv) {
     }
     if (getenv("KL_TEST_ASSIST_LAYOUT")) {
         assist_layout();
+        reader_login_layout();
         personal_shelf_layout(&screen,app.reader.chrome);
         kl_core_font_close(app.reader.chrome);
         free(screen.render_buffer);
@@ -1442,7 +1847,7 @@ int main(int argc,char **argv) {
     }
     if (getenv("KL_TEST_PHONE_INPUT")) {
         phone_input_test(argv[7]);
-        kl_core_font_close(app.reader.chrome);
+        if (!getenv("KL_TEST_READ_LOGIN")) kl_core_font_close(app.reader.chrome);
         free(screen.render_buffer);
         return 0;
     }

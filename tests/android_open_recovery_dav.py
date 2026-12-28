@@ -116,15 +116,15 @@ def failed_open(dav, book, positions):
 
 
 def visible_anchor(name):
-    # The accessibility tree contains off-screen TextView paragraphs too.
-    # Require the inline picture near the top without any scrolling gesture.
+    # Paged reading restores the page containing the anchor, not the old
+    # scroll view's top edge. Require the text and complete adjacent image.
     displayed("2 / 2", MARKER)
     until = time.monotonic() + 10
     while time.monotonic() < until:
         raw = adb("exec-out", "screencap", "-p")
         with Image.open(BytesIO(raw)) as frame:
             box = illustration(frame)
-            if box and box[1] < frame.height // 3:
+            if box and 0 < box[1] and box[1]+box[3] < frame.height:
                 (OUT / f"{name}.png").write_bytes(raw)
                 return
         time.sleep(.25)
@@ -161,7 +161,7 @@ def damaged_catalog(dav, book):
         dav.site_down = False
         tap("重试")
         displayed("1 / 2", CHAPTERS[0][0], HTML[0].splitlines()[0])
-        tap("返回")
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
         cards(BOOK)
         book.check_phone(phone(dav, "sync", id=book.mobile), 0, NOTES)
         assert local("cat", path) == original
@@ -195,7 +195,7 @@ def replay(dav):
     visible_anchor("retried")
     assert dav.visits == [TARGET, TARGET], dav.visits
     assert local("cat", cache(book, 1))[64:] == TEXT.encode()
-    tap("返回")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     cards(BOOK)
     book.check_phone(phone(dav, "snapshot", id=book.mobile), 1, NOTES)
     book.check_phone(phone(dav, "sync", id=book.mobile), 1, NOTES)
@@ -209,7 +209,7 @@ def replay(dav):
     launch()
     press(BOOK)
     visible_anchor("cached")
-    tap("返回")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     cards(BOOK)
     book.check_phone(phone(dav, "sync", id=book.mobile), 1, NOTES)
     unchanged(dav, book, positions)

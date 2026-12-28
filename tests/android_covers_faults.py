@@ -225,7 +225,7 @@ def image_formats(dav):
         choice = phone(dav, "cover", id=OTHER_URL, action="choose")["cover"]
         phone(dav, "sync")
         with Image.open(BytesIO(thumbnail(dav, choice["hash"]))) as im:
-            assert im.mode == "L" and not im.getexif()
+            assert im.mode == "RGB" and not im.getexif()
             return im.copy()
 
     sample = Image.new("L", (64, 32))
@@ -239,7 +239,7 @@ def image_formats(dav):
         sample.save(output, format="JPEG", quality=98, exif=exif)
         data = output.getvalue()
         with Image.open(BytesIO(data)) as original:
-            expected = ImageOps.exif_transpose(original)
+            expected = ImageOps.exif_transpose(original).convert("RGB")
         actual = submit(data)
         assert actual.size == expected.size, (orientation, actual.size, expected.size)
         assert max(abs(x-y) for x, y in zip(actual.tobytes(), expected.tobytes())) <= 3, orientation
@@ -248,7 +248,8 @@ def image_formats(dav):
     output = BytesIO()
     rgba.save(output, format="WEBP", lossless=True)
     actual = submit(output.getvalue())
-    assert actual.getpixel((20, 12)) == 255 and abs(actual.getpixel((60, 12))-127) <= 1
+    assert actual.getpixel((20, 12)) == (255, 255, 255)
+    assert all(abs(channel-127) <= 1 for channel in actual.getpixel((60, 12)))
     print("PASS native Android JPEG EXIF transforms 1-8 and transparent WebP on white without metadata")
 
 

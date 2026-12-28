@@ -616,7 +616,7 @@ python3 -B tests/personal_device_replay.py 4890 "$sample" --evidence .build/life
 
 Android 15 与 PW2（5.12.2.2）、KPW3（5.16.2.1.1）、KV（5.13.6）的本机模拟器均通过两组回放。退出个人账号后重新取书，三台均在发出请求前停止，书山账号仍保持登录。另在 KPW3 验证 167、212、300 PPI 共 20 组横竖屏布局。宿主机测试覆盖独立站、过期、拒绝、缺失账号、跨站跳转和授权期间退出。手机扫码通过实验版传入配对内容，未测试相机实扫、真实网站或其他固件。
 
-### 一次填表，Kindle 独立取书
+### 手机登录书源，Kindle 独立搜书和下载
 
 沿用上方的隔离环境和临时安卓程序。使用助手实验版的扫码替身，只通过标准输入传递临时配对内容，禁止捕获配对二维码或已填写的手机表单。
 
@@ -626,13 +626,97 @@ node tests/phone_reading_transport.mjs .build/site-cookie/host/kindle-worker --t
 python3 -B tests/phone_input_replay.py 4872 "$sample" --screen 758 1024 212 --evidence .build/lifecycle-evidence/phone-input/pw2
 python3 -B tests/phone_input_replay.py 4892 "$sample" --layouts --evidence .build/lifecycle-evidence/phone-input/pw3
 python3 -B tests/phone_input_replay.py 4890 "$sample" --evidence .build/lifecycle-evidence/phone-input/kv
+KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --screen 758 1024 212 --evidence .build/lifecycle-evidence/direct-download/pw2
+KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --layouts --evidence .build/lifecycle-evidence/direct-download/pw3
+KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --evidence .build/lifecycle-evidence/direct-download/kv
+KL_TEST_DOWNLOAD_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --screen 758 1024 212 --evidence .build/lifecycle-evidence/download-auth/pw2
+KL_TEST_DOWNLOAD_LOGIN=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --layouts --evidence .build/lifecycle-evidence/download-auth/pw3
+KL_TEST_DOWNLOAD_LOGIN=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --evidence .build/lifecycle-evidence/download-auth/kv
 KL_TEST_INPUT_GENERIC=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --screen 758 1024 212
 KL_TEST_CANCEL_INPUT=1 python3 -B tests/phone_input_replay.py 4890 "$sample"
+KL_TEST_INPUT_REJECT=1 python3 -B tests/phone_input_replay.py 4890 "$sample"
+KL_TEST_INPUT_REVIEW=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --screen 758 1024 212
 ```
 
-测试用本机虚构数据替代书山聚合的网络请求，保留登录、搜索结果、详情、目录和正文解析规则。每一步都用上一步生成的地址。模拟接口检查聚合站令牌，拒绝携带番茄子站会话的请求。安卓填表后强制停止助手并拆除转发，确认书源仍未登录，再由 Kindle 决定是否提交。登录后重开工作进程，检查搜书、详情、目录、两章正文、退出后的访问拒绝、其他书源隔离和虚构密码未落盘。
+以下回放使用最新的 Kindle 工作进程和安卓 Plus 实验版。PW2 用端口 4872 并加上 `--screen 758 1024 212`，KPW3 用 4892，KV 用 4890。
+
+```sh
+export KL_PLUS_LAB=1
+worker=.build/device/kindle-legado/bin/kindlepw2/kindle-worker
+KL_TEST_AGGREGATE_HTTP=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker" --evidence .build/lifecycle-evidence/aggregate-online/kv
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_PHONE_DOWNLOAD=1 KL_TEST_SEARCH_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/aggregate-download/pw2
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/aggregate-download/pw3
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_INPUT_REJECT=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/platform-dl/pw2
+KL_TEST_AGGREGATE_HTTP=1 KL_TEST_MIXED_SITES=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
+KL_TEST_SOURCE_PICKER=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/source-picker/pw3
+KL_TEST_SEARCH_SCOPE=1 KL_TEST_SOURCE_PICKER=1 KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/search-scope/pw3
+KL_TEST_PAGE_LOGIN=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/search-paging/pw3
+KL_TEST_CATALOG_LOGIN=1 KL_TEST_CATALOG_SINGLE=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/catalog-one/pw2
+KL_TEST_CATALOG_LOGIN=1 KL_TEST_INPUT_CHALLENGE=ok python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/catalog-batch/pw3
+KL_TEST_CATALOG_LOGIN=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker" --evidence .build/lifecycle-evidence/catalog-batch/kv
+KL_TEST_DETAIL_LOGIN=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/detail-aggregate/pw3
+KL_TEST_DETAIL_LOGIN=1 KL_TEST_INPUT_GENERIC=1 python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker" --evidence .build/lifecycle-evidence/detail-http/kv
+KL_TEST_MULTI_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/multi-aggregate/pw2
+KL_TEST_MULTI_LOGIN=1 KL_TEST_MULTI_MANY=1 KL_TEST_INPUT_GENERIC=1 python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/multi-http/pw3
+KL_TEST_INPUT_CHALLENGE=ok KL_TEST_PHONE_DOWNLOAD=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/challenge-download/pw2
+KL_TEST_INPUT_CHALLENGE=wrong KL_TEST_INPUT_GENERIC=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212
+KL_TEST_INPUT_CHALLENGE=cancel python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker"
+KL_TEST_READ_LOGIN=1 python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/reader-expiry-pages/pw2
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=toc python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/reader-toc/pw2
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=first python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --evidence .build/lifecycle-evidence/reader-first/pw3
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=update python3 -B tests/phone_input_replay.py 4892 "$sample" --layouts --worker "$worker" --evidence .build/lifecycle-evidence/reader-update/pw3
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=refresh KL_TEST_INPUT_CHALLENGE=ok python3 -B tests/phone_input_replay.py 4890 "$sample" --worker "$worker" --evidence .build/lifecycle-evidence/reader-refresh/kv
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=download python3 -B tests/phone_input_replay.py 4892 "$sample" --worker "$worker" --layouts --evidence .build/lifecycle-evidence/reader-dl-download/pw3
+KL_TEST_READ_LOGIN=1 KL_TEST_READ_STAGE=window python3 -B tests/phone_input_replay.py 4872 "$sample" --worker "$worker" --screen 758 1024 212 --evidence .build/lifecycle-evidence/reader-dl-window/pw2
+```
+
+`KL_TEST_AGGREGATE_HTTP` 将本机书山聚合样本中的站点地址改为隔离模拟器的回环地址，保留样本自己的登录、动态请求头、搜书与取书脚本。测试站从第一次匿名搜索起核对设备标识，变更时返回 401。手机退出前不接受带登录信息的搜书或正文请求。在线回放核对两章正文及退出后拒绝访问，下载回放在关闭 HTTP 服务后重开两章。测试站使用虚构数据，不代表真实站点已经验证。
+
+加上 `KL_TEST_MIXED_SITES=1` 后，测试站返回书名、作者相同的两个版本，第二条才是目标站点。核对两条最新章节和不同的详情链接。下载回放点击第二行，在线回放直接使用第二条搜索结果。测试站拒绝其他版本的详情、目录和正文请求。
+
+运行 `python3 -B tests/source_device_replay.py "$host_worker"` 单独检查通用脚本的设备标识。测试使用内嵌数据，无需网站或手机，覆盖并发初始化、两种脚本方法、跨进程、切换书源和私有目录、存储不可用和损坏恢复。
+
+`KL_TEST_SOURCE_PICKER` 在书山聚合与灯塔书库之外加入 10 个普通书源。从第二页筛选支持登录的书源，全选应只选择 2 个。按名称搜索「书山」应剩 1 个，从「未登录」进去登录。关闭手机后，按其他分组筛选仍需保留原搜书范围。再从「已登录」选择书山聚合，独立搜索、下载并重新打开两章。横竖屏回放另测账号过期、停用、无匹配、取消和按钮边界。
+
+`KL_TEST_SEARCH_SCOPE` 在手机助手停止后切回书架，再回到搜书，检查本机偏好文件只含书源文件名。结束第一个 Kindle 界面进程，在新进程点击「搜书」，确认自动恢复所选书源及其当前能力，搜索、下载、离线重读两章。随后在临时目录中停用、删除样本书源，再写入损坏的偏好。核对期间和书源不可用时，提交关键词都应停留在搜书页面。核对期间点「搜全部」也应取消核对，重开应用后恢复全局搜索。
+
+`KL_TEST_PAGE_LOGIN` 用灯塔书库回放单源分页。首屏返回 8 本书，第二页返回 401。取消一次再登录，停掉安卓助手后只重试第二页。第二页故意重复第 8 本，确认去重、前后翻页不重复请求、下载第 9 本、停止书源服务后两章都能离线打开。横竖屏回放还检查无登录入口、限流、验证码和登录检查失败。
+
+`KL_TEST_CATALOG_LOGIN` 用本机虚构书源建立九本已有目录的连载。整架刷新后切换待登录书源，先取消一次。强制停止手机后把其中一本书换源，核对仅重试剩下两本。分别比对登录前后的目录请求，排除同源已成功的书、另一书源、没有登录入口的 401、限流、服务故障和跳过刷新的书。关闭测试站再核对旧目录、新章和跳过设置。加上 `KL_TEST_CATALOG_SINGLE` 后从「图书管理」单独刷新一本不参与整架刷新的书。
+
+`KL_TEST_INPUT_CHALLENGE` 在虚构书源的账号登录中加一道本地验证。手机应显示「请在 Kindle 上继续验证」，配对结束后强制停止安卓助手，再在 Kindle 模拟输入测试值。`ok` 可与刷新目录、全源搜索、翻章或下载的测试组合。`wrong` 和 `cancel` 分别核对填错、取消后两个书源都未登录。手机回执不含验证码或验证画面。
+
+`KL_TEST_MULTI_LOGIN` 让一个书源能匿名搜到《海岛来信》，另一个需要登录。检查取消登录、手机登录后停掉助手、只补搜一个书源、同名结果的顺序和来源、打开正文与离线重读。加上 `KL_TEST_MULTI_MANY` 后，从第 2 页选第 9 个书源，核对其余 8 个书源各收到一次请求。另用独立目录核对 401、429、503、无登录入口、关键词或页码改变、停用书源等情况。
+
+`KL_TEST_DETAIL_LOGIN` 让两个书源都能匿名搜到《海岛来信》。选书山聚合时检查脚本返回的空目录，选灯塔书库时检查 HTTP 401。先取消并重试，再通过手机登录。停掉安卓助手后，检查原书源详情、加入并阅读、两章排版和返回搜索结果。另查 503、没有登录入口的 401 和只有有效目录地址的详情，避免误导用户登录。
+
+`KL_TEST_READ_LOGIN` 翻到第一章末页并保存进度，第二章返回 401。取消登录后检查页码和磁盘中的正文位置。重新登录后停掉安卓助手，再让阅读器自动请求第二章，确认新进度指向第二章开头。核对请求顺序，关闭书源后再次打开两章。布局回放还检查仅打开网站、授权已核验、未经核验和退出登录的状态区别。
+
+`KL_TEST_READ_STAGE=download` 在第一章末页开始整本下载。第二章返回 401，先在目录点「登录续传」后取消，再从阅读菜单的云图标完成登录。`window` 反过来测试两个入口，选三章中的前两章。两次均等手机助手停止后再续传，核对第一章只取一次、第二章只重试一次、没有请求第三章，且屏幕和磁盘中的进度仍在第一章末页。关闭本机书源后用新进程读取两章。
+
+指定 `KL_TEST_READ_STAGE` 可把登录失效提前到首次读目录（`toc`）或第一章（`first`），也可以在第一章末页更新目录（`update`）或刷新本章（`refresh`）。开书时取消不得产生虚假进度。更新时取消须保留旧版正文、目录与页内位置。核对登录前后的每次请求，停掉手机后只重试原操作，关闭书源后检查新章节标记或修订正文。主机用 `tests/login_response_replay.py` 对照表单、网页登录与没有登录入口的书源。
+
+`KL_TEST_DOWNLOAD_LOGIN` 使用本机「灯塔书库」。第一章成功后第二章返回 HTTP 401，重建任务队列后先取消登录，再从同一行打开手机登录。测试中交换两本书的任务位置，确认重新登录后只有目标书续传。手机退出后核对第一章仅请求一次，第二章由 401 恢复到 200。关闭书源后，用新进程离线打开两章。可用 `--worker .build/device/kindle-legado/bin/kindlepw2/kindle-worker` 指定最新构建的工作进程。
+
+测试用本机虚构数据替代书山聚合的网络请求，保留登录、搜索结果、详情、目录和正文解析规则。每一步都用上一步生成的地址。模拟接口检查聚合站令牌，拒绝携带番茄子站会话的请求。核对安卓端收到的登录结果与 Kindle 的书源选择。强制停止安卓端并拆除转发后，重开 Kindle 工作进程搜索、读第一章，确认第二章还没缓存，再下载并离线打开。独立测试书源在关闭本机 HTTP 服务后重开下载内容。另测错误密码、账号替换时的本机确认与取消、退出后访问拒绝、书源隔离和虚构密码未落盘。
+
+`KL_TEST_PHONE_DOWNLOAD` 从 Kindle 搜书键盘提交查询，点击搜索结果和「加入并下载」，检查连点、取消、恢复、完成后再次打开和重建下载队列。通过阅读器的只读缓存请求排版两章，再用新的工作进程核对书架只有一本书、两章均能离线打开。加上 `KL_TEST_SEARCH_LOGIN` 会先在未登录时搜书，从失败页进入登录，退出手机助手后检查原书源和关键词自动重搜。布局回放另测空结果、多源、限流和取消。
 
 Android 15 与 PW2、KPW3、KV 分别通过本机全流程。KPW3 另通过 20 组横竖屏布局，PW2 通过独立书源的受保护正文请求，KV 通过取消登录测试。JSON 行首段脚本覆盖直接字段、嵌套对象、旧式字符串解析和选择器后的文本。传输层覆盖跨通道消息拒绝、取消、字段边界和单次关闭。真实站点、实机扫码和其他固件待测。
+
+### 安卓同步书目与章节
+
+两端使用开发版。用 `../Legado-plus-for-Android/assistant/check.sh --plus-lab` 构建隔离测试应用，按下节准备仅能访问回环地址的四台模拟器。测试站只接收虚构账号，样本规则的搜索、详情、目录和正文响应由本机提供。
+
+```sh
+python3 -B tests/phone_shelf_replay.py .build/site-cookie/host/kindle-worker "$sample"
+KL_PLUS_LAB=1 KL_TEST_PHONE_SHELF=1 python3 -B tests/phone_reading_replay.py 4872 "$sample" --screen 758 1024 212
+KL_PLUS_LAB=1 KL_TEST_PHONE_SHELF=1 python3 -B tests/phone_reading_replay.py 4892 "$sample" --layouts
+KL_PLUS_LAB=1 KL_TEST_PHONE_SHELF=1 KL_TEST_PHONE_PAGES=1 python3 -B tests/phone_reading_replay.py 4890 "$sample"
+```
+
+核对同名不同书号、书目与章节、取消后不写入以及单独失败的结果。收到书目后强制结束安卓应用，再在 Kindle 确认。通过阅读器的目录、位置恢复和正文请求检查第二章和下一章。检查临时文件中没有手机登录会话、配对密钥或网页链接参数。另测不匹配的书源修订、回退、同章段落、缺章和拒绝访问。
 
 ### 手机伴读与书源正文
 

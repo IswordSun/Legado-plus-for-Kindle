@@ -33,12 +33,14 @@ function open(key, bytes, channel) {
     return JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]))
 }
 
-async function session(run, channel = 'reading') {
+async function session(run, channel = 'reading', interactive = false) {
     const typing = channel === 'input'
     const dir = await mkdtemp(join(tmpdir(), 'reading-test-'))
     const env = {...process.env}
     delete env.KL_UPLOAD_FIREWALL
-    const child = spawn(worker, [dir], {env, timeout: 55000})
+    const child = spawn(worker, interactive ? [dir, '--interactive'] : [dir], {
+        env, timeout: 55000, stdio: interactive ? ['pipe', 'pipe', 'pipe', 'pipe'] : 'pipe'
+    })
     const diagnostics = []
     child.stderr.on('data', chunk => diagnostics.push(chunk))
     const exited = once(child, 'exit')
@@ -77,7 +79,7 @@ async function session(run, channel = 'reading') {
         const start = async () => {
             const packet = seal(key, {op: 'start', seq: 1}, channel)
             const info = typing ? {source: input.source, revision: input.revision} :
-                {host: 'reader.example.invalid:8443', url: request.url}
+                {host: 'reader.example.invalid:8443', url: request.url, shelfVersion: 1}
             assert.deepEqual(await post(packet), {ok: true, seq: 1, ...info})
             assert.deepEqual(await event(), {type: 'connected'})
             return packet
@@ -148,6 +150,19 @@ const second = await session(async ({post, start, child}) => {
 })
 assert(first !== second, 'pairing key reused')
 
+const shelfBook = {title: '海岛来信', bookId: '1234567890123456789', chapterId: '7777777777777777777'}
+await session(async ({post, start, event}) => {
+    await start()
+    const send = (books, code) => post({op: 'shelf', seq: 2, books}, code)
+    for (const invalid of [[], [shelfBook, shelfBook], [{...shelfBook, cookie: 'test'}],
+        [{...shelfBook, chapterId: request.url}], [{...shelfBook, title: ' \n'}]]) {
+        await send(invalid, 400)
+    }
+    assert.deepEqual(await send([shelfBook], 200), {ok: true, seq: 2})
+    assert.deepEqual(await event(), {type: 'shelf', books: [shelfBook]})
+    await assert.rejects(post({op: 'ping', seq: 3}))
+})
+
 let prior
 await session(async ({post, key, start, event}) => {
     const valid = {op: 'start', seq: 1}
@@ -160,8 +175,9 @@ await session(async ({post, key, start, event}) => {
     await post(await start(), 409)
     await post({op: 'ping', seq: 2}, 409)
     await post({op: 'chapter', seq: 2, title: '书', text: '文'}, 409)
+    await post({op: 'shelf', seq: 2, books: [shelfBook]}, 409)
     await post({...fill, seq: 3}, 409)
-    await post({...fill, op: 'login'}, 400)
+    await post({...fill, op: 'login'}, 409)
     for (const field of ['action', 'index', 'source', 'revision', 'cookie', 'url', 'token'])
         await post({...fill, [field]: 'unexpected'}, 400)
     for (const field of ['account', 'password']) {
@@ -192,7 +208,30 @@ await session(async ({post, start, event}) => {
     assert.deepEqual(await post({...fill, account, password}), {ok: true, seq: 2})
     assert.deepEqual(await event(), {type: 'fill', account, password})
 }, 'input')
-console.log('Phone input worker passed: channel isolation, one-time fill, bounds, cancel and clean state')
+// An old app sees the same response, even with a new interactive reader.
+await session(async ({post, start, event}) => {
+    await start()
+    await post(fill)
+    assert.deepEqual(await event(), {type: 'fill', account: fill.account, password: fill.password})
+}, 'input', true)
+
+for (const [verdict, result] of [['Y', 'verified'], ['N', 'unverified'], ['C', 'continueOnKindle'], ['?', 'unknown']]) {
+    await session(async ({post, event, child}) => {
+        const headers = {'X-Kindle-Login': '1'}
+        assert.deepEqual(await post({op: 'start', seq: 1}, 200, headers),
+            {ok: true, seq: 1, source: input.source, revision: input.revision, login: true})
+        assert.deepEqual(await event(), {type: 'connected'})
+        const login = {...fill, op: 'login'}
+        for (const field of ['source', 'index', 'revision', 'action', 'token', 'cookie', 'url'])
+            await post({...login, [field]: 'unexpected'}, 400)
+        const sending = post(login)
+        assert.deepEqual(await event(), {type: 'login', account: fill.account, password: fill.password})
+        child.stdio[3].write(verdict)
+        assert.deepEqual(await sending, {ok: true, seq: 2, result})
+        await assert.rejects(post(login))
+    }, 'input', true)
+}
+console.log('Phone input passed: legacy fill, one-time login, reader verdict, isolation, bounds and clean state')
 if (process.argv.includes('--timeout')) {
     await session(async ({post, start, child}) => {
         await start()

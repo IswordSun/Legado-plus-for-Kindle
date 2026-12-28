@@ -1,5 +1,5 @@
-//! Two mutually exclusive single-phone channels. The input channel only
-//! fills a pending local form. Neither channel can run a rule or sign in.
+//! Single-use form input and companion reading are separate channels.
+//! Only the reader can choose a source, execute its rule and confirm success.
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -25,7 +25,7 @@ const LIFETIME: Duration = Duration::from_secs(3600);
 
 pub(super) enum Mode {
     Reading { host: String, url: String },
-    Input { source: String, revision: String },
+    Input { source: String, revision: String, login: bool },
 }
 
 impl Mode {
@@ -46,7 +46,9 @@ enum Message {
     Start { seq: u64 },
     Ping { seq: u64 },
     Chapter { seq: u64, title: String, text: String },
+    Shelf { seq: u64, books: Vec<crate::phone_shelf::Selection> },
     Fill { seq: u64, account: String, password: String },
+    Login { seq: u64, account: String, password: String },
     Stop { seq: u64 },
 }
 
@@ -94,7 +96,7 @@ impl Channel {
         Ok(packet)
     }
 
-    async fn accept(&self, ip: Ipv4Addr, message: Message) -> Result<Vec<u8>, StatusCode> {
+    async fn accept(&self, ip: Ipv4Addr, message: Message, supports_login: bool) -> Result<Vec<u8>, StatusCode> {
         let mut peer = self.peer.lock().await;
         let now = Instant::now();
         if !self.expires.borrow().is_some_and(|deadline| now < deadline) {
@@ -108,6 +110,10 @@ impl Channel {
             _ => return Err(StatusCode::FORBIDDEN),
         };
         let mut response = json!({"ok":true,"seq":seq});
+        let login = matches!(message, Message::Login { .. });
+        if login && !matches!(self.mode, Mode::Input { login: true, .. }) {
+            return Err(StatusCode::CONFLICT);
+        }
         let mut expires = Some((now + IDLE).min(self.limit));
         let event = match message {
             Message::Start { seq: 1 } if seq == 1 => {
@@ -115,25 +121,39 @@ impl Channel {
                     Mode::Reading { host, url } => {
                         response["host"] = json!(host);
                         response["url"] = json!(url);
+                        response["shelfVersion"] = json!(1);
                     }
-                    Mode::Input { source, revision } => {
+                    Mode::Input { source, revision, login } => {
                         response["source"] = json!(source);
                         response["revision"] = json!(revision);
+                        // Older apps require exactly four fields in the pairing response.
+                        if *login && supports_login { response["login"] = json!(true); }
                         expires = Some(now + PAIRING);
                     }
                 }
                 Some(json!({"type":"connected"}))
             }
-            Message::Fill { seq: 2, account, password } if self.mode.input() && seq == 2 => {
+            Message::Fill { seq: 2, account, password } |
+            Message::Login { seq: 2, account, password } if self.mode.input() && seq == 2 => {
                 if [&account, &password].iter().any(|v|
                     v.len() > 1024 || v.trim().is_empty() || v.chars().any(char::is_control)) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 expires = None;
                 // Private pipe only. The phone cannot select a source action.
-                Some(json!({"type":"fill","account":account,"password":password}))
+                let kind = if login { "login" } else { "fill" };
+                Some(json!({"type":kind,"account":account,"password":password}))
             }
             Message::Ping { seq: n } if !self.mode.input() && seq > 1 && seq == n => None,
+            Message::Shelf { seq: n, books } if !self.mode.input() && seq > 1 && seq == n => {
+                if !crate::phone_shelf::valid(&books) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                // End the phone connection before any source rule runs. Only
+                // the local confirmation screen can start a separate worker.
+                expires = None;
+                Some(json!({"type":"shelf","books":books}))
+            }
             Message::Chapter { seq: n, title, text } if !self.mode.input() && seq > 1 && seq == n => {
                 if title.len() > 512 || text.len() > 80 * 1024 || title.trim().is_empty()
                     || text.trim().is_empty() || title.chars().any(char::is_control)
@@ -148,13 +168,26 @@ impl Channel {
             }
             _ => return Err(StatusCode::CONFLICT),
         };
-        let ack = self.seal(response)?;
+        // Commit the counter before handing the form to the reader. A lost
+        // response must never make a second submission possible.
+        *peer = Some((ip, seq));
         if let Some(event) = event {
             emit(event).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        *peer = Some((ip, seq));
+        if login {
+            self.expires.send_replace(Some(now + IDLE));
+            response["result"] = json!(match timeout(Duration::from_secs(31),
+                    crate::upload::reader_verdict(false)).await {
+                Ok(Ok(b'Y')) => "verified",
+                Ok(Ok(b'N')) => "unverified",
+                // The original login job is still waiting for user input on
+                // Kindle. No challenge data or further input crosses this link.
+                Ok(Ok(b'C')) => "continueOnKindle",
+                _ => "unknown",
+            });
+        }
         self.expires.send_replace(expires);
-        Ok(ack)
+        self.seal(response)
     }
 }
 
@@ -172,6 +205,7 @@ async fn receive(State(channel): State<Arc<Channel>>, ConnectInfo(peer): Connect
         || headers.contains_key(header::CONTENT_ENCODING) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let supports_login = headers.get("x-kindle-login").is_some_and(|v| v == "1");
     let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok()).ok_or(StatusCode::LENGTH_REQUIRED)?;
     let limit = if channel.mode.input() { 8192 } else { MAX_MESSAGE };
@@ -180,7 +214,7 @@ async fn receive(State(channel): State<Arc<Channel>>, ConnectInfo(peer): Connect
     let body = timeout(Duration::from_secs(8), axum::body::to_bytes(request.into_body(), limit))
         .await.map_err(|_| StatusCode::REQUEST_TIMEOUT)?.map_err(|_| StatusCode::BAD_REQUEST)?;
     let message = channel.open(body.to_vec())?;
-    let ack = channel.accept(ip, message).await?;
+    let ack = channel.accept(ip, message, supports_login).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], ack))
 }
 

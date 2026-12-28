@@ -197,7 +197,6 @@ def run(args):
             control("WebDAV", tap=True)
             snap("android-webdav")
             control("测试连接", tap=True)
-            control("继续", tap=True)
             control("WebDAV 连接正常，未更改云端内容")
             control("返回", tap=True)
             control("书架", tap=True)

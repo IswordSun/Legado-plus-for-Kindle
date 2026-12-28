@@ -148,7 +148,8 @@ def landscape():
     print("PASS rotation kept query and active match, returned to the original chapter", flush=True)
 
 
-def selection():
+def select_beacon(action, capture):
+    assert action in {"查全书", "查词"}
     # LegadoLab's Android 15 floating toolbar can be absent from the UI tree.
     # Never use a coordinate unless both the selected word and the corresponding
     # menu glyphs match the reference's binary luminance masks, pixel for pixel.
@@ -158,13 +159,16 @@ def selection():
         name = "overflow" if overflow else "selection"
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            frame = snap(name)
+            frame = capture(name)
             assert frame.size == (840, 1640)
             # The inset after changing wm size can differ by one status bar.
-            top = next((y for y in range(310, 425) if frame.getpixel((47, y)) == (160, 191, 181)), None)
-            if top is None:
+            # Default first-line indentation moves the word by two em.
+            location = next(((x, y) for y in range(310, 425) for x in (47, 129)
+                             if frame.getpixel((x, y)) == (160, 191, 181)), None)
+            if location is None:
                 time.sleep(.15)
                 continue
+            x, top = location
             dy = top - 369
 
             def mask(left, upper, right, lower):
@@ -172,12 +176,15 @@ def selection():
                 bits = crop.convert("L").point(lambda v: 255 if v < 105 else 0, "1")
                 return sha256(bits.tobytes()).hexdigest()
 
-            beacon = mask(47, 369, 181, 417) == "30d9d96b0002d7678180e3de5ac6b7aed66e374939155c63bb368a64d1ec52ca"
+            beacon = mask(x, 369, x + 134, 417) == "30d9d96b0002d7678180e3de5ac6b7aed66e374939155c63bb368a64d1ec52ca"
             if overflow:
-                # The left arrow and the exact three characters 查全书, above Share.
+                # The back arrow and exact 查全书 row identify the correct submenu.
                 matched = (mask(580, 279, 628, 322) == "f2e2b7f546ac8f851d0d8fb238390bb07aa445977c9e635a342548e537c4beca"
                            and mask(580, 380, 694, 432) == "d26832e86856e512b4d833dbd5611a422dc2437d6d10b9cb937716b37d9c4742")
                 target = (637, 402 + dy)
+                if action == "查词":
+                    matched = matched and mask(580, 484, 672, 536) == "5bdde01373f3a7877cc95c13b1fac64357b5f4bd3e4662ee4d4fc18811f7bfbc"
+                    target = (623, 510 + dy)
             else:
                 # Vertical ellipsis next to 写笔记, not another overflow button.
                 matched = (mask(675, 277, 725, 323) == "c8b23709c7f84b5779409d7421c597fda7a8068465f1b8d31fb6557a3946cc3e"
@@ -196,12 +203,16 @@ def selection():
     left, top, right, _ = bounds(body)
     x, y = str(left + (right - left) // 11), str(top + 24)
     adb("shell", "input", "swipe", x, y, x, y, "800")
-    if any(n.get("text") == "查全书" for n, _ in nodes()):
-        snap("selection")
-        tap("查全书")
+    if any(n.get("text") == action for n, _ in nodes()):
+        capture("selection")
+        tap(action)
     else:
         native_action(False)
         native_action(True)
+
+
+def selection():
+    select_beacon("查全书", snap)
     wait_for("selection started search", lambda ui: "找到 1 处" in text(ui) and FIRST in text(ui)
              and any(n.get("class") == "android.widget.EditText" and n.get("text") == "Beacon"
                      for n, _ in ui))

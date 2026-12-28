@@ -68,8 +68,7 @@ pub(super) async fn refresh(core: &ReaderCore, state: &Path, id: &str, binding: 
     let books = cache_book_index(state)?;
     let scope = catalog_cache_scope(&books, &target.source, &target.toc_url, Some(&target.book_url));
     let info = super::reading_info(&book.name, &book.author);
-    let (_, summary) = refresh_chapters(core, state, target, scope, info).await?;
-    Ok(summary)
+    refresh_chapters(core, state, target, scope, info).await.map(|(_, summary)| summary)
 }
 
 pub(super) async fn refresh_chapters(core: &ReaderCore, state: &Path, target: &BookBinding,
@@ -90,9 +89,10 @@ pub(super) async fn refresh_chapters(core: &ReaderCore, state: &Path, target: &B
             sync::save(&path, &Catalog { known: chapter_ids(&chapters), ..Catalog::default() })?;
         }
     }
-    let chapters = timeout(Duration::from_secs(25), with_reading_context(scope.book_url, Some(&target.toc_url), None,
+    let result = timeout(Duration::from_secs(25), with_reading_context(scope.book_url, Some(&target.toc_url), None,
         info,
-        core.kindle_legado_toc(&target.source, &target.toc_url, true, scope, validate_toc))).await??;
+        core.kindle_legado_toc(&target.source, &target.toc_url, true, scope, validate_toc))).await?;
+    let chapters = super::reading_result(core, &target.source, "catalog", result).await?;
     let _lock = state_lock(state, LOCK)?;
     let mut snapshot = sync::load::<Catalog>(&path, RECORD_LIMIT)?.unwrap_or_default();
     let known = chapter_ids(&chapters);

@@ -62,7 +62,7 @@ def resolve(dav, book):
     visible_anchor("conflict-resolved")
     assert dav.visits == [TARGET], dav.visits
     assert local("cat", cache(book, 1))[64:] == TEXT.encode()
-    tap("返回")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     cards(BOOK)
     book.check_phone(phone(dav, "snapshot", id=book.mobile), 1, NOTES)
     synced = phone(dav, "sync", id=book.mobile)
@@ -93,7 +93,7 @@ def inspect_changed(dav, book):
     with Image.open(BytesIO(raw)) as frame:
         assert illustration(frame) is None, "still displaying the old mid-chapter position"
     # Looking at the first paragraph without scrolling is not a new edit.
-    tap("返回")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     cards(BOOK)
     unchanged(dav, peer, latest)
     synced = phone(dav, "sync", id=book.mobile)
@@ -130,8 +130,9 @@ def pause_and_resume(dav, book):
     visible_anchor("after-pause")
     with Image.open(OUT / "after-pause.png") as shot:
         x, y = shot.width // 2, shot.height
-    adb("shell", "input", "swipe", str(x), str(3*y//4), str(x), str(y//4), "450")
-    tap("返回")
+    adb("shell", "input", "swipe", str(3*x//2), str(y//2), str(x//2), str(y//2), "250")
+    displayed("黎明前第10盏灯熄灭了。")
+    adb("shell", "input", "keyevent", "KEYCODE_BACK")
     cards(BOOK)
     synced = phone(dav, "sync", id=book.mobile)
     assert synced["conflicts"] == 1, synced

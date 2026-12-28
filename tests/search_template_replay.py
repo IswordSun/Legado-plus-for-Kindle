@@ -72,11 +72,11 @@ def verify_templates(run, server, origin):
     # These characters are data, including anything that looks like rule syntax.
     term = '灯塔 C++ & #?= "引号" \\%2F {page} {{key}} searchKey searchPage <a,b>'
 
-    def search(template, key=term, page=2, *, legacy=False, **fields):
+    def search(template, key=term, page=2, *, legacy=False, scripted=False, **fields):
         spec = source_rule(origin)
         spec.update(fields, bookSourceUrl=origin + f'/template-{len(server.records)}')
         spec.pop('searchUrl')
-        spec['ruleSearchUrl' if legacy else 'searchUrl'] = origin + '/Search/Index' + template
+        spec['ruleSearchUrl' if legacy else 'searchUrl'] = template if scripted else origin + '/Search/Index' + template
         filename, = run('import', sources=spec)['files']
         start = len(server.records)
         hit, = run('search', source=filename, key=key, page=page)
@@ -108,6 +108,19 @@ def verify_templates(run, server, origin):
     assert query('?q={{key.toUpperCase()}}&p={{page + 1}}', 'abc') == [('q', 'ABC'), ('p', '3')]
     assert query('?q=one,{{key}}&p={{page}}') == [('q', 'one,' + term), ('p', '2')]
     print('GET, legacy, GBK, JavaScript and pagination passed')
+
+    # Many sources return a URL by joining strings. Only the unmodified key
+    # in a whole query value may be substituted before the pagination pass.
+    start = origin + '/Search/Index'
+    raw = '<js>result="' + start + '?fixed=a%2Fb&q="+key+"&p={{page}}&again="+key+"#keep"</js>'
+    for value in (term, '海岛&灯塔+信#2', 'C++', '比例%20', '甲={{page}}', '《书》#2'):
+        assert query(raw, value, scripted=True) == [
+            ('fixed', 'a/b'), ('q', value), ('p', '2'), ('again', value)]
+    encoded = '@js:"' + start + '?q="+encodeURIComponent(key)+"&page="+page'
+    assert query(encoded, '海岛&灯塔+信#2', scripted=True) == [('q', '海岛&灯塔+信#2'), ('page', '2')]
+    gbk = "@js:'" + start + """?q='+key+'&p={{page}},{"charset":"gbk"}'"""
+    assert query(gbk, '书名&海#1', scripted=True, encoding='gbk') == [('q','书名&海#1'), ('p','2')]
+    print('Script-built raw, repeated, pre-encoded and GBK search terms passed')
 
     def post(body, *, key=term, **options):
         method, _, raw, label = search(',' + json.dumps(dict(method='POST', body=body, **options)), key)

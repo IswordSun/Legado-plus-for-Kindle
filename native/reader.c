@@ -132,11 +132,13 @@ typedef struct {
     int request_failed, login_required;
 #ifdef KL_DEVICE
     kl_login *login;
+    int download_login;
 #endif
     int position_unsaved;
     int hold_position;
     int prefetch_attempted;
     worker_job job;
+    worker_job refresh_login; /* REFRESH_TOC or REFRESH_CHAPTER while waiting for sign-in */
     size_t cache_index;
     int open_cached;
     size_t download_next;
@@ -240,6 +242,7 @@ static kl_offline_state reader_offline_state(const reading *app) {
         return app->cloud_book ? KL_OFFLINE_AVAILABLE : KL_OFFLINE_SAVED;
     kl_download_task *task = app->downloads ? kl_download_find(app->downloads, app->shelf_id, app->shelf_binding) : NULL;
     if (kl_download_saved(task)) return KL_OFFLINE_SAVED;
+    if (kl_download_needs_login(task)) return KL_OFFLINE_LOGIN;
     if (task && (task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED))
         return KL_OFFLINE_DOWNLOADING;
     return KL_OFFLINE_AVAILABLE;
@@ -466,6 +469,7 @@ static int request_chapter_as(reading *app, size_t index, int direction, kl_cont
     app->requested = index;
     app->read_mode = mode;
     app->login_required = 0;
+    app->refresh_login = READ_CHAPTER;
     app->direction = direction;
     app->request_failed = 0;
     app->reader.status_message = index == SIZE_MAX ? "正在读取目录" : "正在加载章节";
@@ -628,7 +632,8 @@ static int finish_refresh(reading *app, int status, const char *code, const char
         kl_worker_close(&app->worker);
         app->job = READ_CHAPTER;
         const char *rule_problem = kl_book_rule_problem(code);
-        app->toc_notice = rule_problem ? rule_problem : retry_notice ? retry_notice :
+        app->toc_notice = app->refresh_login == REFRESH_TOC ? "登录后将继续更新目录" :
+                          rule_problem ? rule_problem : retry_notice ? retry_notice :
                           !strcmp(code, "RATE_LIMITED") ? "书源限流，已保留目录" : "更新失败，已保留目录";
         printf("toc_refresh=failed code=%s\n", code[0] ? code : status ? "READ_FAILED" : "TIMEOUT");
         return DIRECTORY_REDRAW;
@@ -994,8 +999,9 @@ static int finish_request(reading *app) {
     if (!status && !clock_gettime(CLOCK_MONOTONIC, &now) && now.tv_sec < app->deadline) return 0;
     size_t index = app->requested;
     char code[64] = "";
-    if (status == 1 && kl_core_json_str(app->worker.reply, app->worker.length, "errorCode", code, sizeof(code)))
-        code[0] = '\0';
+    if (status == 1) kl_book_read_error(&app->worker, code, sizeof(code));
+    if ((app->job == REFRESH_TOC || app->job == REFRESH_CHAPTER) && kl_book_login_required(code))
+        app->refresh_login = app->job;
     const char *retry_notice = !strcmp(code, "RATE_LIMITED") ? remember_source_retry(app) : NULL;
     if (app->job == REFRESH_TOC) return finish_refresh(app, status, code, retry_notice);
     int refresh = app->job == REFRESH_CHAPTER;
@@ -1077,7 +1083,8 @@ static int finish_request(reading *app) {
     if (refresh) {
         app->job = READ_CHAPTER;
         const char *rule_problem = kl_book_rule_problem(code);
-        app->toc_notice = rule_problem ? rule_problem : retry_notice ? retry_notice :
+        app->toc_notice = app->refresh_login == REFRESH_CHAPTER ? "登录后将继续刷新本章" :
+                          rule_problem ? rule_problem : retry_notice ? retry_notice :
                           !strcmp(code, "NETWORK_FAILED") ? "联网后可重试刷新" :
                           !strcmp(code, "RATE_LIMITED") ? "书源限流，请稍后重试" :
                           !strcmp(code, "STORAGE_FULL") ? "存储空间不足" : "本章刷新失败";
@@ -1085,16 +1092,18 @@ static int finish_request(reading *app) {
         return DIRECTORY_REDRAW;
     }
     app->request_failed = 1;
-    app->login_required = !strcmp(code,"SOURCE_LOGIN_REQUIRED") || !strcmp(code,"SOURCE_LOGIN_CHECK_FAILED");
+    app->login_required = kl_book_login_required(code);
     int network_error = !strcmp(code, "NETWORK_FAILED");
     // Ordinary reads only contact the source after the cache lookup misses.
-    if (cache_lost || network_error || !strcmp(code, "SOURCE_HTTP_FAILED") || !strcmp(code, "RATE_LIMITED") ||
-        !strcmp(code, "SOURCE_LOGIN_REQUIRED") || !strcmp(code, "SOURCE_PAGE_TOO_LARGE") ||
-        !strcmp(code, "SOURCE_PAGE_INCOMPLETE"))
+    if (index != SIZE_MAX && (cache_lost || network_error || !strcmp(code, "SOURCE_HTTP_FAILED") ||
+        !strcmp(code, "RATE_LIMITED") || !strcmp(code, "SOURCE_LOGIN_REQUIRED") ||
+        !strcmp(code, "SOURCE_LOGIN_UNAVAILABLE") || !strcmp(code, "SOURCE_PAGE_TOO_LARGE") ||
+        !strcmp(code, "SOURCE_PAGE_INCOMPLETE")))
         record_cache_gap(app, index);
     const char *rule_problem = kl_book_rule_problem(code);
     if (app->login_required)
-        app->reader.status_message = "请登录书源，点此继续";
+        app->reader.status_message = app->content ? "请登录书源，点此继续" :
+                                     index == SIZE_MAX ? "登录后将继续读取目录" : "登录后将继续读取本章";
     else if (cache_lost)
         app->reader.status_message = "缓存已失效，联网后点此重试";
     else if (!strcmp(code, "SCRIPT_TIMEOUT"))
@@ -1216,6 +1225,7 @@ static void start_refresh(reading *app, worker_job job) {
         app->toc_notice = "章节加载中，请稍后更新";
         return;
     }
+    app->refresh_login = READ_CHAPTER;
     if (source_retry_waiting(app)) {
         app->toc_notice = app->source_retry_notice;
         return;
@@ -1361,7 +1371,9 @@ static void prefetch_next(reading *app) {
         app->request_failed || download_waiting(app)) return;
     const kl_download_task *task = app->shelf_id
         ? kl_download_find(app->downloads, app->shelf_id, app->shelf_binding) : NULL;
-    if (task && (task->state == KL_DOWNLOAD_QUEUED || task->state == KL_DOWNLOAD_ACTIVE)) return;
+    /* Do not immediately prefetch the same protected chapter after a failed download. */
+    if (task && (task->state == KL_DOWNLOAD_QUEUED || task->state == KL_DOWNLOAD_ACTIVE ||
+                 kl_download_needs_login(task))) return;
     app->prefetch_attempted = 1;
     int remote = strcmp(app->book->source, KL_LOCAL_SOURCE);
     size_t index = remote ? app->current + 1 : local_preload_target(app);
@@ -1674,6 +1686,26 @@ static int schedule_download(reading *app) {
     return 1;
 }
 
+static void login_for_download(reading *app) {
+    app->download_problem = NULL;
+    app->login = kl_login_open(app->program, app->worker_state, app->book->source, NULL);
+    app->download_login = app->login != NULL;
+    if (!app->login) app->download_problem = "无法打开书源登录";
+}
+
+typedef enum { RESUME_TASK, DOWNLOAD_BOOK, DOWNLOAD_UPDATES } download_action;
+
+static void start_reader_download(reading *app, kl_download_task *task, download_action action) {
+    if (source_retry_waiting(app) && task->retry_at < app->source_retry_at)
+        task->retry_at = app->source_retry_at;
+    int failed;
+    if (action == DOWNLOAD_UPDATES) failed = kl_download_updates(app->downloads, task);
+    else if (action == DOWNLOAD_BOOK) failed = kl_download_prepare(app->downloads, task, 0);
+    else failed = kl_download_start(app->downloads, task);
+    if (failed) app->download_problem = failed == KL_DOWNLOAD_NO_SPACE ?
+        KL_DOWNLOAD_SPACE_NOTICE : "无法保存下载任务";
+}
+
 static void toggle_download(reading *app, int updates) {
     app->download_problem = NULL;
     if (app->job != REFRESH_CHAPTER) app->toc_notice = NULL;
@@ -1682,17 +1714,11 @@ static void toggle_download(reading *app, int updates) {
         if (!task) app->download_problem = "无法创建下载任务";
         else if (task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED)
             kl_download_cancel(app->downloads, task);
-        else {
-            if (source_retry_waiting(app) && task->retry_at < app->source_retry_at)
-                task->retry_at = app->source_retry_at;
-            int failed;
-            if (updates) failed = kl_download_updates(app->downloads, task);
-            else if (task->updates || (task->window && task->state == KL_DOWNLOAD_COMPLETE))
-                failed = kl_download_prepare(app->downloads, task, 0);
-            else failed = kl_download_start(app->downloads, task);
-            if (failed) app->download_problem = failed == KL_DOWNLOAD_NO_SPACE ?
-                KL_DOWNLOAD_SPACE_NOTICE : "无法保存下载任务";
-        }
+        else if (task->updates == updates && kl_download_needs_login(task)) login_for_download(app);
+        else if (updates) start_reader_download(app, task, DOWNLOAD_UPDATES);
+        else if (task->updates || (task->window && task->state == KL_DOWNLOAD_COMPLETE))
+            start_reader_download(app, task, DOWNLOAD_BOOK);
+        else start_reader_download(app, task, RESUME_TASK);
         return;
     }
     if (updates) {
@@ -1742,9 +1768,11 @@ static int save_cloud_copy(reading *app) {
 
 static kl_offline_state reader_download_action(void *context) {
     reading *app = context;
+    kl_offline_state state = reader_offline_state(app);
     if (app->cloud_book) {
         if (save_cloud_copy(app)) app->reader.status_message = "无法保存离线副本，请重试";
-    } else if (reader_offline_state(app) != KL_OFFLINE_SAVED) toggle_download(app, 0);
+    } else if (state == KL_OFFLINE_LOGIN) login_for_download(app);
+    else if (state != KL_OFFLINE_SAVED) toggle_download(app, 0);
     return reader_offline_state(app);
 }
 
@@ -2316,6 +2344,7 @@ static int draw_toc_rows(painter *p, const reading *app, const toc_layout *layou
 }
 
 static const char *toc_download_label(const kl_download_task *task, int only_new) {
+    if (task->updates == only_new && kl_download_needs_login(task)) return "登录续传";
     if (task->state == KL_DOWNLOAD_ACTIVE || task->state == KL_DOWNLOAD_QUEUED)
         return task->updates ? "取消新章" : only_new ? (task->window ? "取消补齐" : "取消整本") : "取消下载";
     if (only_new) {
@@ -2391,14 +2420,16 @@ static int draw_toc(painter *p, const reading *app, size_t page, const toc_layou
         label(p, layout->total, total, 0, 83) ||
         label(p, layout->cached, cached, 1, 83)) return -1;
     if (layout->download.w &&
-        (draw_toc_button(p, layout->download, download, 1, !app->cached.active && !app->only_new) ||
-         draw_toc_button(p, layout->update, app->job == REFRESH_TOC ? "更新中…" : "更新目录", 1, 0) ||
+        (draw_toc_button(p, layout->download, download, 1, !app->cached.active && !app->only_new && !app->refresh_login) ||
+         draw_toc_button(p, layout->update, app->refresh_login == REFRESH_TOC ? "登录书源" :
+                         app->job == REFRESH_TOC ? "更新中…" : "更新目录", 1, app->refresh_login == REFRESH_TOC) ||
          (layout->updates.w &&
           draw_toc_button(p, layout->updates, app->only_new ? "取消筛选" : "只看新章", 1, app->only_new)) ||
          (layout->offline.w &&
           draw_toc_button(p, layout->offline, app->cached.active ? "取消筛选" : "已缓存", 1, app->cached.active)) ||
          (layout->refresh.w &&
-          draw_toc_button(p, layout->refresh, app->job == REFRESH_CHAPTER ? "刷新中…" : "刷新本章", 1, 0))))
+          draw_toc_button(p, layout->refresh, app->refresh_login == REFRESH_CHAPTER ? "登录书源" :
+                          app->job == REFRESH_CHAPTER ? "刷新中…" : "刷新本章", 1, app->refresh_login == REFRESH_CHAPTER))))
         return -1;
     if ((empty && label(p, layout->rows, empty, 1, 0)) ||
         draw_toc_rows(p, app, layout, page) || kl_core_font_size(p->font, kl_core_ui_text_size(scale, 30))) return -1;
@@ -2947,12 +2978,46 @@ static int poll_title_photo(reading *app) {
 }
 
 static void retry_reading(reading *app) {
+    app->refresh_login = READ_CHAPTER;
     if (!app->login_required) {
         request_chapter(app,app->requested,app->direction);
         return;
     }
-    app->login = kl_login_open(app->program,app->worker_state,app->book->source,app->book->reading_name);
+    app->login = kl_login_open(app->program,app->worker_state,app->book->source,NULL);
     if (!app->login) app->reader.status_message = "无法打开书源登录";
+}
+
+static void select_refresh(reading *app, worker_job job) {
+    if (app->refresh_login != job) {
+        start_refresh(app, job);
+        return;
+    }
+    app->login = kl_login_open(app->program, app->worker_state, app->book->source, NULL);
+    if (!app->login) app->toc_notice = "无法打开书源登录";
+}
+
+static void finish_reader_login(reading *app, int action) {
+    int authenticated = kl_login_completed(app->login, action);
+    kl_login_close(&app->login);
+    if (app->download_login) {
+        app->download_login = 0;
+        /* Re-resolve the open book's binding. Retrying the existing task keeps
+           both a partial range and its checkpoint, without reloading the page. */
+        kl_download_task *task = kl_download_find(app->downloads, app->shelf_id, app->shelf_binding);
+        if (authenticated && kl_download_needs_login(task) && !strcmp(task->source, app->book->source))
+            start_reader_download(app, task, RESUME_TASK);
+    } else if (app->refresh_login != READ_CHAPTER) {
+        if (authenticated) start_refresh(app, app->refresh_login);
+    } else if (authenticated) {
+        request_chapter(app, app->requested, app->direction);
+    } else if (action == KL_LOGIN_ANSWER) {
+        struct timespec now;
+        if (!clock_gettime(CLOCK_MONOTONIC, &now)) app->deadline = now.tv_sec + CHAPTER_TIMEOUT_SECONDS;
+    } else if (app->worker.interactive) {
+        cancel_request(app);
+        app->request_failed = 1;
+        app->reader.status_message = "验证已取消，点此重试";
+    }
 }
 
 static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *input, int cover, int from_shelf, kl_power *power) {
@@ -3062,6 +3127,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 reader->status_message = "验证已取消，点此重试";
             }
             kl_login_close(&app->login);
+            app->download_login = 0;
             touched = 0;
             hold_deadline = 0;
             selection = (selection_gesture){0};
@@ -3120,18 +3186,9 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             selection = (selection_gesture){0};
             int action = kl_login_event(app->login,reader->width,reader->height,rc?&event:NULL);
             if (action != KL_LOGIN_WAIT) {
-                kl_login_close(&app->login);
-                if (action == KL_LOGIN_SUCCESS) {
-                    request_chapter(app,app->requested,app->direction);
-                } else if (action == KL_LOGIN_ANSWER) {
-                    struct timespec now;
-                    if (!clock_gettime(CLOCK_MONOTONIC,&now)) app->deadline = now.tv_sec + CHAPTER_TIMEOUT_SECONDS;
-                } else if (app->worker.interactive) {
-                    cancel_request(app);
-                    app->request_failed = 1;
-                    reader->status_message = "验证已取消，点此重试";
-                }
-                if (paint(app,display,from_shelf,view,PAINT_SCENE)) return -1;
+                finish_reader_login(app, action);
+                if (view == READER_DIRECTORY ? paint_toc(app, display, toc_page, KL_CORE_EINK_UI | KL_CORE_EINK_SCENE_UI) :
+                    paint(app,display,from_shelf,view,PAINT_SCENE)) return -1;
             }
             continue;
         }
@@ -3615,7 +3672,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             }
             if (tapped && (toc_contains(layout.update, x, y) || toc_contains(layout.refresh, x, y))) {
                 if (app->cached.active) toc_page = toggle_cached(app, toc_page, layout.row_count);
-                start_refresh(app, toc_contains(layout.update, x, y) ? REFRESH_TOC : REFRESH_CHAPTER);
+                select_refresh(app, toc_contains(layout.update, x, y) ? REFRESH_TOC : REFRESH_CHAPTER);
                 if (paint_toc(app, display, toc_page, KL_CORE_EINK_UI)) return -1;
                 continue;
             }
@@ -3711,7 +3768,8 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             if (action == KL_MENU_DOWNLOAD) {
                 if (reader_download_action(app) != offline) {
                     if (paint(app, display, from_shelf, view, PAINT_REGIONAL)) return -1;
-                } else if (offline == KL_OFFLINE_AVAILABLE && (app->reader.status_message || app->download_problem)) {
+                } else if (!app->login && (offline == KL_OFFLINE_AVAILABLE || offline == KL_OFFLINE_LOGIN) &&
+                           (app->reader.status_message || app->download_problem)) {
                     if (app->download_problem) app->reader.status_message = app->download_problem;
                     view = READER_TEXT;
                     if (paint(app, display, from_shelf, view, PAINT_MENU_CLOSE)) return -1;

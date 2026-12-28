@@ -33,6 +33,10 @@ static inline int kl_download_partial(const kl_download_task *task) {
     return task->window || task->updates;
 }
 
+static inline int kl_download_needs_login(const kl_download_task *task) {
+    return task && task->state == KL_DOWNLOAD_FAILED && kl_book_login_required(task->error);
+}
+
 typedef struct {
     const char *program, *state, *progress;
     kl_download_task *tasks;

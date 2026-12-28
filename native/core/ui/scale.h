@@ -16,8 +16,4 @@ static inline unsigned kl_core_ui_text_size(int width,unsigned pixels) {
     if(pixels<28)pixels=28;
     int size=kl_core_ui_unit(width,(int)pixels);return size<12?12u:size>96?96u:(unsigned)size;
 }
-static inline int kl_core_ui_compact(int width) {return width<1200;}
-static inline int kl_core_ui_navigation_icon_size(int width) {return kl_core_ui_unit(width,56);}
-static inline size_t kl_core_ui_annotation_rows(int width,int thoughts) {return kl_core_ui_compact(width)&&!thoughts?4u:5u;}
-static inline size_t kl_core_ui_font_shortcuts(int width) {return kl_core_ui_compact(width)?8u:15u;}
 #endif

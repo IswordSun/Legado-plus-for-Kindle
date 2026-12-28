@@ -956,12 +956,17 @@ pub(super) async fn publish_cover(dav: &WebDavClient, bytes: &[u8]) -> Result<St
 
 async fn save_cover_index(dav: &WebDavClient, mut index: CoverIndex, mut tag: Option<HeaderValue>,
                           uploaded: &CoverIndex) -> Result<(CoverIndex, usize)> {
+    // Preserve the value observed before the upload across ETag retries.
+    let expected: CoverIndex = uploaded.keys().filter_map(|key|
+        index.get(key).map(|hash| (key.clone(), hash.clone()))).collect();
     for _ in 0..4 {
-        let before = index.len();
+        let mut added = 0;
         for (book, image) in uploaded {
-            index.entry(book.clone()).or_insert_with(|| image.clone());
+            if index.get(book) == expected.get(book) && index.get(book) != Some(image) {
+                index.insert(book.clone(), image.clone());
+                added += 1;
+            }
         }
-        let added = index.len() - before;
         if added == 0 { return Ok((index, 0)); }
         let bytes = serde_json::to_vec(&index)?;
         if bytes.len() > MAX_RESPONSE { return Err("WebDAV shelf cover index exceeds size limit".into()); }
@@ -1061,32 +1066,56 @@ async fn sync_shelf_covers(state: &Path, dav: &WebDavClient) -> Result<(usize, u
 
     let (index, tag) = read_cover_index(dav).await?;
     let directory = state.join("reader/cache/covers");
-    let uploads = books.iter().filter_map(|(key, book)| {
-        if index.contains_key(key) || (book.cloud_only && book.binding.source == local_books::SOURCE) { return None; }
+    // Recheck old previews at most once per source and remote digest. Keep
+    // this disposable cache separate from the shelf and all edit revisions.
+    let cache = state.join("reader/cache/cover-colors-v1.json");
+    let mut checked = load::<CoverIndex>(&cache, MAX_RESPONSE).ok().flatten().unwrap_or_default();
+    checked.retain(|key, _| index.contains_key(key));
+    let candidates = books.iter().filter_map(|(key, book)| {
+        if book.cloud_only && book.binding.source == local_books::SOURCE { return None; }
         // The shelf response overlays custom .img files. Only the original
         // cache reference from the persisted shelf belongs in this index.
         let name = book.cover_file.as_deref()?;
-        if book.binding.source != local_books::SOURCE && !present_cover(&directory, name) { return None; }
-        Some((key, name))
-    }).take(COVER_BATCH);
-    let mut uploads = stream::iter(uploads).map(|(key, input)| async move {
-        let Some(bytes) = covers::shared_thumbnail(state, input)? else {
-            return Ok::<_, Box<dyn Error>>(None);
+        if !present_cover(&directory, name) { return None; }
+        let existing = index.get(key).map(String::as_str);
+        if let Some(hash) = existing {
+            if name == format!("{}.png", &hash[..32]) ||
+                checked.get(key).is_some_and(|value| value == &format!("{name}:{hash}")) { return None; }
+        }
+        Some((key, name, existing))
+    });
+    // Missing covers take precedence over the one-time color migration.
+    let batch: Vec<_> = candidates.clone().filter(|row| row.2.is_none())
+        .chain(candidates.filter(|row| row.2.is_some())).take(COVER_BATCH).collect();
+    let mut uploads = stream::iter(batch).map(|(key, input, existing)| async move {
+        let Some(bytes) = covers::shared_thumbnail(state, input, key, existing)? else {
+            return Ok::<_, Box<dyn Error>>((key, input, None));
         };
+        if existing.is_some_and(|hash| digest(&bytes) == hash) { return Ok((key, input, None)); }
         let image = timeout(Duration::from_secs(6), publish_cover(dav, &bytes)).await??;
-        Ok(Some((key.to_owned(), image)))
+        Ok((key, input, Some(image)))
     }).buffer_unordered(COVER_CONCURRENCY);
     let mut uploaded = CoverIndex::new();
+    let mut scanned = Vec::new();
     let mut failed = false;
     while let Some(published) = uploads.next().await {
         match published {
-            Ok(Some((key, image))) => { uploaded.insert(key, image); }
-            Ok(None) => (),
+            Ok((key, name, image)) => {
+                if let Some(hash) = image.as_ref().or_else(|| index.get(key)) {
+                    scanned.push((key.clone(), format!("{name}:{hash}")));
+                }
+                if let Some(image) = image { uploaded.insert(key.clone(), image); }
+            }
             Err(error) => { failed = true; eprintln!("WebDAV cover thumbnail: {error}"); }
         }
     }
     drop(uploads);
     let (index, published) = save_cover_index(dav, index, tag, &uploaded).await?;
+    if !scanned.is_empty() {
+        checked.extend(scanned);
+        let data = serde_json::to_vec(&checked)?;
+        if data.len() <= MAX_RESPONSE { let _ = save_bytes(&cache, &data); }
+    }
 
     let downloads = books.iter().filter_map(|(key, book)| {
         let image = index.get(key)?;

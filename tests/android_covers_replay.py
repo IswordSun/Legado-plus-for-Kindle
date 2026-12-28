@@ -112,7 +112,7 @@ def seed(guest, dav):
         assert raw in dav.files.values()
         digest = sha256(raw).hexdigest()
         row = rows["local://" + digest]
-        thumbnail(dav, index[digest])
+        assert thumbnail(dav, index[digest])[25] == 2  # Embedded RGB must survive Kindle upload.
         yield Edition(row["bookUrl"], binding_id(row), index[digest], row["coverFile"])
 
 
@@ -150,6 +150,7 @@ def roundtrip(dav, guests):
     assert change["value"] == pending["hash"] and change["revision"] > 0
     assert second.edit(dav) == other and other["value"] != change["value"]
     uploaded = thumbnail(dav, change["value"])
+    assert uploaded[25] == other_png[25] == 2  # Both sides chose RGB images.
     first.verify_android(dav, change["value"], change["revision"])
     second.verify_android(dav, other["value"], other["revision"])
     for guest in guests:
@@ -218,6 +219,7 @@ def android_original(dav, guests):
     assert original not in before.values() and index == {**before, digest: original}
     assert json.loads(dav.files[EDITS]) == old_edits
     image = thumbnail(dav, original)
+    assert image[25] == 2
     edition = Edition(url, binding_id(dict(source="local-book", bookUrl=url)), original, "")
     edition.verify_android(dav)
 

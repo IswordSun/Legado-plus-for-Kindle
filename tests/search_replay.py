@@ -18,6 +18,11 @@ from source_replay import BOOK, KEYWORD, ReplayHandler, make_sources, request
 
 
 class SearchHandler(ReplayHandler):
+    routes = dict(ReplayHandler.routes)
+    routes["/json/search"] = {"items": [
+        dict(ReplayHandler.routes["/json/search"]["items"][0], latest="港湾  \n  第三章 " + "风" * 100)
+    ]}
+
     def do_GET(self):
         path = urlsplit(self.path).path
         with self.server.changed:
@@ -75,6 +80,7 @@ def all_sources(origin):
 
 def preview_sources(origin):
     html, api, _, limited, login, _ = all_sources(origin)
+    api["ruleSearch"]["lastChapter"] = "$.latest"
     late = dict(html, bookSourceUrl=f"{origin}/late", bookSourceName="A 稍后返回",
                 searchUrl=html["searchUrl"].replace("/html/search", "/late/search"))
     return [html, api, late, limited, login]
@@ -93,6 +99,9 @@ def verify_preview(command, origin, server):
             elapsed = time.monotonic() - start
             assert early.get("preview") and job.poll() is None, early
             assert [hit["source"] for hit in early["books"]] == files[:2], early
+            assert "lastChapter" not in early["books"][0]
+            chapter = early["books"][1]["lastChapter"]
+            assert chapter.startswith("港湾 第三章 风") and len(chapter.encode()) <= 255
             server.release_slow.set()
             assert job.wait(timeout=10) == 0
             final = json.loads(job.stdout.read())["result"]

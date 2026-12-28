@@ -399,6 +399,8 @@ void kl_reader_download_icon(painter *p, kl_core_ui_box box, int size, kl_offlin
     static const icon_point base[] = {{7, 17.8f}, {17, 17.8f}};
     static const icon_point stem[] = {{12, 10.5f}, {12, 21.1f}};
     static const icon_point arrow[] = {{9, 17.9f}, {12, 21.1f}, {15, 17.9f}};
+    static const icon_point alert[] = {{12, 9.8f}, {12, 15.7f}};
+    static const icon_point dot[] = {{12, 19.9f}, {12, 20.1f}};
     static const icon_point check[] = {{8.9f, 12.55f}, {11.1f, 14.75f}, {15.6f, 10.2f}};
     static const icon_point badge_check[] = {{4.2f, 12.2f}, {9.6f, 17.6f}, {19.8f, 7.4f}};
     if (offline == KL_OFFLINE_NONE || size < 1 || size > KL_READER_DOWNLOAD_SIZE) return;
@@ -421,6 +423,9 @@ void kl_reader_download_icon(painter *p, kl_core_ui_box box, int size, kl_offlin
         if (offline == KL_OFFLINE_SAVED) {
             DRAW_PATH(base, 1.65f);
             DRAW_PATH(check, 1.8f);
+        } else if (offline == KL_OFFLINE_LOGIN) {
+            DRAW_PATH(alert, 2.2f);
+            DRAW_PATH(dot, 2.6f);
         } else {
             DRAW_PATH(stem, 1.65f);
             DRAW_PATH(arrow, 1.65f);

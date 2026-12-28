@@ -6865,7 +6865,7 @@
 
  pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-@@ -52,14 +56,28 @@
+@@ -52,14 +56,29 @@
                  }
              }
 
@@ -6885,6 +6885,7 @@
 +            }
 +            if rule_url.contains('@') || rule_url.contains('<') {
 +                rule_url = eval_url_js_segments(&rule_url, key, page, &source.book_source_url, &base_url)?;
++                if scripted { search_template::defer_script_key(&mut rule_url, key); }
 +            }
 +            if rule_url.contains('{') {
 +                rule_url = replace_inline_js(&rule_url, key, page, &source.book_source_url, &base_url)?;
@@ -11492,3 +11493,25 @@
              if !crate::kindle_illustrations::has_prose(&content, &images) {
                  if pages.fetched != 1 || !links.is_empty() {
                      return Err(AppError::BadRequest("empty chapter content page".into()));
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -629,5 +629,7 @@
+     send_text_blocking(req)
+ }
+-static JS_DEVICE_ID: Lazy<String> = Lazy::new(|| Uuid::new_v4().to_string());
++fn js_device_id() -> String {
++    JS_SOURCE_SCOPE.with(|key| crate::kindle_source_session::device_id(&key.borrow()))
++}
+ #[derive(Clone, Default)]
+ pub struct ReadingInfo {
+@@ -1366,7 +1368,7 @@
+         java_obj.set(
+             "androidId",
+-            Func::new(|| -> String { JS_DEVICE_ID.clone() }),
+-        )?;
+-        java_obj.set("deviceID", Func::new(|| -> String { JS_DEVICE_ID.clone() }))?;
++            Func::new(js_device_id),
++        )?;
++        java_obj.set("deviceID", Func::new(js_device_id))?;
+         java_obj.set("__http", Func::new(script_http::request))?;
+         java_obj.set("__httpLoader", Func::new(script_http::loader))?;

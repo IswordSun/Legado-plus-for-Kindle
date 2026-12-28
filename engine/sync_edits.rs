@@ -238,7 +238,7 @@ pub(super) async fn sync_custom_covers(state: &Path, dav: &WebDavClient, account
     };
     let directory = state.join("covers");
     // Bootstrap pre-upgrade custom covers. The old .img remains full size on
-    // its authoring device, only the bounded grayscale rendition goes online.
+    // its authoring device, only the bounded color preview goes online.
     let before = snapshot.entries.clone();
     snapshot.entries.retain(|key, _| books.contains_key(key));
     for (key, id) in &books {
@@ -255,8 +255,12 @@ pub(super) async fn sync_custom_covers(state: &Path, dav: &WebDavClient, account
                     Some(bytes) => bytes,
                     None => {
                         let raw = fs::read(custom_path(state, &books[key])?)?;
-                        covers::thumbnail(&raw)?.filter(|bytes| digest(bytes) == *hash)
-                            .ok_or("custom cover changed during upload")?
+                        let fresh = covers::thumbnail(&raw)?.filter(|bytes| digest(bytes) == *hash);
+                        match fresh {
+                            Some(bytes) => bytes,
+                            None => covers::legacy_thumbnail(&raw)?.filter(|bytes| digest(bytes) == *hash)
+                                .ok_or("custom cover changed during upload")?,
+                        }
                     }
                 };
                 sync::publish_cover(dav, &bytes).await?;

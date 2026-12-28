@@ -105,7 +105,7 @@ pub(super) fn epub_illustration(bytes: &[u8]) -> io::Result<Option<std::borrow::
     Ok(Some(png_image(w, h, 6, &encoder.finish()?).into()))
 }
 
-pub(super) fn shared_thumbnail(state: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn shared_thumbnail(state: &Path, name: &str, key: &str, existing: Option<&str>) -> io::Result<Option<Vec<u8>>> {
     if !is_cover_file(name) { return Ok(None); }
     let path = state.join("reader/cache/covers").join(name);
     let mut bytes = Vec::new();
@@ -116,43 +116,93 @@ pub(super) fn shared_thumbnail(state: &Path, name: &str) -> io::Result<Option<Ve
     };
     if !file.metadata()?.is_file() { return Ok(None); }
     file.take((CUSTOM_IMAGE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    // The v1 index is first-writer-wins. Upgrade only our own reproducible
+    // grayscale preview, never a different edition or a peer's chosen cover.
+    if let Some(hash) = existing {
+        let Some(old) = legacy_thumbnail(&bytes)? else { return Ok(None); };
+        if super::sync::digest(&old) != hash { return Ok(None); }
+    }
+    // The old page decoder stored a gray PNG even if the publication was
+    // in color. Only consult a matching local book, never download it.
+    if bytes.starts_with(PNG_SIGNATURE) && bytes.get(25) == Some(&0)
+        && name == format!("{}.png", reader_core::util::hash::md5_hex(key))
+    {
+        if let Some((w, h)) = image_dimensions(&bytes).filter(|&(w, h)| w >= 2 && h >= 2 && w <= CUSTOM_IMAGE_LIMIT / h) {
+            let (width, height) = preview_size(w, h);
+            let directory = super::local_books::library(state).join(key);
+            if let Some(original) = super::fixed_pages::original_preview(&directory, width, height) {
+                if let Some(rgb) = thumbnail(&original)? { return Ok(Some(rgb)); }
+            }
+        }
+    }
     thumbnail(&bytes)
 }
 
 pub(super) fn thumbnail(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let Some((w, h)) = image_dimensions(bytes) else { return Ok(None); };
-    if bytes.len() > CUSTOM_IMAGE_LIMIT || w < 2 || h < 2 || w > CUSTOM_IMAGE_LIMIT / h { return Ok(None); }
-    let (mut width, mut height, mut channels) = (0, 0, 0);
-    let source = unsafe { stbi_load_from_memory(bytes.as_ptr(), bytes.len() as c_int, &mut width, &mut height, &mut channels, 2) };
-    if source.is_null() { return Ok(None); }
-    if width as usize != w || height as usize != h {
-        unsafe { stbi_image_free(source.cast()); }
-        return Ok(None);
-    }
-    let (out_w, out_h) = if w * SHARED_COVER_HEIGHT >= h * SHARED_COVER_WIDTH {
+    encode_thumbnail(bytes, false)
+}
+
+// Kept solely for identifying old uploads (including a pending custom edit).
+pub(super) fn legacy_thumbnail(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    encode_thumbnail(bytes, true)
+}
+
+fn preview_size(w: usize, h: usize) -> (usize, usize) {
+    if w * SHARED_COVER_HEIGHT >= h * SHARED_COVER_WIDTH {
         let width = w.min(SHARED_COVER_WIDTH);
         (width, (h * width / w).max(2))
     } else {
         let height = h.min(SHARED_COVER_HEIGHT);
         ((w * height / h).max(2), height)
-    };
-    let mut scanlines = Vec::with_capacity((out_w + 1) * out_h);
-    // Decode to gray and alpha, then composite onto white for the e-ink shelf.
-    let pixels = unsafe { std::slice::from_raw_parts(source, w * h * 2) };
+    }
+}
+
+fn encode_thumbnail(bytes: &[u8], legacy: bool) -> io::Result<Option<Vec<u8>>> {
+    let Some((w, h)) = image_dimensions(bytes) else { return Ok(None); };
+    if bytes.len() > CUSTOM_IMAGE_LIMIT || w < 2 || h < 2 || w > CUSTOM_IMAGE_LIMIT / h { return Ok(None); }
+    let (mut width, mut height, mut channels) = (0, 0, 0);
+    let source = unsafe { stbi_load_from_memory(bytes.as_ptr(), bytes.len() as c_int, &mut width, &mut height, &mut channels, if legacy { 2 } else { 0 }) };
+    if source.is_null() { return Ok(None); }
+    if width as usize != w || height as usize != h || !(1..=4).contains(&channels) {
+        unsafe { stbi_image_free(source.cast()); }
+        return Ok(None);
+    }
+    let (out_w, out_h) = preview_size(w, h);
+    // Request native channels for color: a JPEG never needs a full RGBA copy.
+    let stride = if legacy { 2 } else { channels as usize };
+    let rgb = if stride < 3 { 1 } else { 3 };
+    let pixels = unsafe { std::slice::from_raw_parts(source, w * h * stride) };
+    let mut raster = Vec::with_capacity(out_w * out_h * rgb);
     for y in 0..out_h {
-        scanlines.push(0);
         for x in 0..out_w {
-            let offset = ((y * h / out_h) * w + x * w / out_w) * 2;
-            let gray = u16::from(pixels[offset]);
-            let alpha = u16::from(pixels[offset + 1]);
-            scanlines.push(((gray * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
+            let offset = ((y * h / out_h) * w + x * w / out_w) * stride;
+            let pixel = &pixels[offset..offset + stride];
+            let alpha = if stride > rgb { u16::from(pixel[rgb]) } else { 255 };
+            for &channel in &pixel[..rgb] {
+                raster.push(((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8);
+            }
         }
     }
     unsafe { stbi_image_free(source.cast()); }
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(&scanlines)?;
-    let png = png_image(out_w, out_h, 0, &encoder.finish()?);
-    Ok((png.len() <= SHARED_COVER_LIMIT).then_some(png))
+    // Keep the original v1 limits even for incompressible photographs. The
+    // last RGB raster (at most 216 x 324) fits without relying on compression.
+    for percent in [100, 78, 60] {
+        let width = (out_w * percent / 100).max(2);
+        let height = (out_h * percent / 100).max(2);
+        let mut rows = Vec::with_capacity((width * rgb + 1) * height);
+        for y in 0..height {
+            rows.push(0);
+            for x in 0..width {
+                let pos = (y * out_h / height * out_w + x * out_w / width) * rgb;
+                rows.extend_from_slice(&raster[pos..pos + rgb]);
+            }
+        }
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&rows)?;
+        let png = png_image(width, height, if rgb == 1 { 0 } else { 2 }, &encoder.finish()?);
+        if png.len() <= SHARED_COVER_LIMIT { return Ok(Some(png)); }
+    }
+    Ok(None)
 }
 
 fn valid_cover(path: &Path) -> Option<&str> {

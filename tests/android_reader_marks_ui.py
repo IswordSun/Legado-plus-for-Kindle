@@ -57,6 +57,8 @@ def prepare(dav):
 
 
 def notes():
+    # Reader controls now appear in an overlay when the centre of the page is tapped.
+    adb("shell", "input", "tap", "420", "820")
     tap("书签与笔记")
     visible("阅读笔记", "4 条", "导出", "关闭")
     tap("笔记")
@@ -194,6 +196,7 @@ def export():
         assert data == ("\n\n".join(expected) + "\n\n").encode(), (name, len(data))
         print("PASS", button, "filtered export through system picker and byte check", name, flush=True)
     tap("关闭")
+    tap("收起阅读菜单")
     visible(FIRST, "1 / 3")
 
 

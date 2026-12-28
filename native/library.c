@@ -30,6 +30,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "vendor/stb_image.h"
 
@@ -42,7 +43,14 @@ static const struct { const char *key, *label; } source_rule_fields[] = {
     {"search", "搜书"}, {"bookInfo", "详情"}, {"toc", "目录"}, {"content", "正文"},
 };
 typedef enum { SHELF, SOURCES, SEARCH, RESULTS, DETAIL, SWITCH_SOURCES, SWITCH_TOC } screen;
+typedef enum { ADD_ONLY, ADD_OPEN, ADD_DOWNLOAD } add_action;
 typedef enum { PERSONAL_OK, PERSONAL_LOGIN, PERSONAL_MISSING, PERSONAL_DELEGATION } personal_issue;
+typedef struct { char source[256], name[256]; int script; } search_account;
+typedef struct {
+    search_account rows[ROWS_PER_PAGE];
+    size_t total, count, offset, requested, selected; /* selected is one-based */
+    int open;
+} search_accounts;
 typedef enum { NAV_SHELF, NAV_SEARCH, NAV_SETTINGS, NAV_COUNT } library_tab;
 typedef enum { IDLE, GET_SHELF, GET_SOURCES, IMPORT, IMPORT_LOCAL, TOGGLE, DELETE_SOURCES, FIND, GET_DETAIL, ADD,
                FIND_SWITCH, PREPARE_SWITCH, APPLY_SWITCH, MANAGED_SOURCE, REMOVE, CLEAR_OFFLINE, EXPORT_CACHED_BOOK,
@@ -59,8 +67,11 @@ typedef enum { SHELF_PANEL_CLOSED, SHELF_PANEL_FILTER, SHELF_PANEL_MORE } shelf_
 typedef enum {
     TOOLS_CLOSED, SOURCE_TOOLS, SOURCE_FILTER, SOURCE_FIELDS, SOURCE_EDIT, SOURCE_LINK, SOURCE_SUBSCRIBE,
     SOURCE_KEYWORD, SOURCE_CHECKS, SOURCE_REPORT, SUBSCRIPTIONS, SUBSCRIPTION_ACTIONS, REFRESH_TIMER,
-    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS, APP_UPGRADE
+    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS, APP_UPGRADE,
+    SOURCE_FILTER_MENU
 } tools_page;
+typedef enum { ACCOUNT_NONE, ACCOUNT_SIGNED_OUT, ACCOUNT_SIGNED_IN, ACCOUNT_EXPIRED } source_account;
+typedef enum { FILTER_GROUP, FILTER_NAME, FILTER_LOGIN, FILTER_SIGNED_IN, FILTER_EXPIRED, FILTER_SIGNED_OUT } source_filter;
 typedef enum { JOB_SETTINGS, JOB_UPDATE, JOB_READ_RULE, JOB_WRITE_RULE, JOB_CHECK, JOB_STORAGE, JOB_DICTIONARY, JOB_UPGRADE } tools_job;
 typedef enum { WORD_HOME, WORD_IMPORT, WORD_INSTALLED, WORD_ACTIONS, WORD_REPLACE, WORD_UNINSTALL,
                WORD_LIST, WORD_CARD, WORD_DELETE } word_screen;
@@ -85,6 +96,7 @@ typedef struct {
     tools_page page;
     tools_job job;
     char filter[193], source[256], revision[65], storage[32];
+    source_filter filter_by;
     int field, offset, count, active, hours, ready;
     unsigned rules;
     struct { char id[65], host[256]; int failed; long protected_count; } feeds[32];
@@ -122,16 +134,17 @@ typedef struct {
 } sync_choice;
 
 typedef struct {
-    char *name, *author, *source, *source_name, *url, *toc, *id;
+    char *name, *author, *source, *source_name, *url, *toc, *id, *last_chapter;
     char binding[33], cover_file[KL_COVER_FILE_CAP];
     unsigned source_rules;
-    const char *login_label;
+    source_account account;
     long rank;
     const char *check;
     int suspect;
     unsigned unread_chapters;
     uint64_t group_mask;
     int pinned, selected, skip_shelf_refresh;
+    enum { CATALOG_NO_LOGIN, CATALOG_SIGN_IN, CATALOG_CHECK_FAILED } catalog_login;
     int enabled, opened, cover_checked, sync_conflict, remote_file, cloud_only;
     shelf_reading reading;
 } item;
@@ -146,6 +159,7 @@ typedef struct {
     item *items;
     size_t count, capacity;
     screen view;
+    const char *only_source;
 } list;
 
 typedef enum { BATCH_CLOSED, BATCH_PICK, BATCH_RUNNING, BATCH_DONE } batch_stage;
@@ -162,8 +176,10 @@ typedef struct {
 
 typedef struct {
     kl_worker worker;
-    size_t next, end, total, checked, failed, updated, added, baselines, skipped;
-    int visible, single, stopping, limited;
+    size_t first, next, end, total, checked, failed, updated, added, baselines, skipped;
+    size_t retry_total, retry_index;
+    int visible, single, stopping, limited, login_failed;
+    char account[256];
     time_t deadline;
 } shelf_refresh;
 
@@ -210,6 +226,7 @@ typedef struct {
     const char *program, *state, *inbox, *progress, *notice;
     char source[256], source_name[256];
     unsigned selected_rules;
+    int scope_unavailable;
     struct {
         int visible, passed;
         long chapters;
@@ -217,7 +234,9 @@ typedef struct {
         const char *failure;
     } source_test;
     char book_source[256], book_source_name[256], results_notice[192], import_notice[192];
+    int detail_offer_login;
     char book_url[KL_URL_CAP], book_title[256], book_author[256], book_intro[4096], book_toc[KL_URL_CAP];
+    char added_id[33], added_binding[33];
     char switch_id[33], switch_binding[33], book_cover[KL_COVER_FILE_CAP], cover_id[33], cover_binding[33];
     char intro_id[33], intro_binding[33], recent_intro[513];
     char managed_source[256], cache_notice[96];
@@ -242,7 +261,8 @@ typedef struct {
     shelf_refresh catalog;
     shelf_switch batch;
     kl_downloads *downloads;
-    size_t downloads_page;
+    size_t downloads_index;
+    char download_login_id[33], download_login_binding[33];
     int downloads_open;
     char cache_id[33], cache_binding[33];
     kl_auto_sync *auto_sync;
@@ -293,13 +313,15 @@ typedef struct {
     char sync_message[384];
     size_t page, suggested, switch_choices_page;
     int search_page, search_requested, search_retry, search_end, search_page_has_new;
-    int search_batch_failed, search_remaining;
+    int search_batch_failed, search_remaining, search_offer_login;
+    search_accounts accounts;
     size_t search_page_start;
     int search_legacy, search_preview, search_final, search_personal;
     personal_issue shelf_issue;
     long search_source_offset;
     char search_resume[64 + LIST_LIMIT + 1]; /* Query digest and one byte per enabled source. */
-    int open_after_add, keyboard, search_edit, columns, choosing_columns, managing, confirm_cache;
+    add_action after_add;
+    int keyboard, search_edit, columns, choosing_columns, managing, confirm_cache;
     int refresh_shelf_footer;
     import_panel importing;
     android_book_browser android_books;
@@ -316,17 +338,19 @@ typedef struct {
     kl_selection *selection;
 } library;
 
+static void free_item(item *entry) {
+    free(entry->name);
+    free(entry->author);
+    free(entry->source);
+    free(entry->source_name);
+    free(entry->last_chapter);
+    free(entry->url);
+    free(entry->toc);
+    free(entry->id);
+}
+
 static void free_list(list *rows) {
-    for (size_t i = 0; i < rows->count; i++) {
-        item *entry = &rows->items[i];
-        free(entry->name);
-        free(entry->author);
-        free(entry->source);
-        free(entry->source_name);
-        free(entry->url);
-        free(entry->toc);
-        free(entry->id);
-    }
+    for (size_t i = 0; i < rows->count; i++) free_item(&rows->items[i]);
     free(rows->items);
     *rows = (list){0};
 }
@@ -458,7 +482,7 @@ static int read_source_rule(const char *value, size_t length, void *context) {
 
 static int parse_row(const char *json, size_t size, void *context) {
     list *rows = context;
-    enum { NAME, SOURCE, ENABLED, BOOK_URL, SOURCE_NAME, URL, AUTHOR, TOC_URL, ID, BINDING,
+    enum { NAME, SOURCE, ENABLED, BOOK_URL, SOURCE_NAME, LAST_CHAPTER, URL, AUTHOR, TOC_URL, ID, BINDING,
            LAST_OPENED, COVER_FILE, CONFLICT, REMOTE_FILE, CLOUD_ONLY, GROUP_MASK, PINNED, SKIP_REFRESH, UNREAD };
     kl_core_json_field fields[] = {
         [NAME] = {.key = "name"},
@@ -466,6 +490,7 @@ static int parse_row(const char *json, size_t size, void *context) {
         [ENABLED] = {.key = "enabled"},
         [BOOK_URL] = {.key = "bookUrl"},
         [SOURCE_NAME] = {.key = "sourceName"},
+        [LAST_CHAPTER] = {.key = "lastChapter"},
         [URL] = {.key = "url"},
         [AUTHOR] = {.key = "author"},
         [TOC_URL] = {.key = "tocUrl"},
@@ -493,6 +518,7 @@ static int parse_row(const char *json, size_t size, void *context) {
     if (rows->view == SOURCES) {
         if (kl_core_json_span_str(fields[SOURCE].value, source, sizeof(source)) || !source[0] ||
             kl_core_json_span_bool(fields[ENABLED].value, &enabled)) return 0;
+        if (rows->only_source && strcmp(source, rows->only_source)) return 0;
         (void)kl_core_json_str(json, size, "group", author, sizeof(author));
         (void)kl_core_json_str(json, size, "kind", source_name, sizeof(source_name));
     } else {
@@ -520,6 +546,11 @@ static int parse_row(const char *json, size_t size, void *context) {
                     .source_name = strdup(source_name),
                     .url = strdup(url), .toc = strdup(toc), .id = strdup(id), .enabled = enabled};
     memcpy(entry->binding, binding, sizeof(binding));
+    if (rows->view == RESULTS || rows->view == SWITCH_SOURCES) {
+        char chapter[256];
+        if (!kl_core_json_span_str(fields[LAST_CHAPTER].value, chapter, sizeof(chapter)) &&
+            chapter[0] && !(entry->last_chapter = strdup(chapter))) return -1;
+    }
     if (rows->view == SHELF) (void)kl_core_json_int(json, size, "manualRank", &entry->rank);
     if (rows->view == SOURCES) {
         unsigned rules = 0;
@@ -528,9 +559,8 @@ static int parse_row(const char *json, size_t size, void *context) {
         if (rules & (SOURCE_LOGIN | SOURCE_WEB_LOGIN)) {
             char state[20] = "";
             kl_core_json_str(json,size,"loginStatus",state,sizeof(state));
-            entry->login_label = !strcmp(state,"signedIn") ? "已登录" :
-                                 !strcmp(state,"expired") ? "重新登录" :
-                                 rules & SOURCE_WEB_LOGIN ? "网页登录" : "登录";
+            entry->account = !strcmp(state,"signedIn") ? ACCOUNT_SIGNED_IN :
+                             !strcmp(state,"expired") ? ACCOUNT_EXPIRED : ACCOUNT_SIGNED_OUT;
         }
     } else if (rows->view == SHELF) {
         int64_t sequence = 0, mask = 0;
@@ -633,7 +663,8 @@ static void show(library *ui, screen view) {
     ui->import_notice[0] = '\0';
     ui->results_notice[0] = '\0';
     ui->search_page = ui->search_requested = ui->search_retry = 0;
-    ui->search_personal = 0;
+    ui->search_personal = ui->search_offer_login = 0;
+    ui->accounts = (search_accounts){0};
     ui->shelf_issue = PERSONAL_OK;
     ui->search_end = ui->search_page_has_new = 0;
     ui->search_batch_failed = 0;
@@ -654,7 +685,8 @@ static void show(library *ui, screen view) {
     }
     if (view == SOURCES) {
         char filter[1200], request[1300];
-        if (kl_core_json_quote(ui->tools.filter, filter, sizeof(filter))) return;
+        const char *group = ui->tools.filter_by == FILTER_GROUP ? ui->tools.filter : "";
+        if (kl_core_json_quote(group, filter, sizeof(filter))) return;
         snprintf(request, sizeof(request), "{\"op\":\"source_view\",\"filter\":%s}", filter);
         enqueue(ui, GET_SOURCES, "正在读取书源", request);
     }
@@ -692,6 +724,50 @@ static void begin_switch(library *ui, const char *id) {
     find_switch_sources(ui);
 }
 
+static int contains_query(const char *text, const char *query) {
+    size_t length = strlen(query);
+    for (; *text; text++) if (!strncasecmp(text, query, length)) return 1;
+    return 0;
+}
+
+static const char *source_login_label(const item *entry) {
+    if (entry->account == ACCOUNT_SIGNED_IN) return "已登录";
+    if (entry->account == ACCOUNT_EXPIRED) return "重新登录";
+    return entry->source_rules & SOURCE_WEB_LOGIN ? "网页登录" : "登录";
+}
+
+static int source_matches(const library_tools *t, const item *entry) {
+    switch (t->filter_by) {
+    case FILTER_NAME: return contains_query(entry->name, t->filter);
+    case FILTER_LOGIN: return entry->account != ACCOUNT_NONE;
+    case FILTER_SIGNED_IN: return entry->account == ACCOUNT_SIGNED_IN;
+    case FILTER_SIGNED_OUT: return entry->account == ACCOUNT_SIGNED_OUT;
+    case FILTER_EXPIRED: return entry->account == ACCOUNT_EXPIRED;
+    case FILTER_GROUP: return 1; /* The worker has the complete, unabridged tags. */
+    }
+    return 0;
+}
+
+/* Reuse the loaded account metadata. Batch edits and taps must address only
+   the visible sources, including after a login changes the current page. */
+static void filter_source_rows(library *ui) {
+    list *rows = &ui->rows;
+    if (ui->tools.filter[0] && ui->tools.filter_by != FILTER_GROUP) {
+        size_t kept = 0;
+        for (size_t i = 0; i < rows->count; ++i) {
+            item *entry = rows->items + i;
+            if (!source_matches(&ui->tools, entry)) free_item(entry);
+            else {
+                if (i != kept) rows->items[kept] = *entry;
+                ++kept;
+            }
+        }
+        rows->count = kept;
+    }
+    size_t last = rows->count ? (rows->count - 1) / (ROWS_PER_PAGE - 1) : 0;
+    if (ui->page > last) ui->page = last;
+}
+
 static void select_all_sources(library *ui, int selected) {
     for (size_t i = 0; i < ui->rows.count; i++) ui->rows.items[i].selected = selected;
     ui->source_selected = selected ? ui->rows.count : 0;
@@ -708,7 +784,11 @@ static void pause_search(library *ui) {
 }
 
 static void back(library *ui) {
-    if (ui->view == SOURCES) {
+    if (ui->accounts.open) {
+        if (ui->pending == FIND) cancel(ui);
+        ui->accounts.open = 0;
+        ui->notice = ui->results_notice;
+    } else if (ui->view == SOURCES) {
         if (ui->pending != IDLE) return;
         if (ui->source_mode == SOURCE_CONFIRM) ui->source_mode = SOURCE_SELECT;
         else if (ui->source_mode == SOURCE_SELECT) {
@@ -750,6 +830,50 @@ static int in_search_section(screen view) {
     return view >= SOURCES && view <= DETAIL;
 }
 
+static void shelf_preference_path(const char *state, const char *name, char *path, size_t size);
+
+static void set_search_source(library *ui, const item *entry) {
+    snprintf(ui->source, sizeof(ui->source), "%s", entry ? entry->source : "");
+    snprintf(ui->source_name, sizeof(ui->source_name), "%s", entry ? entry->name : "");
+    ui->selected_rules = entry ? entry->source_rules : 0;
+    ui->scope_unavailable = 0;
+}
+
+/* Only an explicit choice changes the local preference. Never save the query,
+   login state, display name or capabilities along with the source filename. */
+static int save_search_scope(const library *ui) {
+    char path[1024];
+    if (!ui->state) return 0;
+    shelf_preference_path(ui->state, "search-source", path, sizeof(path));
+    if (!path[0]) return -1;
+    if (ui->source[0]) return kl_storage_replace_text(path, ui->source);
+    return unlink(path) && errno != ENOENT ? -1 : 0;
+}
+
+static void restore_search_scope(library *ui) {
+    char path[1024];
+    if (!ui->state) return;
+    shelf_preference_path(ui->state, "search-source", path, sizeof(path));
+    set_search_source(ui, NULL);
+    FILE *file = path[0] ? fopen(path, "rb") : NULL;
+    if (!file && path[0] && errno == ENOENT) return;
+    /* Missing, disabled or unreadable selections must never widen a search. */
+    ui->scope_unavailable = 1;
+    size_t n = file ? fread(ui->source, 1, sizeof(ui->source), file) : 0;
+    int failed = !file || ferror(file);
+    if (file) fclose(file);
+    if (n < sizeof(ui->source)) ui->source[n] = 0;
+    static const char suffix[] = ".legado.json";
+    if (failed || n >= sizeof(ui->source) || n < sizeof(suffix) - 1 ||
+        memchr(ui->source, 0, n) || strpbrk(ui->source, "/\\\r\n") ||
+        strcmp(ui->source + n - (sizeof(suffix) - 1), suffix)) {
+        ui->source[0] = 0;
+        ui->notice = "上次的书源读取失败，请重新选择";
+        return;
+    }
+    enqueue(ui, GET_SOURCES, NULL, "{\"op\":\"source_view\"}");
+}
+
 static void open_tab(library *ui, library_tab tab) {
     if (tab == NAV_SETTINGS) {
         if (ui->pending == TEST_SOURCE) {
@@ -763,6 +887,7 @@ static void open_tab(library *ui, library_tab tab) {
     }
     if (tab == NAV_SEARCH && ui->view == SOURCES && ui->pending != IDLE) return;
     ui->settings_page = APP_CLOSED;
+    if (tab == NAV_SEARCH && ui->view == SEARCH && ui->pending == GET_SOURCES) return;
     if (tab == NAV_SHELF) {
         reset_shelf_filters(ui);
         if (ui->view == SHELF) {
@@ -771,9 +896,9 @@ static void open_tab(library *ui, library_tab tab) {
             return;
         }
     }
-    if (tab == NAV_SEARCH && !in_search_section(ui->view))
-        ui->source[0] = ui->source_name[0] = '\0';
+    int restore = tab == NAV_SEARCH && !in_search_section(ui->view);
     show(ui, tab == NAV_SHELF ? SHELF : SEARCH);
+    if (restore) restore_search_scope(ui);
 }
 
 static void import_sources(library *ui) {
@@ -979,6 +1104,8 @@ static void suspend_search(library *ui) {
 }
 
 static void search_page(library *ui, int page) {
+    ui->search_offer_login = 0;
+    ui->accounts = (search_accounts){0};
     char key[6 * (KL_CORE_TEXT_INPUT_MAX_BYTES + 1) + 3], source[6 * sizeof(ui->source) + 3] = "null";
     // Keep the user's search text intact when paging through the selected site's shelf.
     const char *query = kl_core_text_input_query(&ui->entry);
@@ -1017,7 +1144,31 @@ static void search_page(library *ui, int page) {
     if (ui->pending != FIND) search_failure(ui, ui->notice);
 }
 
+/* A picker page is a local lookup. A login retry may contact only the
+   selected source from this exact search cursor. Neither changes ui->source. */
+static void request_search_account(library *ui, const search_account *account, size_t offset) {
+    char key[6 * (KL_CORE_TEXT_INPUT_MAX_BYTES + 1) + 3], file[6 * sizeof(ui->source) + 3];
+    if (!ui->search_resume[0] || !ui->search_retry || ui->source[0] ||
+        kl_core_json_quote(kl_core_text_input_query(&ui->entry), key, sizeof(key)) < 0 ||
+        (account && kl_core_json_quote(account->source, file, sizeof(file)) < 0)) {
+        ui->notice = "请重新搜索";
+        return;
+    }
+    char json[sizeof(key) + sizeof(file) + sizeof(ui->search_resume) + 128];
+    if (!account) snprintf(file, sizeof(file), "%zu", offset);
+    snprintf(json, sizeof(json), "{\"op\":\"search_sources\",\"key\":%s,\"page\":%d,\"%s\":%s",
+             key, ui->search_retry, account ? "retryLogin" : "loginOffset", file);
+    finish_search_request(ui, json, sizeof(json));
+    ui->accounts.requested = offset;
+    ui->search_preview = ui->search_final = 0;
+    enqueue(ui, FIND, account ? "登录成功，正在补搜该书源" : "正在读取书源", json);
+}
+
 static void search(library *ui) {
+    if (ui->scope_unavailable) {
+        ui->notice = ui->pending == GET_SOURCES ? "正在核对书源，请稍候" : "请重新选择书源或点「搜全部」";
+        return;
+    }
     const char *query = kl_core_text_input_query(&ui->entry);
     if (kl_core_text_input_confirm(&ui->entry) < 0 || !query[0]) { ui->notice = "请输入书名并确认候选字"; return; }
     show(ui, RESULTS);
@@ -1462,6 +1613,23 @@ static void sync_positions(library *ui, const item *book, const char *revision) 
     }
 }
 
+static void request_search_detail(library *ui, int reuse_search) {
+    char url[6 * KL_URL_CAP + 3], source[6 * sizeof(ui->book_source) + 3];
+    ui->detail_offer_login = 0;
+    ui->book_intro[0] = ui->book_toc[0] = ui->book_cover[0] = 0;
+    if (kl_core_json_quote(ui->book_url, url, sizeof(url)) < 0 ||
+        kl_core_json_quote(ui->book_source, source, sizeof(source)) < 0) {
+        ui->notice = "无法读取书籍地址";
+        return;
+    }
+    /* A retry must not reuse a detail response cached before login. Keep the
+       selected hit even if the search was across sources or stopped early. */
+    char json[sizeof(url) + sizeof(source) + 96];
+    snprintf(json, sizeof(json), "{\"op\":\"detail\",\"source\":%s,\"url\":%s,\"from_search\":%s}",
+             source, url, reuse_search ? "true" : "false");
+    enqueue(ui, GET_DETAIL, "正在读取图书详情", json);
+}
+
 static void open_row(library *ui, const item *entry, int right) {
     if (ui->view == SHELF) {
         if (right) {
@@ -1490,29 +1658,20 @@ static void open_row(library *ui, const item *entry, int right) {
     } else if (ui->view == SOURCES) {
         if (!entry->enabled) { ui->notice = "请先启用该书源"; return; }
         int needs_webview = (entry->source_rules & SOURCE_SEARCH_WEBVIEW) != 0;
-        snprintf(ui->source, sizeof(ui->source), "%s", entry->source);
-        snprintf(ui->source_name, sizeof(ui->source_name), "%s", entry->name);
-        ui->selected_rules = entry->source_rules;
+        set_search_source(ui, entry);
         show(ui, SEARCH);
-        if (needs_webview) ui->notice = "此书源声明搜书需要 WebView";
+        if (save_search_scope(ui)) ui->notice = "未能保存书源选择，仅本次有效";
+        else if (needs_webview) ui->notice = "此书源声明搜书需要 WebView";
     } else if (ui->view == RESULTS) {
-        char url[6 * KL_URL_CAP + 3], source[6 * sizeof(ui->source) + 3];
-        if (kl_core_json_quote(entry->url, url, sizeof(url)) < 0 ||
-            kl_core_json_quote(entry->source, source, sizeof(source)) < 0) return;
-        char json[sizeof(url) + sizeof(source) + 96];
-        // This view is text-only. Let shelf_cover look up artwork in the
-        // background after adding the book, without restarting a slow search.
-        snprintf(json, sizeof(json), "{\"op\":\"detail\",\"source\":%s,\"url\":%s,\"from_search\":true}",
-                 source, url);
         snprintf(ui->book_source, sizeof(ui->book_source), "%s", entry->source);
         snprintf(ui->book_source_name, sizeof(ui->book_source_name), "%s", entry->source_name);
         snprintf(ui->book_url, sizeof(ui->book_url), "%s", entry->url);
         snprintf(ui->book_title, sizeof(ui->book_title), "%s", entry->name);
         snprintf(ui->book_author, sizeof(ui->book_author), "%s", entry->author);
-        ui->book_intro[0] = ui->book_toc[0] = ui->book_cover[0] = 0;
+        ui->added_id[0] = ui->added_binding[0] = 0;
         if (ui->pending == FIND) pause_search(ui);
         ui->view = DETAIL;
-        enqueue(ui, GET_DETAIL, "正在读取图书详情", json);
+        request_search_detail(ui, 1);
     }
 }
 
@@ -1791,14 +1950,39 @@ static void close_shelf_details(library *ui) {
     ui->cover_notice = NULL;
 }
 
-static void open_downloads(library *ui) {
-    for (size_t i = 0; i < ui->rows.count; ++i) {
+static void open_downloads(library *ui, size_t focus) {
+    /* Search hits have no shelf IDs. Only restore tasks from actual shelf rows. */
+    for (size_t i = 0; ui->view == SHELF && i < ui->rows.count; ++i) {
         const item *book = &ui->rows.items[i];
         if (catalog_eligible(book)) (void)kl_download_track(ui->downloads, download_ref(book), 0);
     }
     kl_worker_close(&ui->cover_worker);
     ui->downloads_open = 1;
-    ui->downloads_page = 0;
+    ui->downloads_index = focus;
+}
+
+static int prepare_download(library *ui, kl_download_ref ref, kl_download_task **task, size_t chapters) {
+    int created = !*task;
+    if (created) *task = kl_download_track(ui->downloads, ref, 1);
+    int result = kl_download_prepare(ui->downloads, *task, chapters);
+    if (result && created && *task) {
+        kl_download_forget(ui->downloads, (size_t)(*task - ui->downloads->tasks));
+        *task = NULL;
+    }
+    return result;
+}
+
+static void download_search_book(library *ui, kl_download_ref ref) {
+    kl_download_task *task = kl_download_track(ui->downloads, ref, 0);
+    if (!kl_download_saved(task) && !kl_download_needs_login(task) &&
+        (!task || (task->state != KL_DOWNLOAD_ACTIVE && task->state != KL_DOWNLOAD_QUEUED))) {
+        int result = prepare_download(ui, ref, &task, 0);
+        if (result) {
+            ui->notice = result == KL_DOWNLOAD_NO_SPACE ? "已加入书架，空间不足" : "已加入书架，无法创建下载任务";
+            return;
+        }
+    }
+    open_downloads(ui, (size_t)(task - ui->downloads->tasks));
 }
 
 static void prune_downloads(library *ui) {
@@ -1813,11 +1997,45 @@ static void prune_downloads(library *ui) {
     }
 }
 
+/* The shelf stays open behind this modal. Use the source file, not the
+   caption or the visible order, to group books that need the same login. */
+typedef struct { const item *active, *other; size_t count; } catalog_accounts;
+
+static catalog_accounts catalog_choices(const library *ui) {
+    const shelf_refresh *run = &ui->catalog;
+    catalog_accounts choices = {0};
+    if (!run->visible || run->worker.pid || run->stopping || run->end > ui->rows.count) return choices;
+    const item *wrap = NULL;
+    for (size_t i = run->first; i < run->end; ++i) {
+        const item *book = &ui->rows.items[i];
+        if (!book->catalog_login) continue;
+        const char *current = *run->account ? run->account : choices.active ? choices.active->source : book->source;
+        int order = strcmp(book->source, current);
+        if (!order) {
+            if (!choices.active) choices.active = book;
+            choices.count++;
+        } else if (order > 0) {
+            if (!choices.other || strcmp(book->source, choices.other->source) < 0) choices.other = book;
+        } else if (!wrap || strcmp(book->source, wrap->source) < 0) wrap = book;
+    }
+    if (!choices.other) choices.other = wrap;
+    return choices;
+}
+
 static void next_catalog_refresh(library *ui) {
     shelf_refresh *run = &ui->catalog;
     while (!run->stopping && run->next < run->end) {
-        const item *book = &ui->rows.items[run->next++];
+        item *book = &ui->rows.items[run->next++];
         if (!catalog_eligible(book) || (!run->single && book->skip_shelf_refresh)) continue;
+        if (*run->account) {
+            if (!book->catalog_login || strcmp(book->source, run->account)) continue;
+            /* Replace this failure in the original totals, even if the new
+               request fails again. The worker still checks id and binding. */
+            book->catalog_login = CATALOG_NO_LOGIN;
+            run->retry_index++;
+            run->checked--;
+            run->failed--;
+        }
         if (!run->single && kl_download_source_retry(ui->downloads, book->source, time(NULL))) {
             run->limited = 1;
             run->skipped++;
@@ -1837,6 +2055,7 @@ static void next_catalog_refresh(library *ui) {
         run->checked++;
         run->failed++;
     }
+    run->account[0] = '\0';
     printf("shelf_catalog=finished checked=%zu total=%zu failed=%zu updated=%zu added=%zu baselines=%zu skipped=%zu\n",
            run->checked, run->total, run->failed, run->updated, run->added, run->baselines, run->skipped);
 }
@@ -1844,8 +2063,9 @@ static void next_catalog_refresh(library *ui) {
 static void start_catalog_refresh(library *ui, const item *book) {
     size_t first = book ? (size_t)(book - ui->rows.items) : 0;
     size_t end = book ? first + 1 : ui->rows.count;
-    ui->catalog = (shelf_refresh){.next = first, .end = end, .visible = 1, .single = book != NULL};
+    ui->catalog = (shelf_refresh){.first = first, .next = first, .end = end, .visible = 1, .single = book != NULL};
     for (size_t i = first; i < end; i++) {
+        ui->rows.items[i].catalog_login = CATALOG_NO_LOGIN;
         const item *candidate = &ui->rows.items[i];
         if (!catalog_eligible(candidate)) continue;
         if (!book && candidate->skip_shelf_refresh) ui->catalog.skipped++;
@@ -1866,11 +2086,12 @@ static int poll_catalog_refresh(library *ui) {
     char status[24] = "", code[40] = "";
     long added = 0, unread = 0, total = 0;
     run->checked++;
-    if (result == 1 && !kl_core_json_validate_object(worker->reply, worker->length) &&
-        !kl_core_json_bool(worker->reply, worker->length, "ok", &ok) && ok)
+    int valid = result == 1 && !kl_core_json_validate_object(worker->reply, worker->length) &&
+                !kl_core_json_bool(worker->reply, worker->length, "ok", &ok);
+    if (valid && ok)
         (void)kl_core_json_str(worker->reply, worker->length, "result.status", status, sizeof(status));
-    if (!run->single && !strcmp(status, "skipped")) {
-        ui->rows.items[run->next - 1].skip_shelf_refresh = 1;
+    if (!run->single && (!strcmp(status, "skipped") || !strcmp(status, "changed"))) {
+        if (!strcmp(status, "skipped")) ui->rows.items[run->next - 1].skip_shelf_refresh = 1;
         run->total--;
         run->checked--;
         run->skipped++;
@@ -1891,11 +2112,20 @@ static int poll_catalog_refresh(library *ui) {
         if (run->single && ui->detail_book) request_shelf_details(ui);
     } else {
         run->failed++;
-        if (result == 1 && !kl_core_json_str(worker->reply, worker->length, "errorCode", code, sizeof(code)) &&
-            !strcmp(code, "RATE_LIMITED")) {
+        item *book = &ui->rows.items[run->next - 1];
+        int offer = 0;
+        if (valid && !ok) (void)kl_core_json_str(worker->reply, worker->length, "errorCode", code, sizeof(code));
+        if (kl_book_login_required(code) &&
+            !kl_core_json_bool(worker->reply, worker->length, "offerLogin", &offer) && offer) {
+            char name[256];
+            book->catalog_login = !strcmp(code, "SOURCE_LOGIN_CHECK_FAILED") ? CATALOG_CHECK_FAILED : CATALOG_SIGN_IN;
+            if (!kl_core_json_str(worker->reply, worker->length, "sourceName", name, sizeof(name)) && *name) {
+                char *copy = strdup(name);
+                if (copy) { free(book->source_name); book->source_name = copy; }
+            }
+        } else if (!strcmp(code, "RATE_LIMITED")) {
             run->limited = 1;
-            kl_download_defer_source(ui->downloads, ui->rows.items[run->next - 1].source,
-                                     kl_book_retry_at(worker, time(NULL)));
+            kl_download_defer_source(ui->downloads, book->source, kl_book_retry_at(worker, time(NULL)));
         }
     }
     kl_worker_close(worker);
@@ -1965,7 +2195,7 @@ static int poll_cover_choice(library *ui) {
     return 1;
 }
 
-static void add_book(library *ui, int open) {
+static void add_book(library *ui, add_action action) {
     if (!ui->book_toc[0]) return;
     char source[6 * sizeof(ui->book_source) + 3], title[6 * sizeof(ui->book_title) + 3];
     char author[6 * sizeof(ui->book_author) + 3], url[6 * KL_URL_CAP + 3], toc[sizeof(url)];
@@ -1978,7 +2208,7 @@ static void add_book(library *ui, int open) {
     snprintf(json, sizeof(json), "{\"op\":\"add_book\",\"book\":{\"source\":%s,"
              "\"name\":%s,\"author\":%s,\"bookUrl\":%s,\"tocUrl\":%s,\"coverFile\":\"%s\"}}",
              source, title, author, url, toc, ui->book_cover);
-    ui->open_after_add = open;
+    ui->after_add = action;
     enqueue(ui, ADD, "正在加入书架", json);
 }
 
@@ -2059,6 +2289,58 @@ static void optional_field(const char *json, size_t size, const char *path, char
         memcpy(field, value, strlen(value) + 1);
 }
 
+/* Clean display copies only. Some rules put decorative prefixes, literal
+   non-breaking spaces and zero-width spacer lines around the synopsis. */
+static void read_intro(const char *json, size_t size, char *field, size_t capacity) {
+    optional_field(json, size, "result.intro", field, capacity);
+    char *out = field;
+    for (char *line = field; *line;) {
+        char *end = strpbrk(line, "\r\n");
+        if (end) *end++ = 0;
+        char *text = line;
+        for (char *p = line; *p;) {
+            if (!strncmp(p, "&nbsp;", 6)) { *text++ = ' '; p += 6; }
+            else if (!strncmp(p, "\xc2\xa0", 2)) { *text++ = ' '; p += 2; }
+            else if (!strncmp(p, "\xe2\x80\x8b", 3)) p += 3;
+            else *text++ = *p++;
+        }
+        *text = 0;
+        const char *start = kl_source_caption(line, "");
+        if (*start) {
+            if (out != field) *out++ = '\n';
+            size_t length = strlen(start);
+            memmove(out, start, length);
+            out += length;
+        }
+        if (!end) break;
+        line = end;
+    }
+    *out = 0;
+}
+
+static int read_search_account(const char *json, size_t n, void *context) {
+    search_accounts *choices = context;
+    if (choices->count == ROWS_PER_PAGE) return -1;
+    search_account *entry = &choices->rows[choices->count];
+    if (kl_core_json_str(json,n,"source",entry->source,sizeof(entry->source)) || !entry->source[0] ||
+        kl_core_json_str(json,n,"name",entry->name,sizeof(entry->name)) ||
+        kl_core_json_bool(json,n,"script",&entry->script)) return -1;
+    choices->count++;
+    return 0;
+}
+
+static int read_search_accounts(library *ui, const char *json, size_t size, size_t offset) {
+    long total;
+    search_accounts choices = {.offset=offset, .open=ui->accounts.open};
+    if (kl_core_json_int(json,size,"result.loginCount",&total) || total < 1 || total > LIST_LIMIT ||
+        offset >= (size_t)total ||
+        kl_core_json_array_view(json,size,"result.loginSources",read_search_account,&choices) ||
+        choices.count != ((size_t)total - offset > ROWS_PER_PAGE ? ROWS_PER_PAGE : (size_t)total - offset)) return -1;
+    choices.total = (size_t)total;
+    ui->accounts = choices;
+    return 0;
+}
+
 static void search_summary(library *ui, const char *json, size_t size, size_t added) {
     long total = 0, successful = 0, failed = 0, unfinished = 0, webview = 0, script_timeout = 0;
     long login_required = 0, oversized = 0, incomplete = 0, rate_limited = 0;
@@ -2096,6 +2378,16 @@ static void search_summary(library *ui, const char *json, size_t size, size_t ad
     }
     if (ui->pending == FIND) {
         int requested = ui->search_requested;
+        ui->accounts = (search_accounts){0};
+        if (!ui->source[0] && ui->search_resume[0] && failed > 0 && ui->rows.count < LIST_LIMIT)
+            (void)read_search_accounts(ui, json, size, 0);
+        /* A scripted source may only report a generic failure when signed out.
+           Offer login alongside retry, without classifying it as an expiry. */
+        ui->search_offer_login = ui->source[0] && !ui->search_personal &&
+            (ui->selected_rules & (SOURCE_LOGIN | SOURCE_WEB_LOGIN)) &&
+            !added && ui->rows.count < LIST_LIMIT && requested > ui->search_page &&
+            total == 1 && failed == 1 && !successful && !unfinished && !rate_limited &&
+            !verification && !webview && !script_timeout && !oversized && !incomplete;
         if (successful && requested > ui->search_page) {
             ui->search_page = requested;
             ui->search_page_has_new = added > 0;
@@ -2122,9 +2414,11 @@ static void search_summary(library *ui, const char *json, size_t size, size_t ad
     else if (script_timeout) snprintf(failures, sizeof(failures), " · %ld 脚本超时", script_timeout);
     else if (oversized) snprintf(failures, sizeof(failures), " · %ld 源页面过大", oversized);
     else if (incomplete) snprintf(failures, sizeof(failures), " · %ld 源页面不完整", incomplete);
-    else if (failed > login_required + rate_limited)
+    else if (failed > login_required + rate_limited && !ui->search_offer_login)
         snprintf(failures, sizeof(failures), " · %ld 源失败", failed - login_required - rate_limited);
-    if (login_required > 0) snprintf(login, sizeof(login), " · %ld 源需登录", login_required);
+    if (login_required && ui->search_offer_login && ui->rows.count)
+        snprintf(login, sizeof(login), " · 继续搜索需登录");
+    else if (login_required > 0) snprintf(login, sizeof(login), " · %ld 源需登录", login_required);
     if (rate_limited > 0) snprintf(limited, sizeof(limited), " · %ld 源限流", rate_limited);
     if (unfinished) snprintf(pending, sizeof(pending), " · %ld 源未完成", unfinished);
     snprintf(ui->results_notice, sizeof(ui->results_notice), "%s%s%s%s%s%s", headline, login, limited, failures, pending,
@@ -2296,7 +2590,6 @@ static int read_history_rank(const char *json, size_t size, void *context) {
     return 0;
 }
 
-static void shelf_preference_path(const char *state, const char *name, char *path, size_t size);
 
 static void refresh_reading_statistics(library *ui) {
     memset(&ui->reading_history, 0, sizeof(ui->reading_history));
@@ -2339,6 +2632,22 @@ static int receive_search(const kl_worker *frame, void *context) {
         }
         return -1;
     }
+    int stale = 0;
+    if (!kl_core_json_bool(json,size,"result.staleSearch",&stale) && stale) {
+        ui->accounts = (search_accounts){0};
+        ui->search_resume[0] = '\0';
+        ui->search_remaining = ui->search_retry = 0;
+        ui->search_end = ui->search_final = 1;
+        snprintf(ui->results_notice, sizeof(ui->results_notice), "书源有变，请返回重新搜索");
+        ui->notice = ui->results_notice;
+        return 0;
+    }
+    if (ui->accounts.open) {
+        if (read_search_accounts(ui,json,size,ui->accounts.requested)) return -1;
+        ui->search_final = 1;
+        ui->notice = ui->results_notice;
+        return 0;
+    }
     long total;
     (void)kl_core_json_bool(json, size, "result.preview", &preview);
     if ((preview && ui->search_preview) ||
@@ -2370,7 +2679,8 @@ static int search_receipt(library *ui) {
         return ui->rows.count > before && !ui->search_final;
     cancel(ui);
     if (result != 1 || !ui->search_final) {
-        search_failure(ui, ui->rows.count ? "搜索中断，已保留结果" : "搜索失败，请检查网络或书源");
+        if (ui->accounts.open) ui->notice = "读取书源失败，请重试";
+        else search_failure(ui, ui->rows.count ? "搜索中断，已保留结果" : "搜索失败，请检查网络或书源");
     } else if (ui->search_final < 0) {
         ui->search_legacy = 1;
         search_page(ui, ui->search_requested);
@@ -2475,6 +2785,11 @@ static int receipt(library *ui) {
         valid = valid && !kl_core_json_int(json, size, "result.removed", &removed) &&
                 !kl_core_json_int(json, size, "result.failed", &failed);
         if (valid && removed) ui->auto_sync->returned_to_shelf = 1;
+        /* Reload the complete list if the active search source may be gone. */
+        if (ui->tools.filter_by == FILTER_GROUP && ui->source[0])
+            for (size_t i = 0; i < ui->rows.count; i++)
+                if (ui->rows.items[i].selected && !strcmp(ui->source, ui->rows.items[i].source))
+                    ui->tools.filter[0] = 0;
         show(ui, SOURCES);
         if (!valid) snprintf(ui->import_notice, sizeof(ui->import_notice), "删除未完成，正在核对剩余书源");
         else if (failed) snprintf(ui->import_notice, sizeof(ui->import_notice), "已删除 %ld 个 · 失败 %ld 个", removed, failed);
@@ -2529,7 +2844,7 @@ static int receipt(library *ui) {
             ui->book_source_name[0] = ui->book_author[0] = ui->book_intro[0] = '\0';
             optional_field(json, size, "result.sourceName", ui->book_source_name, sizeof(ui->book_source_name));
             optional_field(json, size, "result.author", ui->book_author, sizeof(ui->book_author));
-            optional_field(json, size, "result.intro", ui->book_intro, sizeof(ui->book_intro));
+            read_intro(json, size, ui->book_intro, sizeof(ui->book_intro));
             read_cover_file(json, size, "result.coverFile", ui->book_cover);
             ui->link.chapters = 0;
             ui->link.on_shelf = 0;
@@ -2626,6 +2941,10 @@ static int receipt(library *ui) {
         char code[64] = "";
         if (result == 1) (void)kl_core_json_str(json, size, "errorCode", code, sizeof(code));
         const char *rule_problem = kl_book_rule_problem(code);
+        if (op == GET_DETAIL && result == 1) {
+            (void)kl_core_json_bool(json, size, "offerLogin", &ui->detail_offer_login);
+            if (!strcmp(code, "SOURCE_DETAIL_INCOMPLETE")) rule_problem = "书源返回的图书详情不完整";
+        }
         ui->notice = rule_problem ? rule_problem : !strcmp(code, "RATE_LIMITED") ? "书源限流，请稍后重试" :
                      !strcmp(code, "SOURCE_IMPORT_MISSING") ? "请将文件命名为 sources.json 并放入 inbox" :
                      !strcmp(code, "SOURCE_IMPORT_TOO_LARGE") ? "书源文件超过 16 MiB，请分批导入" :
@@ -2771,7 +3090,7 @@ static int receipt(library *ui) {
     }
     case SHELF_DETAIL_INTRO:
         ui->detail_intro_checked = 1;
-        optional_field(json, size, "result.intro", ui->detail_intro, sizeof(ui->detail_intro));
+        read_intro(json, size, ui->detail_intro, sizeof(ui->detail_intro));
         printf("shelf_detail_intro=%s\n", ui->detail_intro[0] ? "ready" : "empty");
         break;
     case SYNC_CHECK: {
@@ -2969,22 +3288,35 @@ static int receipt(library *ui) {
         return 1;
     }
     case GET_SOURCES: {
-        list rows = {.view = ui->view};
+        int restoring = ui->view == SEARCH;
+        list rows = {.view = SOURCES, .only_source = restoring ? ui->source : NULL};
         if (kl_core_json_array_view(json, size, "result", parse_row, &rows)) {
             free_list(&rows);
             ui->notice = "列表读取失败";
         } else {
+            if (ui->source[0]) {
+                size_t i = 0;
+                while (i < rows.count && strcmp(rows.items[i].source, ui->source)) i++;
+                int partial = !restoring && ui->tools.filter_by == FILTER_GROUP && ui->tools.filter[0];
+                if (i < rows.count && rows.items[i].enabled) {
+                    set_search_source(ui, &rows.items[i]);
+                    if (restoring && (ui->selected_rules & SOURCE_SEARCH_WEBVIEW))
+                        ui->notice = "此书源声明搜书需要 WebView";
+                } else if (i < rows.count || !partial) {
+                    ui->scope_unavailable = 1;
+                    ui->selected_rules = 0;
+                    if (restoring) ui->notice = i < rows.count ? "上次的书源已停用，请重新选择" :
+                                                                "找不到上次的书源，请重新选择";
+                }
+            }
+            if (restoring) {
+                free_list(&rows);
+                break;
+            }
             free_list(&ui->rows);
             ui->rows = rows;
-            if (ui->view == SHELF) remember_shelf_cover(ui->shelf_cache, &ui->rows);
-            if (op == GET_SOURCES && ui->source[0]) {
-                size_t i = 0;
-                while (i < rows.count &&
-                       (strcmp(rows.items[i].source, ui->source) || !rows.items[i].enabled)) i++;
-                if (i == rows.count) ui->source[0] = ui->source_name[0] = 0;
-                else ui->selected_rules = rows.items[i].source_rules;
-            }
-            if (op == GET_SOURCES && ui->import_notice[0]) ui->notice = ui->import_notice;
+            filter_source_rows(ui);
+            if (ui->import_notice[0]) ui->notice = ui->import_notice;
         }
         break;
     }
@@ -3037,7 +3369,7 @@ static int receipt(library *ui) {
         read_cover_file(json, size, "result.coverFile", ui->book_cover);
         optional_field(json, size, "result.name", ui->book_title, sizeof(ui->book_title));
         optional_field(json, size, "result.author", ui->book_author, sizeof(ui->book_author));
-        optional_field(json, size, "result.intro", ui->book_intro, sizeof(ui->book_intro));
+        read_intro(json, size, ui->book_intro, sizeof(ui->book_intro));
         optional_field(json, size, "result.tocUrl", ui->book_toc, sizeof(ui->book_toc));
         if (!ui->book_toc[0]) snprintf(ui->book_toc, sizeof(ui->book_toc), "%s", ui->book_url);
         break;
@@ -3093,7 +3425,22 @@ static int receipt(library *ui) {
                 puts("book_link=added");
                 return 1;
             }
-            if (op == APPLY_SWITCH || ui->open_after_add)
+            /* Adding a previous edition can return the book's current binding.
+               Never start a download from a different source silently. */
+            if (op == ADD && ui->view == DETAIL) {
+                if (strcmp(source, ui->book_source) || strcmp(book_url, ui->book_url)) {
+                    ui->notice = "书架已换源，请从书架打开此书";
+                    break;
+                }
+                strcpy(ui->added_id, id);
+                strcpy(ui->added_binding, binding);
+                if (ui->after_add == ADD_DOWNLOAD) {
+                    ui->notice = "已加入书架";
+                    download_search_book(ui, (kl_download_ref){id, binding, ui->book_title, source, book_url, toc, ui->book_author});
+                    break;
+                }
+            }
+            if (op == APPLY_SWITCH || ui->after_add == ADD_OPEN)
                 select_book(ui, id, binding, source, book_url, toc, cover_file, ui->book_title, ui->book_author);
             if (op == APPLY_SWITCH) {
                 kl_download_task *task = kl_download_find(ui->downloads, id, ui->switch_binding);
@@ -3160,11 +3507,38 @@ static int personal_login_action(const library *ui) {
            (ui->selected_rules & (SOURCE_LOGIN | SOURCE_WEB_LOGIN));
 }
 
+static int search_login_action(const library *ui) {
+    return ui->view == RESULTS && ui->pending == IDLE && ui->search_offer_login;
+}
+
+static kl_core_ui_box search_login_button(const library *ui, geometry g) {
+    /* Only an empty list has room for the full login prompt. Keep previous
+       pages tappable, with normal retry still available in the footer. */
+    if (ui->rows.count) return g.retry;
+    int w = kl_core_ui_unit(g.width, 284);
+    return (kl_core_ui_box){(g.width - w) / 2, g.top + 4 * g.row, w, kl_core_ui_unit(g.width, 76)};
+}
+
 static int can_retry_batch(const library *ui) {
     if (ui->pending != IDLE || ui->rows.count == LIST_LIMIT) return 0;
     if (ui->view == SWITCH_SOURCES) return ui->search_remaining || ui->search_batch_failed;
     return ui->view == RESULTS &&
            ui->search_retry && (ui->search_remaining || ui->search_retry <= ui->search_page);
+}
+
+static int can_login_results(const library *ui) {
+    return ui->view == RESULTS && ui->pending == IDLE && !ui->accounts.open &&
+           ui->accounts.count && ui->search_resume[0] && ui->search_retry && ui->rows.count < LIST_LIMIT;
+}
+
+static kl_core_ui_box accounts_button(geometry g) {
+    int w = kl_core_ui_unit(g.width, 174);
+    return (kl_core_ui_box){g.retry.x - w - kl_core_ui_unit(g.width, 12), g.retry.y, w, g.retry.h};
+}
+
+static kl_core_ui_box account_row(geometry g, size_t i) {
+    int m = kl_core_ui_unit(g.width, 44), gap = kl_core_ui_unit(g.width, 8);
+    return (kl_core_ui_box){m, g.top + (int)i*g.row + gap/2, g.width - 2*m, g.row - gap};
 }
 
 typedef struct {
@@ -3215,12 +3589,6 @@ static int compare_shelf_titles(const void *left, const void *right) {
         if (title) return title;
     }
     return compare_shelf(left, right);
-}
-
-static int contains_query(const char *text, const char *query) {
-    size_t length = strlen(query);
-    for (; *text; text++) if (!strncasecmp(text, query, length)) return 1;
-    return 0;
 }
 
 enum { SHELF_ORIGIN_ALL, SHELF_ORIGIN_LOCAL, SHELF_ORIGIN_ONLINE, SHELF_ORIGIN_CLOUD };
@@ -3446,7 +3814,7 @@ static int shelf_intro_step(library *ui) {
     int status = kl_worker_poll(worker), ok = 0;
     if (!status) return 0;
     if (status > 0 && !kl_core_json_bool(worker->reply, worker->length, "ok", &ok) && ok)
-        optional_field(worker->reply, worker->length, "result.intro", ui->recent_intro, sizeof(ui->recent_intro));
+        read_intro(worker->reply, worker->length, ui->recent_intro, sizeof(ui->recent_intro));
     kl_worker_close(worker);
     if (!ui->recent_intro[0]) return 0;
     printf("shelf_intro=ready id=%s\n", book->id);
@@ -4134,9 +4502,41 @@ static int draw_shelf_panel(painter *p, geometry g, const library *ui) {
     return label(p, panel.controls[3], filter ? "完成" : "关闭", 1, 22);
 }
 
+static group_geometry arrange_catalog(geometry g, const shelf_refresh *run, int login) {
+    int rows = run->single && !run->worker.pid ? 1 : 2;
+    rows += login ? 2 : !!(run->stopping || run->limited || run->failed);
+    group_geometry panel = arrange_group_rows(g, rows);
+    int gap = kl_core_ui_unit(g.width, 18);
+    kl_core_ui_box button = panel.controls[0];
+    button.w = login ? (panel.rows[0].w - gap) / 2 : panel.rows[0].w;
+    if (login) {
+        panel.controls[0] = button;
+        button.x += button.w + gap;
+    }
+    panel.controls[3] = button;
+    return panel;
+}
+
+static void tap_catalog_panel(library *ui, geometry g, int x, int y) {
+    catalog_accounts choices = catalog_choices(ui);
+    group_geometry panel = arrange_catalog(g, &ui->catalog, choices.active != NULL);
+    if (hit(panel.controls[3], x, y)) { close_catalog_panel(ui); return; }
+    if (!choices.active) return;
+    shelf_refresh *run = &ui->catalog;
+    if (choices.other && hit(panel.rows[2], x, y)) {
+        snprintf(run->account, sizeof(run->account), "%s", choices.other->source);
+        run->login_failed = 0;
+    } else if (hit(panel.controls[0], x, y)) {
+        snprintf(run->account, sizeof(run->account), "%s", choices.active->source);
+        ui->login = kl_login_open(ui->program, ui->state, run->account, choices.active->source_name);
+        run->login_failed = !ui->login;
+    }
+}
+
 static int draw_catalog_refresh(painter *p, geometry g, const library *ui) {
     const shelf_refresh *run = &ui->catalog;
-    group_geometry panel = arrange_groups(g);
+    catalog_accounts choices = catalog_choices(ui);
+    group_geometry panel = arrange_catalog(g, run, choices.active != NULL);
     int radius = kl_core_ui_unit(g.width, 20);
     outline(p, panel.box, radius, 108);
     const char *title = run->single ? "刷新目录" : "刷新整架目录";
@@ -4147,12 +4547,16 @@ static int draw_catalog_refresh(painter *p, geometry g, const library *ui) {
     if (!run->total) snprintf(summary, sizeof(summary), "%s", run->limited ? "书源限流，本次未刷新" :
                              run->skipped ? "没有参与刷新的书籍" : "书架上没有可刷新的在线书");
     else if (!run->worker.pid && run->single) {
-        if (run->failed) snprintf(summary, sizeof(summary), "目录刷新失败，保留已有目录");
+        if (choices.active) snprintf(summary, sizeof(summary), "%s，已保留原目录",
+                                    choices.active->catalog_login == CATALOG_CHECK_FAILED ? "登录检查失败" : "需要登录");
+        else if (run->failed) snprintf(summary, sizeof(summary), "目录刷新失败，保留已有目录");
         else if (run->added) snprintf(summary, sizeof(summary), "发现 %zu 个新章节", run->added);
         else snprintf(summary, sizeof(summary), "%s", run->baselines ? "目录已加载，后续刷新会比对新增章节" : "没有新增章节");
     } else {
         const char *status = run->worker.pid ? "已检查" : run->checked < run->total ? "已停止" : "已完成";
-        snprintf(summary, sizeof(summary), "%s %zu / %zu 本", status, run->checked, run->total);
+        if (run->worker.pid && *run->account)
+            snprintf(summary, sizeof(summary), "正在重试 %zu / %zu 本", run->retry_index, run->retry_total);
+        else snprintf(summary, sizeof(summary), "%s %zu / %zu 本", status, run->checked, run->total);
         if (run->worker.pid) detail = ui->rows.items[run->next - 1].name;
     }
     if (!detail && !run->single && (run->total || run->skipped)) {
@@ -4162,13 +4566,33 @@ static int draw_catalog_refresh(painter *p, geometry g, const library *ui) {
         else snprintf(progress, sizeof(progress), "%zu 本有新章 · 共 %zu 章 · %zu 本失败", run->updated, run->added, run->failed);
         detail = progress;
     }
-    const char *hint = run->worker.pid && run->stopping ? "当前书籍结束后停止" :
+    int info = run->single && !run->worker.pid ? 1 : 2;
+    if (choices.active) {
+        kl_core_ui_box row = panel.rows[info], button = panel.controls[0];
+        if (choices.other) {
+            rounded(p, row, radius / 2, 238);
+            if (label(p, panel.secondary[2], "切换 ›", 1, 22)) return -1;
+            row.x += radius;
+            row.w -= radius + panel.secondary[2].w;
+        }
+        const char *name = kl_source_caption(choices.active->source_name, choices.active->name);
+        char retry[96];
+        if (run->single) snprintf(retry, sizeof(retry), "登录后自动刷新本书目录");
+        else snprintf(retry, sizeof(retry), "登录后重试该书源的 %zu 本书", choices.count);
+        rounded(p, button, radius / 2, 28);
+        if (kl_ellipsized_label(p, row, name, !choices.other, 22) ||
+            label(p, panel.rows[info+1], run->login_failed ? "无法打开书源登录，请重试" : retry, 1, 28) ||
+            label(p, button, "登录书源", 1, 255)) return -1;
+    }
+    const char *hint = choices.active ? NULL :
+                       run->worker.pid && run->stopping ? "当前书籍结束后停止" :
+                       run->worker.pid ? NULL :
                        run->limited ? "遇到书源限流，请稍后重试" :
                        run->failed ? "失败的书籍可在详情中重试" : NULL;
     rounded(p, panel.controls[3], kl_core_ui_unit(g.width, 12), 240);
     return label(p, panel.rows[0], summary, 1, 32) ||
            (detail && kl_ellipsized_label(p, panel.rows[1], detail, 1, 55)) ||
-           label(p, panel.rows[2], hint, 1, 72) ||
+           (hint && label(p, panel.rows[info], hint, 1, 72)) ||
            label(p, panel.controls[3], run->worker.pid ? "停止" : "关闭", 1, 28);
 }
 
@@ -4552,6 +4976,24 @@ static void book_subtitle(char *note, size_t size, const char *source, const cha
     snprintf(note, size, "%s%s%s", source, *source && *author ? " · " : "", author);
 }
 
+static int draw_result_subtitle(painter *p, kl_core_ui_box line, const char *subtitle, const char *chapter) {
+    int gap = kl_core_ui_unit(p->w, 24);
+    if (chapter && line.w > gap) {
+        int left = kl_reader_text_width(p->font, subtitle);
+        int right = kl_reader_text_width(p->font, chapter);
+        if (left < 0 || right < 0) return -1;
+        // Share the row evenly when both captions are long. Short captions
+        // leave the other side free to use the remaining width.
+        int available = line.w - gap;
+        if (left > available / 2) left = available / 2;
+        if (right > available - left) right = available - left;
+        kl_core_ui_box latest = {line.x + line.w - right, line.y, right, line.h};
+        if (kl_ellipsized_label(p, latest, chapter, 0, 0)) return -1;
+        line.w = available - right;
+    }
+    return kl_ellipsized_label(p, line, subtitle, 0, 0);
+}
+
 static int draw_source_rules(painter *p, kl_core_ui_box area, unsigned rules) {
     if (!(rules & SOURCE_RULES_KNOWN)) return label(p, area, "规则配置未知", 0, 95);
     enum { COUNT = sizeof(source_rule_fields) / sizeof(source_rule_fields[0]) };
@@ -4567,9 +5009,34 @@ static int draw_source_rules(painter *p, kl_core_ui_box area, unsigned rules) {
     return 0;
 }
 
-static kl_core_ui_box book_review_button(geometry g) {
-    int margin = kl_core_ui_unit(g.width, 44), width = kl_core_ui_unit(g.width, 190);
-    return (kl_core_ui_box){g.width - margin - width, g.height - g.header - g.row, width, g.row / 2};
+typedef struct { kl_core_ui_box add, download, read, intro, retry, login; } search_book_panel;
+
+static search_book_panel arrange_search_book(geometry g, const library *ui) {
+    int margin = kl_core_ui_unit(g.width, 44), gap = kl_core_ui_unit(g.width, 14);
+    int width = (g.width - 2 * margin - 2 * gap) / 3;
+    int height = kl_core_ui_unit(g.width, 76), y = g.back.y - height - gap;
+    int top = g.top + 2 * g.row;
+    search_book_panel panel = {
+        .add = {margin, y, width, height},
+        .download = {margin + width + gap, y, g.width - 2 * (margin + width + gap), height},
+        .read = {g.width - margin - width, y, width, height},
+        .intro = {margin, top, g.width - 2 * margin, y - gap - top}
+    };
+    if (!ui->book_toc[0] && ui->pending == IDLE) {
+        int row = top + g.row < y ? top + g.row : y;
+        panel.retry = (kl_core_ui_box){margin, row, panel.intro.w, height};
+        if (ui->detail_offer_login) {
+            panel.retry.w = (panel.intro.w - gap) / 2;
+            panel.login = (kl_core_ui_box){g.width - margin - panel.retry.w, row, panel.retry.w, height};
+        }
+        panel.intro.h = row - top - gap;
+    }
+    return panel;
+}
+
+static kl_download_task *search_book_task(const library *ui) {
+    if (!ui->added_id[0]) return NULL;
+    return kl_download_find(ui->downloads, ui->added_id, ui->added_binding);
 }
 
 static int draw_library_tabs(painter *p, geometry g, screen view, int settings) {
@@ -4595,14 +5062,14 @@ static int draw_library_tabs(painter *p, geometry g, screen view, int settings) 
 typedef struct { kl_core_ui_box query, scope, reset, manage, test, link, personal; } search_geometry;
 
 static search_geometry arrange_search(geometry g, const library *ui) {
-    int scoped = ui->source[0] != '\0';
+    int scoped = ui->source[0] || ui->scope_unavailable;
     int margin = kl_core_ui_unit(g.width, 48), gap = kl_core_ui_unit(g.width, 14);
     int height = kl_core_ui_unit(g.width, 64);
     if (height > g.row) height = g.row;
     int manage_width = kl_core_ui_unit(g.width, 218);
     int link_width = kl_core_ui_unit(g.width, 166);
     int reset_width = scoped ? kl_core_ui_unit(g.width, 132) : 0;
-    int test_width = scoped ? kl_core_ui_unit(g.width, 152) : 0;
+    int test_width = scoped && !ui->scope_unavailable ? kl_core_ui_unit(g.width, 152) : 0;
     int personal_width = scoped && (ui->selected_rules & SOURCE_PERSONAL_SHELF) ? manage_width : 0;
     int right = g.width - margin, manage_x = right - manage_width;
     int link_x = manage_x - gap - link_width;
@@ -4691,7 +5158,7 @@ static int draw_source_toolbar(painter *p, geometry g, const library *ui, int ma
     }
     else {
         rounded(p, bar.all, radius, *ui->tools.filter ? 40 : 239);
-        if (label(p, bar.all, *ui->tools.filter ? "清除筛选" : "分组筛选", 1, *ui->tools.filter ? 255 : 26)) return -1;
+        if (label(p, bar.all, *ui->tools.filter ? "清除筛选" : "筛选书源", 1, *ui->tools.filter ? 255 : 26)) return -1;
     }
     int edge = selecting ? bar.group.x : bar.all.x;
     return label(p, (kl_core_ui_box){margin, g.top, edge - 2 * margin, g.row}, title, 0, 24) ||
@@ -6125,6 +6592,18 @@ static kl_core_ui_box download_action(shelf_list_panel panel, int w, size_t row)
                        kl_core_ui_unit(w, 6), width, height};
 }
 
+typedef struct { kl_core_ui_box action, login; } download_controls;
+
+static download_controls arrange_download_controls(shelf_list_panel panel, int w, size_t row, const kl_download_task *task) {
+    download_controls buttons = {.action = download_action(panel, w, row)};
+    if (kl_download_needs_login(task)) {
+        buttons.login = buttons.action;
+        buttons.action.w = kl_core_ui_unit(w, 106);
+        buttons.action.x -= buttons.action.w + kl_core_ui_unit(w, 16);
+    }
+    return buttons;
+}
+
 static int draw_downloads(painter *p, geometry g, library *ui) {
     static const char *const states[] = {"已暂停", "等待下载", "下载中", "已取消", "下载失败", "已完成"};
     static const char *const actions[] = {"继续", "取消", "取消", "继续", "重试", "检查缓存"};
@@ -6140,13 +6619,16 @@ static int draw_downloads(painter *p, geometry g, library *ui) {
         return label(p, empty, "暂无任务。点阅读菜单顶部的下载图标即可下载。", 1, 76);
     }
     size_t pages = (queue->count - 1) / panel.capacity + 1;
-    if (ui->downloads_page >= pages) ui->downloads_page = pages - 1;
-    size_t first = ui->downloads_page * panel.capacity;
+    size_t page_number = ui->downloads_index / panel.capacity;
+    if (page_number >= pages) page_number = pages - 1;
+    size_t first = page_number * panel.capacity;
+    ui->downloads_index = first;
     for (size_t i = 0; i < panel.capacity && first + i < queue->count; ++i) {
         const kl_download_task *task = &queue->tasks[first + i];
         kl_core_ui_box row = {panel.list.x, panel.list.y + (int)i * panel.row, panel.list.w,
                          panel.row - kl_core_ui_unit(w, 11)};
-        kl_core_ui_box button = download_action(panel, w, i);
+        download_controls buttons = arrange_download_controls(panel, w, i, task);
+        kl_core_ui_box button = buttons.action;
         kl_core_ui_box title = {row.x + inset, row.y + kl_core_ui_unit(w, 12), button.x - row.x - 2 * inset, kl_core_ui_unit(w, 50)};
         kl_core_ui_box status = {title.x, title.y + title.h, title.w, kl_core_ui_unit(w, 37)};
         char progress[160], notice[KL_DOWNLOAD_NOTICE];
@@ -6169,7 +6651,11 @@ static int draw_downloads(painter *p, geometry g, library *ui) {
         rounded(p, row, radius, 245);
         if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 32)) || kl_ellipsized_label(p, title, task->title, 0, 25) ||
             kl_core_font_size(p->font, kl_core_ui_text_size(w, 26)) || kl_ellipsized_label(p, status, progress, 0, 68)) return -1;
-        int retry = task->state == KL_DOWNLOAD_FAILED;
+        if (buttons.login.w) {
+            rounded(p, buttons.login, radius, 39);
+            if (label(p, buttons.login, "登录书源", 1, 255)) return -1;
+        }
+        int retry = task->state == KL_DOWNLOAD_FAILED && !buttons.login.w;
         if (retry) rounded(p, button, radius, 39);
         else outline(p, button, radius, 166);
         const char *action = kl_download_partial(task) && task->state == KL_DOWNLOAD_COMPLETE ? "再次检查" : actions[task->state];
@@ -6184,10 +6670,10 @@ static int draw_downloads(painter *p, geometry g, library *ui) {
     }
     if (pages == 1) return 0;
     char indicator[40];
-    snprintf(indicator, sizeof(indicator), "%zu / %zu", ui->downloads_page + 1, pages);
+    snprintf(indicator, sizeof(indicator), "%zu / %zu", page_number + 1, pages);
     return label(p, g.back, indicator, 1, 63) ||
-           (ui->downloads_page && label(p, g.previous, "上一页", 1, 25)) ||
-           (ui->downloads_page + 1 < pages && label(p, g.next, "下一页", 1, 25));
+           (page_number && label(p, g.previous, "上一页", 1, 25)) ||
+           (page_number + 1 < pages && label(p, g.next, "下一页", 1, 25));
 }
 
 static void close_downloads(library *ui) {
@@ -6286,6 +6772,31 @@ static int present_library(library *ui, kl_core_eink *display, painter *screen_p
            kl_core_eink_present(display, intent, 0) ? -1 : 0;
 }
 
+static int draw_search_accounts(painter *p, geometry g, const library *ui) {
+    const search_accounts *a = &ui->accounts;
+    int pad = kl_core_ui_unit(g.width, 24), note = kl_core_ui_unit(g.width, 200);
+    char title[96];
+    snprintf(title, sizeof(title), "选择登录书源   %zu / %zu", a->offset / ROWS_PER_PAGE + 1,
+             (a->total + ROWS_PER_PAGE - 1) / ROWS_PER_PAGE);
+    const char *hint = ui->notice == ui->results_notice ? "登录后只补搜选中的书源" : ui->notice;
+    if (kl_core_font_size(p->font,kl_core_ui_text_size(g.width,36)) ||
+        label(p,(kl_core_ui_box){0,0,g.width,g.header},title,1,0) ||
+        kl_core_font_size(p->font,kl_core_ui_text_size(g.width,30)) ||
+        label(p,(kl_core_ui_box){0,g.header,g.width,g.status},hint,1,0)) return -1;
+    for (size_t i=0; i<a->count; ++i) {
+        const search_account *entry = &a->rows[i];
+        kl_core_ui_box row = account_row(g,i);
+        rounded(p,row,kl_core_ui_unit(g.width,14),243);
+        kl_core_ui_box name = {row.x+pad,row.y,row.w-note-2*pad,row.h};
+        kl_core_ui_box state = {row.x+row.w-note,row.y,note,row.h};
+        if (kl_ellipsized_label(p,name,kl_source_caption(entry->name,"未命名书源"),0,0) ||
+            label(p,state,entry->script ? "脚本失败 ›" : "需要登录 ›",1,0)) return -1;
+    }
+    return label(p,g.back,"返回结果",1,0) ||
+           (a->offset && label(p,g.previous,"‹ 上一页",1,0)) ||
+           (a->offset+a->count < a->total && label(p,g.next,"下一页 ›",1,0));
+}
+
 static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry g, int scene) {
     ui->shelf_visible = ui->controls_visible = 0;
     ui->controls.panel_bottom = 0;
@@ -6299,7 +6810,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         return kl_draw_loading(&full) ||
                app_row(&full, cancel_cloud_open_box(g), "取消", NULL, 0) ||
                kl_core_eink_present(display, intent, 0) ? -1 : 0;
-    if (ui->pending == APPLY_SWITCH || (ui->pending == ADD && ui->open_after_add))
+    if (ui->pending == APPLY_SWITCH || (ui->pending == ADD && ui->after_add == ADD_OPEN))
         return kl_draw_loading(&full) || kl_core_eink_present(display, intent, 0) ? -1 : 0;
     ui->controls_visible = 1;
     painter p = full;
@@ -6311,6 +6822,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         return draw_search_edit(search_edit, ui, display, &p, g);
     }
     fill(&p, (kl_core_ui_box){0, 0, g.width, g.height}, 255);
+    if (ui->accounts.open) return draw_search_accounts(&p, g, ui) || present_library(ui, display, &full, intent);
     if (ui->tools.page) return draw_tools(&p, g, ui) ||
         present_library(ui, display, &full, intent | (editing_tool(ui->tools.page) ? KL_CORE_EINK_TEXT_ENTRY : 0));
     if (ui->importing == IMPORT_LINK) return draw_link_entry(&p, g, ui) ||
@@ -6340,8 +6852,24 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         status.w = g.retry.x - 2 * margin;
         outline(&p, g.retry, g.retry.h / 2, 175);
     }
+    int page_login = search_login_action(ui) && ui->rows.count;
+    int login = can_login_results(ui) || page_login;
+    kl_core_ui_box button = page_login ? search_login_button(ui, g) : accounts_button(g);
+    if (login) {
+        status.w = button.x - 2 * margin;
+        rounded(&p, button, button.h / 2, 32);
+    }
+    char filtered[256];
+    const char *message = personal_message(ui) ? "个人书架" : ui->notice;
+    if (!message && ui->view == SOURCES && ui->tools.filter[0]) {
+        if (ui->rows.count)
+            snprintf(filtered, sizeof(filtered), "%zu 个书源 · %s", ui->rows.count, ui->tools.filter);
+        else snprintf(filtered, sizeof(filtered), "没有匹配的书源 · %s", ui->tools.filter);
+        message = filtered;
+    }
     if (kl_core_font_size(font, kl_core_ui_text_size(g.width, 30)) ||
-        (ui->view != SHELF && label(&p, status, personal_message(ui) ? "个人书架" : ui->notice, 0, 70)) ||
+        (login && label(&p, button, "书源登录", 1, 255)) ||
+        (ui->view != SHELF && message && kl_ellipsized_label(&p,status,message,0,login ? 0 : 70)) ||
         (can_retry_batch(ui) && label(&p, g.retry, ui->search_remaining ? "搜索剩余书源" :
             ui->search_resume[0] ? "重试失败书源" : "重试本批", 1, 32))) return -1;
     if (ui->view == SHELF) {
@@ -6366,7 +6894,9 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         if (search.personal.w) rounded(&p, search.personal, radius, 234);
         if (draw_search_field(&p, search.query, ui->entry.text, "输入书名") ||
             (search.personal.w && label(&p, search.personal, "个人书架", 1, 26)) ||
-            kl_ellipsized_label(&p, search.scope, ui->source_name[0] ? kl_source_caption(ui->source_name, "未命名书源") : "全部启用书源", 0, 68) ||
+            kl_ellipsized_label(&p, search.scope, ui->scope_unavailable ?
+                (ui->pending == GET_SOURCES ? "正在核对书源" : "书源不可用") :
+                ui->source_name[0] ? kl_source_caption(ui->source_name, "未命名书源") : "全部启用书源", 0, 68) ||
             (search.reset.w && label(&p, search.reset, "搜全部", 1, 26)) ||
             (search.test.w && label(&p, search.test, ui->pending == TEST_SOURCE ? "取消测试" : "测试书源", 1, 26)) ||
             label(&p, search.link, "书籍链接", 1, 26) ||
@@ -6375,21 +6905,38 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         if (ui->keyboard && kl_core_text_keyboard_render(&ui->entry, font, p.c, p.w, p.h, p.s, "搜索")) return -1;
     } else if (ui->view == DETAIL) {
         char subtitle[528];
+        search_book_panel panel = arrange_search_book(g, ui);
+        int added = ui->added_id[0] != 0;
+        const char *download = search_book_task(ui) ? "查看任务" : added ? "下载全书" : "加入并下载";
         book_subtitle(subtitle, sizeof(subtitle), ui->book_source_name, ui->book_author);
-        if (label(&p, (kl_core_ui_box){margin, g.top, g.width - 2 * margin, g.row}, ui->book_title, 0, 0) ||
-            label(&p, (kl_core_ui_box){margin, g.top + g.row, g.width - 2 * margin, g.row / 2}, subtitle, 0, 80) ||
-            wrapped(&p, (kl_core_ui_box){margin, g.top + 2 * g.row, g.width - 2 * margin, g.height - g.top - 4 * g.row},
-                    ui->book_intro, 12, 40) || label(&p, g.back, "返回结果", 1, 0)) return -1;
-        if (ui->book_toc[0] && (label(&p, g.previous, "加入书架", 1, 0) ||
-                               label(&p, g.next, "加入并阅读", 1, 0))) return -1;
-        if (ui->pending == IDLE && kl_review_supported(ui->book_url)) {
-            kl_core_ui_box reviews = book_review_button(g);
-            outline(&p, reviews, reviews.h / 2, 178);
-            if (label(&p, reviews, "查看书评", 1, 22)) return -1;
-        }
+        if (kl_core_font_size(font, kl_core_ui_text_size(g.width, 38)) ||
+            kl_ellipsized_label(&p, (kl_core_ui_box){margin, g.top, g.width - 2 * margin, g.row}, ui->book_title, 0, 0) ||
+            kl_core_font_size(font, kl_core_ui_text_size(g.width, 30)) ||
+            kl_ellipsized_label(&p, (kl_core_ui_box){margin, g.top + g.row, g.width - 2 * margin, g.row / 2}, subtitle, 0, 0) ||
+            (panel.intro.h > 0 && wrapped(&p, panel.intro,
+                panel.login.w ? "登录后会重新读取这本书的详情。" : ui->book_intro, 12, 0)) ||
+            (panel.retry.w && app_row(&p, panel.retry, "重试", NULL, !panel.login.w)) ||
+            (panel.login.w && app_row(&p, panel.login, "登录书源", NULL, 1)) ||
+            label(&p, g.back, "返回结果", 1, 0)) return -1;
+        if (ui->book_toc[0] && ((added ? label(&p, panel.add, "已加入书架", 1, 0) :
+                                app_row(&p, panel.add, "加入书架", NULL, 0)) ||
+                               app_row(&p, panel.download, download, NULL, 0) ||
+                               app_row(&p, panel.read, added ? "阅读" : "加入并阅读", NULL, 1))) return -1;
+        if (ui->pending == IDLE && kl_review_supported(ui->book_url) &&
+            label(&p, g.previous, "查看书评", 1, 0)) return -1;
     } else {
         int start = g.top;
-        if (personal_message(ui)) {
+        if (search_login_action(ui) && !ui->rows.count) {
+            kl_core_ui_box line = {margin, start + 2 * g.row, g.width - 2 * margin, g.row};
+            char retry[KL_CORE_TEXT_INPUT_MAX_BYTES + 64];
+            snprintf(retry, sizeof(retry), "登录后自动重搜「%s」", kl_core_text_input_query(&ui->entry));
+            if (kl_core_font_size(font, kl_core_ui_text_size(g.width, 38)) ||
+                kl_ellipsized_label(&p, line, kl_source_caption(ui->source_name, "当前书源"), 1, 0) ||
+                kl_core_font_size(font, kl_core_ui_text_size(g.width, 30))) return -1;
+            line.y += g.row;
+            if (kl_ellipsized_label(&p, line, retry, 1, 0) ||
+                app_row(&p, search_login_button(ui, g), "书源登录", NULL, 1)) return -1;
+        } else if (personal_message(ui)) {
             kl_core_ui_box line = {margin, start + 2 * g.row, g.width - 2 * margin, g.row};
             if (kl_ellipsized_label(&p, line, kl_source_caption(ui->source_name, "个人书架"), 1, 0))
                 return -1;
@@ -6419,13 +6966,13 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             book_subtitle(subtitle, sizeof(subtitle), entry->source_name, entry->author);
             kl_core_ui_box subline = {margin, y + g.row / 2, body - 2 * margin, g.row / 2};
             kl_core_ui_box name = {margin, y, subline.w, g.row / 2};
-            if (ui->view == SOURCES && ui->source_mode == SOURCE_BROWSE && entry->login_label) {
+            if (ui->view == SOURCES && ui->source_mode == SOURCE_BROWSE && entry->account) {
                 int side = g.width/5;
                 kl_core_ui_box login = {body-side, y+g.row/4, side-margin/3, g.row/2};
                 name.w -= side;
                 subline.w -= side;
                 rounded(&p, login, login.h/2, 231);
-                if (label(&p, login, entry->login_label, 1, 0)) return -1;
+                if (label(&p, login, source_login_label(entry), 1, 0)) return -1;
             }
             if (ui->view == SOURCES && (entry->source_rules & (SOURCE_PARAGRAPH | SOURCE_CHAPTER))) {
                 unsigned normal = kl_core_font_current_size(p.font);
@@ -6447,6 +6994,8 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
                          entry->check ? " · " : "",entry->source_name,entry->author);
             }
             int detail = ui->view == SOURCES && !entry->source_name[0] ? draw_source_rules(&p, subline, entry->source_rules) :
+                         ui->view == RESULTS || ui->view == SWITCH_SOURCES ?
+                         draw_result_subtitle(&p, subline, subtitle, entry->last_chapter) :
                          label(&p, subline, subtitle, 0, 95);
             if (detail) return -1;
             if (ui->view == SOURCES) {
@@ -6510,6 +7059,13 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
 }
 
 static void page(library *ui, geometry g, int direction) {
+    if (ui->accounts.open) {
+        const search_accounts *a = &ui->accounts;
+        if (ui->pending != IDLE) return;
+        if (direction < 0 && a->offset >= ROWS_PER_PAGE) request_search_account(ui,NULL,a->offset-ROWS_PER_PAGE);
+        if (direction > 0 && a->offset+a->count < a->total) request_search_account(ui,NULL,a->offset+ROWS_PER_PAGE);
+        return;
+    }
     if (ui->tools.page || ui->link.preview || ui->importing == IMPORT_LINK || ui->importing == IMPORT_WIFI) return;
     if (ui->importing == IMPORT_ANDROID_BOOKS) {
         android_book_browser *browser = &ui->android_books;
@@ -6530,8 +7086,9 @@ static void page(library *ui, geometry g, int direction) {
     }
     if (ui->downloads_open) {
         size_t capacity = arrange_downloads(g).capacity;
-        if (direction < 0 && ui->downloads_page) ui->downloads_page--;
-        if (direction > 0 && (ui->downloads_page + 1) * capacity < ui->downloads->count) ui->downloads_page++;
+        size_t first = ui->downloads_index / capacity * capacity;
+        if (direction < 0 && first) ui->downloads_index = first - capacity;
+        if (direction > 0 && first + capacity < ui->downloads->count) ui->downloads_index = first + capacity;
         return;
     }
     if (ui->catalog.visible) return;
@@ -6752,19 +7309,15 @@ static void tap_shelf_details(library *ui, geometry g, int x, int y) {
             if (!chapters) return;
         }
         if (chapters || !show_download_task(ui, task)) {
-            int created = !task;
-            if (!task) task = kl_download_track(ui->downloads, download_ref(book), 1);
-            int result = kl_download_prepare(ui->downloads, task, chapters);
+            int result = prepare_download(ui, download_ref(book), &task, chapters);
             if (result) {
-                if (created && task) kl_download_forget(ui->downloads, (size_t)(task - ui->downloads->tasks));
                 ui->cover_notice = result == KL_DOWNLOAD_NO_SPACE ? KL_DOWNLOAD_SPACE_NOTICE : "无法创建下载任务";
                 return;
             }
         }
         size_t index = (size_t)(task - ui->downloads->tasks);
         ui->cover_notice = NULL;
-        open_downloads(ui);
-        ui->downloads_page = index / arrange_downloads(g).capacity;
+        open_downloads(ui, index);
     }
     else if (hit(panel.cover, x, y)) open_detail_cover(ui);
     else if (hit(panel.manage, x, y)) {
@@ -6964,7 +7517,7 @@ static void tap_shelf_panel(library *ui, geometry g, int x, int y) {
             if (!hit(panel.rows[i], x, y)) continue;
             ui->shelf_panel = SHELF_PANEL_CLOSED;
             if (i == 0) start_catalog_refresh(ui, NULL);
-            else if (i == 1) open_downloads(ui);
+            else if (i == 1) open_downloads(ui, 0);
             else if (i == 3) {
                 char path[1024];
                 shelf_preference_path(ui->state, "shelf-order", path, sizeof(path));
@@ -7357,7 +7910,23 @@ static void tap_link_entry(library *ui, geometry g, int x, int y) {
     }
 }
 
+static void open_search_account(library *ui, size_t i) {
+    const search_account *entry = &ui->accounts.rows[i];
+    ui->login = kl_login_open(ui->program, ui->state, entry->source, entry->name);
+    if (ui->login) ui->accounts.selected = i+1;
+    else ui->notice = "无法打开书源登录";
+}
+
 static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry g, int x, int y) {
+    if (ui->accounts.open) {
+        if (hit(g.back,x,y)) back(ui);
+        else if (hit(g.previous,x,y)) page(ui,g,-1);
+        else if (hit(g.next,x,y)) page(ui,g,1);
+        else if (ui->pending == IDLE)
+            for (size_t i=0; i<ui->accounts.count; ++i)
+                if (hit(account_row(g,i),x,y)) { open_search_account(ui,i); break; }
+        return 1;
+    }
     if (ui->tools.page == APP_UPGRADE && ui->pending == IDLE && !strcmp(ui->tools.upgrade.status, "ready") &&
         hit(tool_row(g, 5), x, y)) return 0;
     if (ui->tools.page) { tap_tools(ui, g, x, y); return 1; }
@@ -7403,11 +7972,11 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
     if (ui->link.preview) {
         link_geometry panel = arrange_link(g);
         if (hit(panel.back, x, y)) back(ui);
-        else if (ui->pending == IDLE && !ui->link.on_shelf && hit(panel.add, x, y)) add_book(ui, 0);
+        else if (ui->pending == IDLE && !ui->link.on_shelf && hit(panel.add, x, y)) add_book(ui, ADD_ONLY);
         return 1;
     }
     if (ui->catalog.visible) {
-        if (hit(arrange_groups(g).controls[3], x, y)) close_catalog_panel(ui);
+        tap_catalog_panel(ui, g, x, y);
         return 1;
     }
     if (ui->batch.stage != BATCH_CLOSED) {
@@ -7431,10 +8000,19 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
         else if (hit(g.next, x, y)) page(ui, g, 1);
         else if (hit(panel.list, x, y)) {
             size_t row = (size_t)((y - panel.list.y) / panel.row);
-            size_t index = ui->downloads_page * panel.capacity + row;
-            if (row < panel.capacity && index < ui->downloads->count && hit(download_action(panel, g.width, row), x, y)) {
+            size_t index = ui->downloads_index / panel.capacity * panel.capacity + row;
+            if (row < panel.capacity && index < ui->downloads->count) {
                 kl_download_task *task = &ui->downloads->tasks[index];
-                if (task->state == KL_DOWNLOAD_QUEUED || task->state == KL_DOWNLOAD_ACTIVE)
+                download_controls buttons = arrange_download_controls(panel, g.width, row, task);
+                if (buttons.login.w && hit(buttons.login, x, y)) {
+                    kl_download_suspend(ui->downloads);
+                    ui->login = kl_login_open(ui->program, ui->state, task->source, NULL);
+                    if (ui->login) {
+                        strcpy(ui->download_login_id, task->id);
+                        strcpy(ui->download_login_binding, task->binding);
+                    }
+                } else if (!hit(buttons.action, x, y)) return 1;
+                else if (task->state == KL_DOWNLOAD_QUEUED || task->state == KL_DOWNLOAD_ACTIVE)
                     kl_download_cancel(ui->downloads, task);
                 else (void)kl_download_start(ui->downloads, task);
             }
@@ -7488,7 +8066,7 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
     if (ui->pending == REMOVE || ui->pending == CLEAR_OFFLINE || ui->pending == DELETE_SOURCES ||
         ui->pending == APPLY_SWITCH || ui->pending == SHELF_EDIT ||
         ui->pending == IMPORT_LOCAL ||
-        (ui->pending == ADD && ui->open_after_add)) return 1;
+        (ui->pending == ADD && ui->after_add != ADD_ONLY)) return 1;
     if (ui->view == SOURCES && ui->source_mode == SOURCE_CONFIRM) {
         sync_panel panel = arrange_sync(g, ui);
         if (hit(panel.next, x, y)) change_selected_sources(ui, NULL);
@@ -7570,14 +8148,18 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
             ui->search_personal = 1;
             search_page(ui, 1);
         } else if (hit(search.reset, x, y)) {
-            if (ui->pending == TEST_SOURCE) cancel(ui);
-            ui->source[0] = ui->source_name[0] = 0;
+            if (ui->pending == TEST_SOURCE || ui->pending == GET_SOURCES) cancel(ui);
+            set_search_source(ui, NULL);
             ui->source_test.visible = 0;
-            ui->notice = NULL;
+            ui->notice = save_search_scope(ui) ? "未能清除上次的书源选择" : NULL;
         } else if (ui->pending != TEST_SOURCE && hit(search.query, x, y)) ui->keyboard = 1;
     } else if (ui->view != SHELF && hit(g.back, x, y)) {
         back(ui);
-    } else if (personal_login_action(ui) && hit(g.next, x, y)) {
+    } else if (can_login_results(ui) && hit(accounts_button(g),x,y)) {
+        if (ui->accounts.total == 1) open_search_account(ui,0);
+        else { ui->accounts.open = 1; ui->notice = ui->results_notice; }
+    } else if ((personal_login_action(ui) && hit(g.next, x, y)) ||
+               (search_login_action(ui) && hit(search_login_button(ui, g), x, y))) {
         ui->login = kl_login_open(ui->program, ui->state, ui->source, ui->source_name);
         if (!ui->login) { ui->shelf_issue = PERSONAL_OK; ui->notice = "无法打开书源登录"; }
     } else if (can_retry_batch(ui) && hit(g.retry, x, y)) {
@@ -7586,10 +8168,20 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
     } else if (ui->pending == IDLE || (ui->view == SHELF && ui->pending == GET_SHELF && ui->rows.count) ||
                (ui->view == RESULTS && ui->pending == FIND && ui->rows.count)) {
         if (ui->view == DETAIL) {
-            if (kl_review_supported(ui->book_url) && hit(book_review_button(g), x, y))
+            search_book_panel panel = arrange_search_book(g, ui);
+            if (hit(panel.login, x, y)) {
+                ui->login = kl_login_open(ui->program, ui->state, ui->book_source, ui->book_source_name);
+                if (!ui->login) ui->notice = "无法打开书源登录";
+            } else if (hit(panel.retry, x, y)) request_search_detail(ui, 0);
+            else if (kl_review_supported(ui->book_url) && hit(g.previous, x, y))
                 kl_comments_open(&ui->comments, ui->program, ui->state, ui->book_url, "书评", NULL, NULL, NULL);
-            else if (hit(g.previous, x, y)) add_book(ui, 0);
-            if (hit(g.next, x, y)) add_book(ui, 1);
+            else if (!ui->book_toc[0]) return 1;
+            else if (hit(panel.add, x, y) && !ui->added_id[0]) add_book(ui, ADD_ONLY);
+            else if (hit(panel.download, x, y)) {
+                kl_download_task *task = search_book_task(ui);
+                if (task) open_downloads(ui, (size_t)(task - ui->downloads->tasks));
+                else add_book(ui, ADD_DOWNLOAD);
+            } else if (hit(panel.read, x, y)) add_book(ui, ADD_OPEN);
         } else if (ui->view == SOURCES && y >= g.top && y < g.top + g.row) {
             source_toolbar bar = arrange_source_toolbar(g);
             if (ui->source_mode == SOURCE_SELECT && hit(bar.group, x, y)) {
@@ -7611,7 +8203,7 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
             } else if (hit(bar.all, x, y)) {
                 if (ui->source_mode == SOURCE_SELECT) select_all_sources(ui, ui->source_selected != ui->rows.count);
                 else if (ui->tools.filter[0]) { ui->tools.filter[0] = 0; show(ui,SOURCES); }
-                else tool_editor(ui, SOURCE_FILTER, "");
+                else { ui->tools.page = SOURCE_FILTER_MENU; ui->notice = NULL; }
             }
         } else if (hit(g.previous, x, y)) {
             page(ui, g, -1);
@@ -7734,8 +8326,9 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                         ui->tools.page = SOURCE_FIELDS;
                         ui->tools.offset = 0;
                         ui->notice = NULL;
-                    } else if (ui->view == SOURCES && entry->login_label &&
+                    } else if (ui->view == SOURCES && entry->account &&
                                x >= 3*g.width/4 - g.width/5 && x < 3*g.width/4) {
+                        if (!entry->enabled) { ui->notice = "请先启用该书源"; return 1; }
                         ui->login = kl_login_open(ui->program,ui->state,entry->source,entry->name);
                         if (!ui->login) ui->notice = "无法打开书源登录";
                     } else open_row(ui, entry, x >= 3 * g.width / 4);
@@ -7772,11 +8365,76 @@ static int draw_launch_cover(kl_core_eink *display, kl_core_font *font) {
 }
 
 static void finish_library_login(library *ui, int action) {
-    int refresh = personal_login_action(ui) && (action == KL_LOGIN_SUCCESS ||
-                  (action == KL_LOGIN_CANCEL && kl_login_site_confirmed(ui->login)));
+    int authenticated = kl_login_completed(ui->login, action);
+    if (ui->catalog.visible && *ui->catalog.account) {
+        kl_login_close(&ui->login);
+        catalog_accounts choices = catalog_choices(ui);
+        if (action == KL_LOGIN_SHELF) {
+            close_catalog_panel(ui);
+            reset_shelf_filters(ui);
+            show(ui, SHELF);
+        } else if (authenticated && choices.active) {
+            kl_download_suspend(ui->downloads);
+            kl_worker_close(&ui->cover_worker);
+            ui->catalog.retry_index = 0;
+            ui->catalog.retry_total = choices.count;
+            ui->catalog.next = ui->catalog.first;
+            next_catalog_refresh(ui);
+        }
+        return;
+    }
+    if (ui->download_login_id[0]) {
+        /* Re-resolve the original book and binding, never the visible row number. */
+        kl_download_task *task = kl_download_find(ui->downloads, ui->download_login_id, ui->download_login_binding);
+        ui->download_login_id[0] = '\0';
+        kl_login_close(&ui->login);
+        if (action == KL_LOGIN_SHELF) {
+            ui->downloads_open = 0;
+            reset_shelf_filters(ui);
+            show(ui, SHELF);
+        } else if (authenticated && ui->downloads_open && kl_download_needs_login(task)) {
+            (void)kl_download_start(ui->downloads, task);
+        }
+        return;
+    }
+    if (ui->view == RESULTS && ui->accounts.selected) {
+        size_t i = ui->accounts.selected-1;
+        ui->accounts.selected = 0;
+        kl_login_close(&ui->login);
+        if (action == KL_LOGIN_SHELF) {
+            reset_shelf_filters(ui);
+            show(ui,SHELF);
+        } else if (authenticated && i < ui->accounts.count) {
+            ui->accounts.open = 0;
+            request_search_account(ui,&ui->accounts.rows[i],0);
+        } else ui->notice = ui->results_notice;
+        return;
+    }
+    if (ui->view == DETAIL && ui->detail_offer_login && action != KL_LOGIN_SHELF) {
+        kl_login_close(&ui->login);
+        if (authenticated) request_search_detail(ui, 0);
+        return;
+    }
+    const char *source = kl_login_phone_source(ui->login);
+    if (authenticated && ui->view == SOURCES &&
+        (ui->tools.filter_by == FILTER_SIGNED_OUT || ui->tools.filter_by == FILTER_EXPIRED))
+        ui->tools.filter[0] = 0;
+    if (authenticated && source && ui->view == SOURCES) {
+        for (size_t i = 0; i < ui->rows.count; ++i) {
+            const item *entry = &ui->rows.items[i];
+            if (strcmp(source, entry->source)) continue;
+            kl_login_close(&ui->login);
+            open_row(ui, entry, 0);
+            return;
+        }
+    }
+    int retry = personal_login_action(ui) ? 1 : search_login_action(ui) ? ui->search_retry : 0;
     kl_login_close(&ui->login);
-    if (refresh) {
-        search_page(ui, 1);
+    if (action == KL_LOGIN_SHELF) {
+        reset_shelf_filters(ui);
+        show(ui, SHELF);
+    } else if (retry && authenticated) {
+        search_page(ui, retry);
     } else if (action == KL_LOGIN_SUCCESS || action == KL_LOGIN_LOGOUT) {
         size_t page = ui->page;
         show(ui, SOURCES);
@@ -7901,6 +8559,8 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         if (power_event == 1) {
             const int login_visible = ui.login != NULL;
             kl_login_close(&ui.login);
+            ui.accounts.selected = 0;
+            ui.download_login_id[0] = '\0';
             if (ui.controls.open) ui.shelf_visible = 0;
             kl_shelf_controls_suspend(&ui.controls);
             touched = cover_visible = 0;

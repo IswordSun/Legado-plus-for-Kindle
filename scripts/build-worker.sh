@@ -98,7 +98,7 @@ cp "$root/engine/fixed_pages.rs" "$checkout/crates/reader-core/examples/kindle_f
 cp "$root/engine/fixed_epub.rs" "$checkout/crates/reader-core/examples/kindle_fixed_epub.rs"
 cp "$root/engine/imported-epub.css" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/update-key.hex" "$checkout/crates/reader-core/examples/"
-for module in source_tools app_update maintenance dictionaries source_reviews source_progress phone_reading; do
+for module in source_tools app_update maintenance dictionaries source_reviews source_progress phone_reading phone_shelf; do
     cp "$root/engine/$module.rs" "$checkout/crates/reader-core/examples/kindle_$module.rs"
 done
 cp "$root/engine/upload.rs" "$checkout/crates/reader-core/examples/kindle_upload.rs"

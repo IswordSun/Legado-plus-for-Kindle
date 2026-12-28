@@ -365,11 +365,28 @@ int kl_book_retry_stamp(time_t now, time_t retry, char stamp[KL_RETRY_STAMP]) {
     return strftime(stamp, KL_RETRY_STAMP, same_day ? "%H:%M:%S" : "%m-%d %H:%M:%S", &then) != 0;
 }
 
+int kl_book_login_required(const char *code) {
+    return !strcmp(code, "SOURCE_LOGIN_REQUIRED") || !strcmp(code, "SOURCE_LOGIN_CHECK_FAILED");
+}
+
+void kl_book_read_error(const kl_worker *worker, char *code, size_t capacity) {
+    if (kl_core_json_str(worker->reply, worker->length, "errorCode", code, capacity)) {
+        code[0] = '\0';
+        return;
+    }
+    // Preserve the distinction in the download checkpoint, after the worker exits.
+    int offer = 0;
+    if (kl_book_login_required(code) &&
+        !kl_core_json_bool(worker->reply, worker->length, "offerLogin", &offer) && !offer)
+        snprintf(code, capacity, "SOURCE_LOGIN_UNAVAILABLE");
+}
+
 const char *kl_book_rule_problem(const char *code) {
     if (!strcmp(code, "WEBVIEW_REQUIRED")) return "书源需要 WebView";
     if (!strcmp(code, "SCRIPT_TIMEOUT")) return "书源脚本超时";
     if (!strcmp(code, "SOURCE_SCRIPT_FAILED")) return "书源脚本执行出错";
     if (!strcmp(code, "SOURCE_LOGIN_REQUIRED")) return "书源要求登录";
+    if (!strcmp(code, "SOURCE_LOGIN_UNAVAILABLE")) return "书源未提供登录入口";
     if (!strcmp(code, "SOURCE_VERIFICATION_REQUIRED")) return "书源需要验证码";
     if (!strcmp(code, "SOURCE_LOGIN_CHECK_FAILED")) return "书源登录检查失败";
     if (!strcmp(code, "SOURCE_PAGE_TOO_LARGE")) return "书源页面过大";

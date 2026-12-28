@@ -521,8 +521,7 @@ int kl_download_poll(kl_downloads *queue, int may_start) {
         else ok = kl_book_cached(&queue->worker);
     }
     char code[48] = "";
-    if (!ok && receipt == 1)
-        (void)kl_core_json_str(queue->worker.reply, queue->worker.length, "errorCode", code, sizeof(code));
+    if (!ok && receipt == 1) kl_book_read_error(&queue->worker, code, sizeof(code));
     if (!strcmp(code, "RATE_LIMITED"))
         kl_download_defer_source(queue, task->source, kl_book_retry_at(&queue->worker, time(NULL)));
     kl_worker_close(&queue->worker);

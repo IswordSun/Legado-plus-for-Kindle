@@ -986,7 +986,7 @@ fn cache_image<R: Read + Seek>(zip: &mut ZipArchive<R>, directory: &Path, path: 
     if target.is_file() { return Ok(target); }
     let bytes = if scaled {
         let media = if vector { fixed_epub::Media::Svg } else { fixed_epub::Media::Image };
-        let png = super::fixed_pages::epub_image(directory, path, media, width, height)?;
+        let png = super::fixed_pages::epub_image(directory, path, media, width, height, cover)?;
         if !covers::image_dimensions(&png).is_some_and(|(w, h)| w <= width && h <= height) {
             return Err("invalid scaled EPUB image".into());
         }
@@ -1003,6 +1003,16 @@ fn cache_image<R: Read + Seek>(zip: &mut ZipArchive<R>, directory: &Path, path: 
     temp.as_file().sync_all()?;
     temp.persist(&target)?;
     Ok(target)
+}
+
+// Older imports rasterized oversized covers to gray. Read the original
+// member at thumbnail size without replacing the shelf cache or book index.
+pub(super) fn scaled_cover(directory: &Path, width: usize, height: usize) -> Option<Vec<u8>> {
+    let book = load(directory).ok()?;
+    let path = book.cover.as_deref()?;
+    let info = raster_info(&mut open_archive(directory).ok()?, path).ok()?;
+    if info.bytes <= MAX_IMAGE && info.width * info.height <= 1024 * 1536 { return None; }
+    super::fixed_pages::epub_image(directory, path, fixed_epub::Media::Image, width, height, true).ok()
 }
 
 pub(super) fn cover_file(directory: &Path, state: &Path, book: &Publication, fingerprint: &str) -> Option<String> {

@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 const JAR_LIMIT: usize = 64 * 1024;
 const COOKIE_LIMIT: usize = 4096;
@@ -285,6 +286,37 @@ thread_local! {
 fn account_dir() -> &'static str {
     if std::env::var_os("KL_SOURCE_AUTH").is_some() { "KL_SOURCE_AUTH" } else { "KL_SOURCE_SESSION" }
 }
+
+// A login, search and each downloaded chapter can run in different processes.
+// Share a single local seed, never a hardware identifier or a value from a
+// synced source. The first two workers may reach this code concurrently.
+fn installation_id() -> Option<Uuid> {
+    let file = SourceFile::private(account_dir(), "device", "installation")?;
+    let read = || -> io::Result<Option<Uuid>> {
+        let bytes = file.read(64)?;
+        Ok(serde_json::from_slice::<String>(&bytes).ok()
+            .and_then(|text| Uuid::try_parse(&text).ok())
+            .filter(|id| id.get_version_num() == 4))
+    };
+    if let Some(id) = read().ok()? { return Some(id); }
+    let _lock = file.lock().ok()?;
+    if let Some(id) = read().ok()? { return Some(id); }
+    let id = Uuid::new_v4();
+    file.publish(&serde_json::to_vec(&id.to_string()).ok()?).ok()?;
+    Some(id)
+}
+
+pub(crate) fn device_id(source: &str) -> String {
+    static SEED: LazyLock<Uuid> = LazyLock::new(|| installation_id().unwrap_or_else(Uuid::new_v4));
+    // Unbound scripts should not obtain a persistent identifier.
+    static UNBOUND: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
+    if source.is_empty() { return UNBOUND.to_string(); }
+    let digest = Sha256::new().chain_update(SEED.as_bytes()).chain_update(source.as_bytes()).finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid().to_string()
+}
+
 fn account(source: &str) -> Option<SourceFile> {
     SourceFile::private(account_dir(), "account", source)
 }
