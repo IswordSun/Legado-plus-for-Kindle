@@ -1,0 +1,33 @@
+--- a/crates/reader-core/Cargo.toml
++++ b/crates/reader-core/Cargo.toml
+@@ -12,6 +12,7 @@
+ chrono.workspace = true
+ cookie_store = { version = "0.22.1", default-features = false, features = ["serde_json"] }
+ cssparser = "0.31.2"
++des = "=0.8.1"
+ ego-tree = "=0.6.3"
+ encoding_rs.workspace = true
+ fancy-regex = "=0.21.0"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1053,3 +1053,12 @@
+ [[package]]
++name = "des"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
++dependencies = [
++ "cipher",
++]
++
++[[package]]
+ name = "digest"
+ version = "0.10.7"
+@@ -3826,6 +3835,7 @@
+  "chrono",
+  "cookie_store",
+  "cssparser 0.31.2",
++ "des",
+  "ego-tree",
+  "encoding_rs",
+  "fancy-regex",

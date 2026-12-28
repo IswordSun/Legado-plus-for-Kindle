@@ -525,7 +525,7 @@ fn install(state: &Path, root: &Path, mut source: File, expected_hash: Option<&s
             (fallback_name.to_owned(), String::new(), None)
         };
         update_shelf(state, ShelfUpdate::Add(ShelfBook {
-            id: String::new(), name, author, last_opened: 0, previous_bindings: Vec::new(), cover_file,
+            id: String::new(), name, author, last_opened: 0, previous_bindings: Vec::new(), edition_choice: None, cover_file,
             skip_shelf_refresh: false, cloud_only: temporary,
             binding: BookBinding { source: SOURCE.to_owned(), book_url: url.clone(), toc_url: url },
         }))?;

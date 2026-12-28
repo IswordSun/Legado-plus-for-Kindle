@@ -1,5 +1,5 @@
-// Loaded on the first byte conversion or AES operation in a source rule.
-(function (java, decode, encode, crypt, randomKey) {
+// Loaded on the first byte conversion or cipher operation in a source rule.
+(function (java, decode, encode, crypt, randomKey, legacyDesBase64) {
     function charset(name) {
         if (!name || typeof name === 'number') return 'utf-8';
         const value = String(name).toLowerCase().replace(/_/g, '-');
@@ -42,8 +42,7 @@
         try { return encode(bytes(s, 'base64'), charset(name)); } catch (_) { return ''; }
     };
 
-    java.createSymmetricCrypto = function (transformation, key, iv) {
-        const spec = String(transformation).trim().toLowerCase();
+    function aesCrypto(spec, key, iv) {
         const match = /^aes(?:\/(cbc|ecb)\/(pkcs5padding|pkcs7padding|zeropadding|nopadding))?$/.exec(spec);
         if (!match) throw new TypeError('unsupported cipher');
         const secret = key == null ? new Bytes(randomKey()) : bytes(key).slice();
@@ -66,10 +65,22 @@
             encryptHex: (data, name) => encode(encrypt(data, name), 'hex'),
             decryptStr: (data, name) => encode(decrypt(data), charset(name))
         };
+    }
+
+    java.createSymmetricCrypto = function (transformation, key, iv) {
+        const spec = String(transformation).trim().toLowerCase();
+        if (spec !== 'des/cbc/pkcs5padding') return aesCrypto(spec, key, iv);
+        // Only sources explicitly requesting the legacy request format get it.
+        const secret = bytes(key).slice(), vector = bytes(iv).slice();
+        if (secret.length !== 8 || vector.length !== 8)
+            throw new TypeError('invalid DES key or IV length');
+        return {
+            encryptBase64: (data, name) => legacyDesBase64(secret, vector, bytes(data, charset(name)))
+        };
     };
 
     const legacy = operation => (data, key, spec, iv) => {
-        const aes = java.createSymmetricCrypto(spec, key, iv);
+        const aes = aesCrypto(String(spec).trim().toLowerCase(), key, iv);
         return aes[operation](data);
     };
     java.aesEncodeToByteArray = legacy('encrypt');

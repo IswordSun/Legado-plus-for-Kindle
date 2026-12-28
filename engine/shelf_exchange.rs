@@ -316,7 +316,7 @@ pub(super) async fn run(core: &ReaderCore, state: &Path, inbox: &Path, progress:
             }
             let id = binding.id()?;
             shelf.push(ShelfBook { id: id.clone(), binding, name: book.name.clone(), author: book.author.clone(),
-                previous_bindings: vec![], last_opened: 0, cover_file: None,
+                previous_bindings: vec![], edition_choice: None, last_opened: 0, cover_file: None,
                 skip_shelf_refresh: from_backup && book.can_update == Some(false), cloud_only: false });
             added += 1;
             id

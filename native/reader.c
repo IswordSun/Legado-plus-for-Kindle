@@ -17,6 +17,7 @@
 
 #ifdef KL_DEVICE
 #include "annotations.h"
+#include "browser_assist.h"
 #include "dictionary.h"
 #include "ui/text_keyboard.h"
 #include "app_settings.h"
@@ -26,6 +27,7 @@
 #include "eink/eink.h"
 #include "input/input.h"
 #include "library.h"
+#include "source_login.h"
 #include "reader_settings.h"
 #include "reader/fontcatalog.h"
 #include "reader_script.h"
@@ -127,7 +129,10 @@ typedef struct {
     kl_content_mode read_mode;
     int direction;
     const kl_toc_entry *requested_entry;
-    int request_failed;
+    int request_failed, login_required;
+#ifdef KL_DEVICE
+    kl_login *login;
+#endif
     int position_unsaved;
     int hold_position;
     int prefetch_attempted;
@@ -460,6 +465,7 @@ static int request_chapter_as(reading *app, size_t index, int direction, kl_cont
 #endif
     app->requested = index;
     app->read_mode = mode;
+    app->login_required = 0;
     app->direction = direction;
     app->request_failed = 0;
     app->reader.status_message = index == SIZE_MAX ? "正在读取目录" : "正在加载章节";
@@ -484,6 +490,7 @@ static int request_chapter_as(reading *app, size_t index, int direction, kl_cont
     }
 #ifdef KL_DEVICE
     if (promote_local_preload(app, index)) return 0;
+    app->worker.interactive = mode == KL_CONTENT_READ && strcmp(app->book->source,KL_LOCAL_SOURCE);
     kl_download_yield_chapter(app->downloads, app->shelf_id, app->shelf_binding,
                               index < app->book->count ? app->book->chapters[index].url : NULL);
 #endif
@@ -1078,6 +1085,7 @@ static int finish_request(reading *app) {
         return DIRECTORY_REDRAW;
     }
     app->request_failed = 1;
+    app->login_required = !strcmp(code,"SOURCE_LOGIN_REQUIRED") || !strcmp(code,"SOURCE_LOGIN_CHECK_FAILED");
     int network_error = !strcmp(code, "NETWORK_FAILED");
     // Ordinary reads only contact the source after the cache lookup misses.
     if (cache_lost || network_error || !strcmp(code, "SOURCE_HTTP_FAILED") || !strcmp(code, "RATE_LIMITED") ||
@@ -1085,7 +1093,9 @@ static int finish_request(reading *app) {
         !strcmp(code, "SOURCE_PAGE_INCOMPLETE"))
         record_cache_gap(app, index);
     const char *rule_problem = kl_book_rule_problem(code);
-    if (cache_lost)
+    if (app->login_required)
+        app->reader.status_message = "请登录书源，点此继续";
+    else if (cache_lost)
         app->reader.status_message = "缓存已失效，联网后点此重试";
     else if (!strcmp(code, "SCRIPT_TIMEOUT"))
         app->reader.status_message = "书源脚本超时，点此重试";
@@ -2215,7 +2225,7 @@ static int draw_open_failure(painter *p, const reading *app, int from_shelf) {
                  kl_draw_reader_header(p, (kl_core_ui_box){0, 0, p->w, l.leave.h}, l.leave, from_shelf) ||
                  kl_ellipsized_label(p, l.reason, reason ? reason : "读取失败，请重试", 1, 0) ||
                  (l.directory.w && draw_toc_button(p, l.directory, "选择章节", 1, 0)) ||
-                 draw_toc_button(p, l.retry, "重试", 1, 1) ||
+                 draw_toc_button(p, l.retry, app->login_required ? "登录书源" : "重试", 1, 1) ||
                  kl_core_font_size(p->font, kl_core_ui_text_size(l.scale, 46)) ||
                  kl_ellipsized_label(p, l.title, title && *title ? title : "无法打开书籍", 1, 0);
     return kl_core_font_size(p->font, original) || failed;
@@ -2936,6 +2946,15 @@ static int poll_title_photo(reading *app) {
     return 1;
 }
 
+static void retry_reading(reading *app) {
+    if (!app->login_required) {
+        request_chapter(app,app->requested,app->direction);
+        return;
+    }
+    app->login = kl_login_open(app->program,app->worker_state,app->book->source,app->book->reading_name);
+    if (!app->login) app->reader.status_message = "无法打开书源登录";
+}
+
 static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *input, int cover, int from_shelf, kl_power *power) {
     kl_core_reader *reader = &app->reader;
     reader_view view = READER_TEXT;
@@ -3013,6 +3032,11 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             // EOF can precede waitpid by a scheduler tick.
             if (worker_fd < 0 && timeout > 5) timeout = 5;
         }
+        if (app->login) {
+            if (kl_login_paint(app->login,display,reader->chrome)) return -1;
+            timeout = kl_login_wait(app->login);
+            worker_fd = kl_login_reading_fd(app->login);
+        }
         int rc = kl_power_wait(power, input, &event, pending_strip ? 0 : timeout, dragging, worker_fd);
         if (kl_cover_closed(cover)) stop = 1;
         if (stop) break;
@@ -3030,6 +3054,14 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             reading_tick(app, !power->sleeping && power_event != 2 && view == READER_TEXT &&
                               (!app->book || app->current != SIZE_MAX));
         if (power_event == 1) {
+            /* Closing the dialog leaves its pixels on the displayed page until repaint. */
+            const int login_visible = app->login != NULL;
+            if (app->login && app->worker.interactive) {
+                cancel_request(app);
+                app->request_failed = 1;
+                reader->status_message = "验证已取消，点此重试";
+            }
+            kl_login_close(&app->login);
             touched = 0;
             hold_deadline = 0;
             selection = (selection_gesture){0};
@@ -3052,7 +3084,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 cancel_request(app);
                 app->prefetch_attempted = 0;
             }
-            int reading_page_visible = view == READER_TEXT && reader->layout.page_count &&
+            int reading_page_visible = !login_visible && view == READER_TEXT && reader->layout.page_count &&
                                        (!app->book || app->current != SIZE_MAX) && !book_loading(app);
             if (kl_power_wallpaper(power, display, reader->chrome, app->wallpaper_cover,
                                    reading_page_visible ? KL_SLEEP_READING : KL_SLEEP_PLAIN)) return -1;
@@ -3078,6 +3110,29 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             selection = (selection_gesture){0};
             if (view == READER_MARKS && (dragging || display->selection_fast) &&
                 paint(app, display, from_shelf, view, PAINT_PANEL)) return -1;
+            continue;
+        }
+        if (!app->login && view == READER_TEXT && app->worker.pid && app->worker.interactive)
+            app->login = kl_login_challenge(&app->worker);
+        if (app->login) {
+            touched = 0;
+            hold_deadline = 0;
+            selection = (selection_gesture){0};
+            int action = kl_login_event(app->login,reader->width,reader->height,rc?&event:NULL);
+            if (action != KL_LOGIN_WAIT) {
+                kl_login_close(&app->login);
+                if (action == KL_LOGIN_SUCCESS) {
+                    request_chapter(app,app->requested,app->direction);
+                } else if (action == KL_LOGIN_ANSWER) {
+                    struct timespec now;
+                    if (!clock_gettime(CLOCK_MONOTONIC,&now)) app->deadline = now.tv_sec + CHAPTER_TIMEOUT_SECONDS;
+                } else if (app->worker.interactive) {
+                    cancel_request(app);
+                    app->request_failed = 1;
+                    reader->status_message = "验证已取消，点此重试";
+                }
+                if (paint(app,display,from_shelf,view,PAINT_SCENE)) return -1;
+            }
             continue;
         }
         if (rc && event.type == KL_CORE_EV_ORIENTATION) {
@@ -3370,7 +3425,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             if (action == OPEN_PICK) {
                 if (show_directory(app, display, &view, &toc_page)) return -1;
             } else if (action == OPEN_RETRY && !failed_read_waiting(app, app->requested)) {
-                request_chapter(app, app->requested, app->direction);
+                retry_reading(app);
                 if (paint(app, display, from_shelf, view, PAINT_PAGE)) return -1;
             }
             continue;
@@ -3782,7 +3837,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                 if (y >= footer || event.y >= footer) {
                     if (app->request_failed && y >= footer && event.y >= footer) {
                         if (failed_read_waiting(app, app->requested)) continue;
-                        request_chapter(app, app->requested, app->direction);
+                        retry_reading(app);
                         if (paint(app, display, from_shelf, view, PAINT_PAGE)) return -1;
                     } else if (y >= footer && event.y >= footer && reader->layout.page_count &&
                                (!app->book || app->current < app->book->linear_count) &&
@@ -3832,6 +3887,7 @@ static int read_pages(reading *app, kl_core_eink *display, kl_core_input *input,
     if (!app->opening_sync.pid) kl_annotations_load(&app->marks, app->position);
     if (!app->book) kl_annotations_capture_anchors(&app->marks, &app->reader, NULL);
     int result = read_pages_loop(app,display,input,cover,from_shelf,power);
+    kl_login_close(&app->login);
     close_title_photo(app);
     const struct timespec status_wait = {.tv_nsec = 1000000};
     while (!kl_core_status_task_close(&app->status_task)) nanosleep(&status_wait, NULL);
@@ -4009,6 +4065,8 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
 
 int main(int argc, char **argv) {
 #ifdef KL_DEVICE
+    if (argc > 1 && !strcmp(argv[1], "--browser-assist"))
+        return argc == 2 ? kl_browser_assist() : 1;
     int helper = kl_core_status_helper(argc, argv);
     if (helper >= 0) return helper;
 #endif

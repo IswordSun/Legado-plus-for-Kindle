@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -57,7 +58,7 @@ static int start_worker(kl_worker *worker, const char *program, const char *stat
             _exit(126);
         if (sidecar && (dup2(sidecar_fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0)) _exit(126);
         if (background) (void)setpriority(PRIO_PROCESS, 0, 10);
-        execl(program, program, state, (char *)NULL);
+        execl(program, program, state, worker->interactive ? "--interactive" : NULL, (char *)NULL);
         _exit(127);
     }
     int error = errno;
@@ -76,7 +77,20 @@ static int start_worker(kl_worker *worker, const char *program, const char *stat
 
 int kl_worker_start(kl_worker *worker, const char *program, const char *state,
                     const char *request, size_t length) {
-    return start_worker(worker, program, state, request, length, NULL, 0);
+    if (!worker->interactive) return start_worker(worker, program, state, request, length, NULL, 0);
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+    FILE *child = fdopen(pair[1], "r+");
+    FILE *parent = fdopen(pair[0], "r+");
+    if (!child || !parent || cloexec(pair[0]) ||
+        start_worker(worker, program, state, request, length, child, 0)) {
+        if (parent) fclose(parent); else close(pair[0]);
+        if (child) fclose(child); else close(pair[1]);
+        return -1;
+    }
+    fclose(child);
+    worker->sidecar = parent;
+    return 0;
 }
 
 int kl_worker_start_background(kl_worker *worker, const char *program, const char *state,

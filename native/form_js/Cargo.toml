@@ -1,0 +1,30 @@
+[package]
+name = "kindle-form-js"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+wasmi = { optional = true, version = "1", default-features = false, features = ["std"] }
+
+[features]
+default = ["dep:wasmi"]
+aot = ["dep:wasmparser"]
+
+[build-dependencies]
+wasmparser = { version = "=0.239.0", optional = true, default-features = false, features = ["std", "features", "validate"] }
+wasmi = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+wasmi = { version = "1", default-features = false, features = ["std"] }
+wasmparser = { version = "=0.239.0", default-features = false, features = ["std", "features", "validate"] }
+
+[profile.release]
+# Optimize the interpreter hot path, leaving the guest Wasm size-optimized.
+opt-level = 3
+strip = true
+panic = "abort"

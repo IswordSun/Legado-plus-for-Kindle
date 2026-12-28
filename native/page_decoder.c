@@ -190,6 +190,16 @@ static int render(fz_context *ctx, fz_document *doc, fz_display_list *list, view
         int y = max_y ? -v.y : (v.height - scaled_h) / 2;
         fz_irect clip = fz_intersect_irect((fz_irect){0, 0, v.width, v.height},
                                          (fz_irect){x, y, x + scaled_w, y + scaled_h});
+#ifdef KL_ANDROID_PAGES
+        // Android displays the complete viewport as a single bitmap. Keep
+        // the white gutters in that bitmap so links use the same coordinates.
+        if (links) {
+            pixmap = fz_new_pixmap(ctx, fz_device_rgb(ctx), v.width, v.height, NULL, 0);
+            cover = 1;
+        } else if (cover) {
+            pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), clip, NULL, 0);
+        } else
+#endif
         pixmap = fz_new_pixmap_with_bbox(ctx, fz_device_gray(ctx), clip, NULL, 0);
         fz_clear_pixmap_with_value(ctx, pixmap, 255);
         draw = fz_new_draw_device(ctx, fz_identity, pixmap);
@@ -199,6 +209,12 @@ static int render(fz_context *ctx, fz_document *doc, fz_display_list *list, view
         fz_close_device(ctx, draw);
 
         if (cover) {
+#ifdef KL_ANDROID_PAGES
+            if (links) {
+                write_links(links, transform, clip);
+                if (fflush(stdout)) fz_throw(ctx, FZ_ERROR_SYSTEM, "link output failed");
+            }
+#endif
             png = fz_stdout(ctx);
             fz_write_pixmap_as_png(ctx, png, pixmap);
             fz_close_output(ctx, png);

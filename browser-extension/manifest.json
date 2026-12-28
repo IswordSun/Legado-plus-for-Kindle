@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "开源阅读plus · 设备授权回放",
+  "version": "0.1.0",
+  "description": "在本机模拟站点确认设备授权后，通知本次配对的 Kindle 重新验证。",
+  "permissions": ["storage"],
+  "background": {
+    "scripts": ["background.js"],
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/"],
+      "js": ["portal.js"]
+    },
+    {
+      "matches": ["https://login.example.invalid/device/complete*"],
+      "js": ["complete.js"]
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "device-approval@kindle-legado.example.invalid",
+      "data_collection_permissions": {"required": ["none"]}
+    }
+  }
+}

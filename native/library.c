@@ -5,6 +5,7 @@
 #include "display.h"
 #include "epub.h"
 #include "library.h"
+#include "source_login.h"
 #include "shelf_controls.h"
 #include "dictionary.h"
 #include "reader_chrome.h"
@@ -20,11 +21,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <ifaddrs.h>
+#include "wifi_address.h"
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/input.h>
-#include <net/if.h>
 #include <poll.h>
 #include <stdio.h>
 #include <strings.h>
@@ -36,11 +36,13 @@
 enum { ROWS_PER_PAGE = 8, LIST_LIMIT = 16384, COVER_IMAGE_LIMIT = 2 * 1024 * 1024,
        CUSTOM_COVER_IMAGE_LIMIT = 8 * 1024 * 1024 };
 enum { SOURCE_SEARCH_WEBVIEW = 1u << 4, SOURCE_RULES_KNOWN = 1u << 5,
-       SOURCE_PARAGRAPH = 1u << 6, SOURCE_CHAPTER = 1u << 7 };
+       SOURCE_PARAGRAPH = 1u << 6, SOURCE_CHAPTER = 1u << 7, SOURCE_LOGIN = 1u << 8, SOURCE_WEB_LOGIN = 1u << 9,
+       SOURCE_PERSONAL_SHELF = 1u << 10 };
 static const struct { const char *key, *label; } source_rule_fields[] = {
     {"search", "搜书"}, {"bookInfo", "详情"}, {"toc", "目录"}, {"content", "正文"},
 };
 typedef enum { SHELF, SOURCES, SEARCH, RESULTS, DETAIL, SWITCH_SOURCES, SWITCH_TOC } screen;
+typedef enum { PERSONAL_OK, PERSONAL_LOGIN, PERSONAL_MISSING, PERSONAL_DELEGATION } personal_issue;
 typedef enum { NAV_SHELF, NAV_SEARCH, NAV_SETTINGS, NAV_COUNT } library_tab;
 typedef enum { IDLE, GET_SHELF, GET_SOURCES, IMPORT, IMPORT_LOCAL, TOGGLE, DELETE_SOURCES, FIND, GET_DETAIL, ADD,
                FIND_SWITCH, PREPARE_SWITCH, APPLY_SWITCH, MANAGED_SOURCE, REMOVE, CLEAR_OFFLINE, EXPORT_CACHED_BOOK,
@@ -123,6 +125,7 @@ typedef struct {
     char *name, *author, *source, *source_name, *url, *toc, *id;
     char binding[33], cover_file[KL_COVER_FILE_CAP];
     unsigned source_rules;
+    const char *login_label;
     long rank;
     const char *check;
     int suspect;
@@ -206,6 +209,7 @@ struct kl_shelf_cache {
 typedef struct {
     const char *program, *state, *inbox, *progress, *notice;
     char source[256], source_name[256];
+    unsigned selected_rules;
     struct {
         int visible, passed;
         long chapters;
@@ -250,6 +254,7 @@ typedef struct {
     list rows, switch_choices;
     source_selection source_mode;
     library_tools tools;
+    kl_login *login;
     int moving, move_pin;
     char move_id[33];
     size_t source_selected;
@@ -290,7 +295,8 @@ typedef struct {
     int search_page, search_requested, search_retry, search_end, search_page_has_new;
     int search_batch_failed, search_remaining;
     size_t search_page_start;
-    int search_legacy, search_preview, search_final;
+    int search_legacy, search_preview, search_final, search_personal;
+    personal_issue shelf_issue;
     long search_source_offset;
     char search_resume[64 + LIST_LIMIT + 1]; /* Query digest and one byte per enabled source. */
     int open_after_add, keyboard, search_edit, columns, choosing_columns, managing, confirm_cache;
@@ -441,9 +447,12 @@ static int read_source_rule(const char *value, size_t length, void *context) {
     if (kl_core_json_string_value(value, length, key, sizeof(key))) return -1;
     for (size_t i = 0; i < sizeof(source_rule_fields) / sizeof(source_rule_fields[0]); i++)
         if (!strcmp(key, source_rule_fields[i].key)) *rules |= 1u << i;
+    if (!strcmp(key, "loginForm")) *rules |= SOURCE_LOGIN;
+    if (!strcmp(key, "loginWeb")) *rules |= SOURCE_WEB_LOGIN;
     if (!strcmp(key, "paragraphReview")) *rules |= SOURCE_PARAGRAPH;
     if (!strcmp(key, "chapterReview")) *rules |= SOURCE_CHAPTER;
     if (!strcmp(key, "searchWebView")) *rules |= SOURCE_SEARCH_WEBVIEW;
+    if (!strcmp(key, "personalShelf")) *rules |= SOURCE_PERSONAL_SHELF;
     return 0;
 }
 
@@ -516,6 +525,13 @@ static int parse_row(const char *json, size_t size, void *context) {
         unsigned rules = 0;
         if (!kl_core_json_array_view(json, size, "capabilities", read_source_rule, &rules))
             entry->source_rules = rules | SOURCE_RULES_KNOWN;
+        if (rules & (SOURCE_LOGIN | SOURCE_WEB_LOGIN)) {
+            char state[20] = "";
+            kl_core_json_str(json,size,"loginStatus",state,sizeof(state));
+            entry->login_label = !strcmp(state,"signedIn") ? "已登录" :
+                                 !strcmp(state,"expired") ? "重新登录" :
+                                 rules & SOURCE_WEB_LOGIN ? "网页登录" : "登录";
+        }
     } else if (rows->view == SHELF) {
         int64_t sequence = 0, mask = 0;
         long unread = 0;
@@ -617,6 +633,8 @@ static void show(library *ui, screen view) {
     ui->import_notice[0] = '\0';
     ui->results_notice[0] = '\0';
     ui->search_page = ui->search_requested = ui->search_retry = 0;
+    ui->search_personal = 0;
+    ui->shelf_issue = PERSONAL_OK;
     ui->search_end = ui->search_page_has_new = 0;
     ui->search_batch_failed = 0;
     ui->search_source_offset = 0;
@@ -859,25 +877,6 @@ static void close_link_import(library *ui) {
     ui->notice = NULL;
 }
 
-static int wifi_ip(char address[INET_ADDRSTRLEN], char *netmask) {
-    struct ifaddrs *interfaces;
-    if (getifaddrs(&interfaces)) return -1;
-    int result = -1;
-    for (const struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
-        if (strcmp(it->ifa_name, "wlan0") || !it->ifa_addr ||
-            it->ifa_addr->sa_family != AF_INET || !(it->ifa_flags & IFF_UP)) continue;
-        const struct sockaddr_in *ip = (const struct sockaddr_in *)it->ifa_addr;
-        if (ip->sin_addr.s_addr && inet_ntop(AF_INET, &ip->sin_addr, address, INET_ADDRSTRLEN)) {
-            const struct sockaddr_in *mask = (const struct sockaddr_in *)it->ifa_netmask;
-            if (!mask || !inet_ntop(AF_INET, &mask->sin_addr, netmask, INET_ADDRSTRLEN)) continue;
-            result = 0;
-            break;
-        }
-    }
-    freeifaddrs(interfaces);
-    return result;
-}
-
 static void start_upload(library *ui) {
     if (wifi_ip(ui->upload_bind, ui->upload_mask)) {
         ui->upload_notice = "请先连接 Wi-Fi";
@@ -981,7 +980,12 @@ static void suspend_search(library *ui) {
 
 static void search_page(library *ui, int page) {
     char key[6 * (KL_CORE_TEXT_INPUT_MAX_BYTES + 1) + 3], source[6 * sizeof(ui->source) + 3] = "null";
+    // Keep the user's search text intact when paging through the selected site's shelf.
     const char *query = kl_core_text_input_query(&ui->entry);
+    if (ui->search_personal && (!ui->source[0] || !(ui->selected_rules & SOURCE_PERSONAL_SHELF))) {
+        search_failure(ui, "请重新选择支持个人书架的书源");
+        return;
+    }
     if (page != ui->search_retry) {
         ui->search_source_offset = 0;
         ui->search_resume[0] = '\0';
@@ -991,17 +995,22 @@ static void search_page(library *ui, int page) {
     if (page != ui->search_requested) ui->search_page_start = ui->rows.count;
     ui->search_preview = ui->search_final = 0;
     ui->search_requested = page;
-    if (kl_core_json_quote(query, key, sizeof(key)) < 0 ||
+    ui->shelf_issue = PERSONAL_OK;
+    if ((!ui->search_personal && kl_core_json_quote(query, key, sizeof(key)) < 0) ||
         (ui->source[0] && kl_core_json_quote(ui->source, source, sizeof(source)) < 0)) {
         search_failure(ui, "无法读取搜索条件");
         return;
     }
     char json[sizeof(key) + sizeof(source) + sizeof(ui->search_resume) + 128];
-    snprintf(json, sizeof(json), "{\"op\":\"search_sources\",\"source\":%s,\"key\":%s,\"page\":%d%s",
-             source, key, page, ui->source[0] || ui->search_legacy ? "" : ",\"preview\":true");
+    if (ui->search_personal)
+        snprintf(json, sizeof(json), "{\"op\":\"personal_shelf\",\"source\":%s,\"page\":%d", source, page);
+    else
+        snprintf(json, sizeof(json), "{\"op\":\"search_sources\",\"source\":%s,\"key\":%s,\"page\":%d%s",
+                 source, key, page, ui->source[0] || ui->search_legacy ? "" : ",\"preview\":true");
     finish_search_request(ui, json, sizeof(json));
     const char *message = ui->search_remaining ? "正在搜索剩余书源" :
                           ui->search_resume[0] && ui->search_retry <= ui->search_page ? "正在重试失败书源" :
+                          ui->search_personal ? "正在读取个人书架" :
                           ui->rows.count ? "正在搜索更多结果" :
                           ui->source[0] ? "正在搜索所选书源" : "正在搜索全部启用书源";
     enqueue(ui, FIND, message, json);
@@ -1175,6 +1184,7 @@ static const char *sync_partial_failure(const char *json, size_t size) {
     char status[24] = "";
     if (!kl_core_json_bool(json, size, "result.coversFailed", &failed) && failed) return "封面同步未完成，可重试";
     if (!kl_core_json_bool(json, size, "result.orderFailed", &failed) && failed) return "排序同步未完成，可重试";
+    if (!kl_core_json_bool(json, size, "result.editionsFailed", &failed) && failed) return "换源记录未同步，已保留本机版本";
     if (!kl_core_json_str(json, size, "result.readingStats.status", status, sizeof(status)) &&
         !strcmp(status, "failed")) return "阅读统计同步未完成，可重试";
     return NULL;
@@ -1482,6 +1492,7 @@ static void open_row(library *ui, const item *entry, int right) {
         int needs_webview = (entry->source_rules & SOURCE_SEARCH_WEBVIEW) != 0;
         snprintf(ui->source, sizeof(ui->source), "%s", entry->source);
         snprintf(ui->source_name, sizeof(ui->source_name), "%s", entry->name);
+        ui->selected_rules = entry->source_rules;
         show(ui, SEARCH);
         if (needs_webview) ui->notice = "此书源声明搜书需要 WebView";
     } else if (ui->view == RESULTS) {
@@ -2102,6 +2113,8 @@ static void search_summary(library *ui, const char *json, size_t size, size_t ad
     if (ui->pending == FIND && ui->search_end && !ui->search_retry && ui->rows.count &&
         !truncated && ui->rows.count < LIST_LIMIT)
         snprintf(headline, sizeof(headline), "%zu 条结果 · 已到底", ui->rows.count);
+    if (ui->search_personal && successful)
+        snprintf(headline, sizeof(headline), "个人书架 · %zu 本", ui->rows.count);
     if (verification) snprintf(failures, sizeof(failures), " · %ld 源需验证码", verification);
     else if (check_failed) snprintf(failures, sizeof(failures), " · %ld 源登录检查失败", check_failed);
     else if (webview && script_timeout) snprintf(failures, sizeof(failures), "%s", " · 需 WebView / 脚本超时");
@@ -2116,6 +2129,26 @@ static void search_summary(library *ui, const char *json, size_t size, size_t ad
     if (unfinished) snprintf(pending, sizeof(pending), " · %ld 源未完成", unfinished);
     snprintf(ui->results_notice, sizeof(ui->results_notice), "%s%s%s%s%s%s", headline, login, limited, failures, pending,
              truncated ? " · 仅显示部分结果" : "");
+    if (ui->search_personal && !successful) {
+        long missing = 0, delegation = 0;
+        (void)kl_core_json_int(json, size, "result.shelfMissing", &missing);
+        (void)kl_core_json_int(json, size, "result.shelfDelegation", &delegation);
+        ui->shelf_issue = delegation ? PERSONAL_DELEGATION : login_required ? PERSONAL_LOGIN :
+                          missing ? PERSONAL_MISSING : PERSONAL_OK;
+        const char *reason = delegation ? "书源要求转交登录凭据，无法读取个人书架" :
+                             login_required ? "请先在本机登录书源" :
+                             missing ? "未找到个人书架，请检查站点登录和书源设置" : NULL;
+        if (reason) {
+            snprintf(ui->results_notice, sizeof(ui->results_notice), "%s", reason);
+            // Losing access on page N must also hide earlier private pages.
+            free_list(&ui->rows);
+            ui->rows.view = RESULTS;
+            ui->page = ui->search_page_start = 0;
+            ui->search_requested = ui->search_page = ui->search_page_has_new = 0;
+            ui->search_retry = 0;
+            ui->search_end = 1;
+        }
+    }
     ui->notice = ui->results_notice;
     printf("search_sources total=%ld successful=%ld failed=%ld unfinished=%ld truncated=%d login_required=%ld rate_limited=%ld\n",
            total, successful, failed, unfinished, truncated, login_required, rate_limited);
@@ -2949,6 +2982,7 @@ static int receipt(library *ui) {
                 while (i < rows.count &&
                        (strcmp(rows.items[i].source, ui->source) || !rows.items[i].enabled)) i++;
                 if (i == rows.count) ui->source[0] = ui->source_name[0] = 0;
+                else ui->selected_rules = rows.items[i].source_rules;
             }
             if (op == GET_SOURCES && ui->import_notice[0]) ui->notice = ui->import_notice;
         }
@@ -3114,6 +3148,16 @@ static geometry layout(const kl_core_eink *display) {
 static int can_search_more(const library *ui) {
     return ui->view == RESULTS && ui->pending == IDLE && !ui->search_remaining &&
            !ui->search_end && ui->search_page < INT_MAX;
+}
+
+static int personal_message(const library *ui) {
+    return ui->view == RESULTS && ui->search_personal && !ui->rows.count &&
+           ui->pending == IDLE && ui->shelf_issue != PERSONAL_OK;
+}
+
+static int personal_login_action(const library *ui) {
+    return personal_message(ui) && ui->shelf_issue != PERSONAL_DELEGATION &&
+           (ui->selected_rules & (SOURCE_LOGIN | SOURCE_WEB_LOGIN));
 }
 
 static int can_retry_batch(const library *ui) {
@@ -4504,6 +4548,7 @@ static int draw_book_actions(painter *p, geometry g, const library *ui) {
 }
 
 static void book_subtitle(char *note, size_t size, const char *source, const char *author) {
+    source = kl_source_caption(source, "");
     snprintf(note, size, "%s%s%s", source, *source && *author ? " · " : "", author);
 }
 
@@ -4547,9 +4592,10 @@ static int draw_library_tabs(painter *p, geometry g, screen view, int settings) 
     return 0;
 }
 
-typedef struct { kl_core_ui_box query, scope, reset, manage, test, link; } search_geometry;
+typedef struct { kl_core_ui_box query, scope, reset, manage, test, link, personal; } search_geometry;
 
-static search_geometry arrange_search(geometry g, int scoped) {
+static search_geometry arrange_search(geometry g, const library *ui) {
+    int scoped = ui->source[0] != '\0';
     int margin = kl_core_ui_unit(g.width, 48), gap = kl_core_ui_unit(g.width, 14);
     int height = kl_core_ui_unit(g.width, 64);
     if (height > g.row) height = g.row;
@@ -4557,12 +4603,14 @@ static search_geometry arrange_search(geometry g, int scoped) {
     int link_width = kl_core_ui_unit(g.width, 166);
     int reset_width = scoped ? kl_core_ui_unit(g.width, 132) : 0;
     int test_width = scoped ? kl_core_ui_unit(g.width, 152) : 0;
+    int personal_width = scoped && (ui->selected_rules & SOURCE_PERSONAL_SHELF) ? manage_width : 0;
     int right = g.width - margin, manage_x = right - manage_width;
     int link_x = manage_x - gap - link_width;
     int reset_x = link_x - gap - reset_width, y = g.top + height + gap;
     int test_x = reset_x - gap - test_width;
     return (search_geometry){
-        .query = {margin, g.top, right - margin, height},
+        .query = {margin, g.top, right - margin - (personal_width ? personal_width + gap : 0), height},
+        .personal = {right - personal_width, g.top, personal_width, height},
         .scope = {margin, y, (scoped ? test_x : link_x) - margin - gap, height},
         .reset = {reset_x, y, reset_width, height},
         .manage = {manage_x, y, manage_width, height},
@@ -4572,7 +4620,7 @@ static search_geometry arrange_search(geometry g, int scoped) {
 }
 
 static int draw_source_test(painter *p, geometry g, search_geometry search, const library *ui) {
-    int x = search.query.x, width = search.query.w;
+    int x = search.query.x, width = g.width - 2 * x;
     int gap = kl_core_ui_unit(g.width, 22), top = search.scope.y + search.scope.h + gap;
     int row = kl_core_ui_unit(g.width, 60), inset = kl_core_ui_unit(g.width, 22);
     int stages = sizeof(source_rule_fields) / sizeof(*source_rule_fields);
@@ -5413,7 +5461,7 @@ static shelf_search_geometry arrange_shelf_search(geometry g) {
 }
 
 static int draw_search_edit(int update, const library *ui, kl_core_eink *display, painter *p, geometry g) {
-    search_geometry search = arrange_search(g, ui->source[0] != '\0');
+    search_geometry search = arrange_search(g, ui);
     kl_core_ui_box field = ui->shelf_search ? arrange_shelf_search(g).query : search.query;
     const kl_core_text_input *entry = ui->shelf_search ? &ui->shelf_entry : &ui->entry;
     if (ui->group_panel == GROUP_EDITOR) {
@@ -6293,7 +6341,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         outline(&p, g.retry, g.retry.h / 2, 175);
     }
     if (kl_core_font_size(font, kl_core_ui_text_size(g.width, 30)) ||
-        (ui->view != SHELF && label(&p, status, ui->notice, 0, 70)) ||
+        (ui->view != SHELF && label(&p, status, personal_message(ui) ? "个人书架" : ui->notice, 0, 70)) ||
         (can_retry_batch(ui) && label(&p, g.retry, ui->search_remaining ? "搜索剩余书源" :
             ui->search_resume[0] ? "重试失败书源" : "重试本批", 1, 32))) return -1;
     if (ui->view == SHELF) {
@@ -6310,13 +6358,15 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             ui->shelf_panel == SHELF_PANEL_CLOSED && ui->group_panel == GROUP_CLOSED &&
             !ui->managed_book && !ui->catalog.visible && !ui->sync_book && !ui->sync_message[0];
     } else if (ui->view == SEARCH) {
-        search_geometry search = arrange_search(g, ui->source[0] != '\0');
+        search_geometry search = arrange_search(g, ui);
         int radius = kl_core_ui_unit(g.width, 12);
         rounded(&p, search.manage, radius, 234);
         rounded(&p, search.link, radius, 234);
         if (search.test.w) rounded(&p, search.test, radius, 234);
+        if (search.personal.w) rounded(&p, search.personal, radius, 234);
         if (draw_search_field(&p, search.query, ui->entry.text, "输入书名") ||
-            kl_ellipsized_label(&p, search.scope, ui->source_name[0] ? ui->source_name : "全部启用书源", 0, 68) ||
+            (search.personal.w && label(&p, search.personal, "个人书架", 1, 26)) ||
+            kl_ellipsized_label(&p, search.scope, ui->source_name[0] ? kl_source_caption(ui->source_name, "未命名书源") : "全部启用书源", 0, 68) ||
             (search.reset.w && label(&p, search.reset, "搜全部", 1, 26)) ||
             (search.test.w && label(&p, search.test, ui->pending == TEST_SOURCE ? "取消测试" : "测试书源", 1, 26)) ||
             label(&p, search.link, "书籍链接", 1, 26) ||
@@ -6339,6 +6389,21 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         }
     } else {
         int start = g.top;
+        if (personal_message(ui)) {
+            kl_core_ui_box line = {margin, start + 2 * g.row, g.width - 2 * margin, g.row};
+            if (kl_ellipsized_label(&p, line, kl_source_caption(ui->source_name, "个人书架"), 1, 0))
+                return -1;
+            line.y += g.row;
+            const char *reason = ui->shelf_issue == PERSONAL_DELEGATION ? "此书架需要将登录凭据交给第三方。" :
+                                 ui->shelf_issue == PERSONAL_LOGIN ? "请先在 Kindle 上登录此书源。" :
+                                 "当前账号的发现页没有可用的个人书架。";
+            const char *hint = ui->shelf_issue == PERSONAL_DELEGATION ? "凭据已留在本机，你仍可返回搜书。" :
+                               ui->shelf_issue == PERSONAL_LOGIN ? "手机上的网页登录仅在手机上生效。" :
+                               "请检查站点登录和书源设置。";
+            if (label(&p, line, reason, 1, 0)) return -1;
+            line.y += g.row;
+            if (label(&p, line, hint, 1, 0)) return -1;
+        }
         if (ui->view == SOURCES) {
             if (draw_source_toolbar(&p, g, ui, margin)) return -1;
             start += g.row;
@@ -6354,6 +6419,14 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             book_subtitle(subtitle, sizeof(subtitle), entry->source_name, entry->author);
             kl_core_ui_box subline = {margin, y + g.row / 2, body - 2 * margin, g.row / 2};
             kl_core_ui_box name = {margin, y, subline.w, g.row / 2};
+            if (ui->view == SOURCES && ui->source_mode == SOURCE_BROWSE && entry->login_label) {
+                int side = g.width/5;
+                kl_core_ui_box login = {body-side, y+g.row/4, side-margin/3, g.row/2};
+                name.w -= side;
+                subline.w -= side;
+                rounded(&p, login, login.h/2, 231);
+                if (label(&p, login, entry->login_label, 1, 0)) return -1;
+            }
             if (ui->view == SOURCES && (entry->source_rules & (SOURCE_PARAGRAPH | SOURCE_CHAPTER))) {
                 unsigned normal = kl_core_font_current_size(p.font);
                 int gap = kl_core_ui_unit(g.width, 10), width = kl_core_ui_unit(g.width, 84);
@@ -6367,7 +6440,8 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
                 }
                 if (kl_core_font_size(p.font, normal)) return -1;
             }
-            if (kl_ellipsized_label(&p, name, entry->name, 0, 0)) return -1;
+            const char *title = ui->view == SOURCES ? kl_source_caption(entry->name,"未命名书源") : entry->name;
+            if (kl_ellipsized_label(&p, name, title, 0, 0)) return -1;
             if (ui->view == SOURCES) {
                 snprintf(subtitle,sizeof(subtitle),"%s%s%s · %s",entry->check ? entry->check : "",
                          entry->check ? " · " : "",entry->source_name,entry->author);
@@ -6397,11 +6471,14 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             fill(&p, (kl_core_ui_box){margin, y + g.row - 1, g.width - 2 * margin, 1}, 195);
         }
         if (ui->page && label(&p, g.previous, "上一页", 1, 0)) return -1;
-        const char *next = (ui->page + 1) * visible < ui->rows.count ? "下一页" : can_search_more(ui) ?
-                           (ui->search_retry > ui->search_page && !ui->search_preview ? "重试搜索" : "继续搜索") : NULL;
+        int retry = ui->search_retry > ui->search_page && !ui->search_preview;
+        const char *more = ui->search_personal ? (retry ? "重新加载" : "加载更多") :
+                                               (retry ? "重试搜索" : "继续搜索");
+        const char *next = personal_login_action(ui) ? "书源登录" :
+                           (ui->page + 1) * visible < ui->rows.count ? "下一页" : can_search_more(ui) ? more : NULL;
         if (next && label(&p, g.next, next, 1, 0)) return -1;
         if (ui->view == RESULTS) {
-            const char *back = ui->pending != FIND ? "返回搜书" : ui->search_preview ? "停止搜索" :
+            const char *back = ui->pending != FIND ? "返回搜书" : ui->search_personal ? "取消加载" : ui->search_preview ? "停止搜索" :
                                ui->search_page || ui->search_remaining ? "取消加载" : "取消搜索";
             if (label(&p, g.back, back, 1, 0)) return -1;
         }
@@ -7482,13 +7559,17 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
     if (y < g.header) {
         open_tab(ui, tab_at(g, x));
     } else if (ui->view == SEARCH) {
-        search_geometry search = arrange_search(g, ui->source[0] != '\0');
+        search_geometry search = arrange_search(g, ui);
         kl_core_text_keyboard_action action = kl_core_text_keyboard_hit(&ui->entry, g.width, g.height, x, y);
         if (ui->keyboard && action.kind != KL_CORE_TEXT_KEYBOARD_NONE) key(ui, action);
         else if (hit(search.manage, x, y)) show(ui, SOURCES);
         else if (hit(search.link, x, y)) open_link_import(ui);
         else if (hit(search.test, x, y)) test_source(ui);
-        else if (hit(search.reset, x, y)) {
+        else if (hit(search.personal, x, y)) {
+            show(ui, RESULTS);
+            ui->search_personal = 1;
+            search_page(ui, 1);
+        } else if (hit(search.reset, x, y)) {
             if (ui->pending == TEST_SOURCE) cancel(ui);
             ui->source[0] = ui->source_name[0] = 0;
             ui->source_test.visible = 0;
@@ -7496,6 +7577,9 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
         } else if (ui->pending != TEST_SOURCE && hit(search.query, x, y)) ui->keyboard = 1;
     } else if (ui->view != SHELF && hit(g.back, x, y)) {
         back(ui);
+    } else if (personal_login_action(ui) && hit(g.next, x, y)) {
+        ui->login = kl_login_open(ui->program, ui->state, ui->source, ui->source_name);
+        if (!ui->login) { ui->shelf_issue = PERSONAL_OK; ui->notice = "无法打开书源登录"; }
     } else if (can_retry_batch(ui) && hit(g.retry, x, y)) {
         if (ui->view == SWITCH_SOURCES) find_switch_sources(ui);
         else search_page(ui, ui->search_retry);
@@ -7650,6 +7734,10 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                         ui->tools.page = SOURCE_FIELDS;
                         ui->tools.offset = 0;
                         ui->notice = NULL;
+                    } else if (ui->view == SOURCES && entry->login_label &&
+                               x >= 3*g.width/4 - g.width/5 && x < 3*g.width/4) {
+                        ui->login = kl_login_open(ui->program,ui->state,entry->source,entry->name);
+                        if (!ui->login) ui->notice = "无法打开书源登录";
                     } else open_row(ui, entry, x >= 3 * g.width / 4);
                 }
             }
@@ -7677,10 +7765,24 @@ static int draw_launch_cover(kl_core_eink *display, kl_core_font *font) {
     int title_h = kl_core_ui_unit(p.w, 79);
     int title_y = y + size + kl_core_ui_unit(p.w, 13);
     return kl_core_font_size(font, kl_core_ui_text_size(p.w, 56)) ||
-           label(&p, (kl_core_ui_box){0, title_y, p.w, title_h}, "开源阅读", 1, 23) ||
+           label(&p, (kl_core_ui_box){0, title_y, p.w, title_h}, "开源阅读plus", 1, 23) ||
            kl_core_font_size(font, kl_core_ui_text_size(p.w, 29)) ||
            label(&p, (kl_core_ui_box){0, title_y + title_h, p.w, kl_core_ui_unit(p.w, 48)}, "正在打开书架", 1, 83) ||
            kl_core_eink_present(display, KL_CORE_EINK_UI, 0);
+}
+
+static void finish_library_login(library *ui, int action) {
+    int refresh = personal_login_action(ui) && (action == KL_LOGIN_SUCCESS ||
+                  (action == KL_LOGIN_CANCEL && kl_login_site_confirmed(ui->login)));
+    kl_login_close(&ui->login);
+    if (refresh) {
+        search_page(ui, 1);
+    } else if (action == KL_LOGIN_SUCCESS || action == KL_LOGIN_LOGOUT) {
+        size_t page = ui->page;
+        show(ui, SOURCES);
+        ui->page = page;
+        ui->notice = action == KL_LOGIN_SUCCESS ? "已登录" : "已退出登录";
+    }
 }
 
 int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font_path, const char *menu_font,
@@ -7754,6 +7856,10 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             ui.search_edit = KL_KEYBOARD_STRIP;
             redraw = 1;
         }
+        if (ui.login && !power->sleeping) {
+            if (kl_login_paint(ui.login, display, font)) { result = -1; break; }
+            redraw = 0;
+        }
         if (!power->sleeping && redraw && (!cover_visible || ui.pending == IDLE)) {
             cover_visible = 0;
             int overlay = ui.tools.page ? 9 : ui.link.preview ? 8 : ui.importing == IMPORT_LINK ? 7 : ui.batch.stage != BATCH_CLOSED ? 6 :
@@ -7780,6 +7886,11 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         int timeout = power->sleeping ? (ui.closing_upload && ui.uploader.pid ? 1000 : 5000) :
                       (!touched && ui.controls.dirty) ? 1 : (work || (ui.controls.job && !touched)) ? 80 : 1000;
         int worker_fd = !touched && ui.worker.pid ? ui.worker.output : -1;
+        if (ui.login) {
+            timeout = kl_login_wait(ui.login);
+            int reading_fd = kl_login_reading_fd(ui.login);
+            if (reading_fd >= 0) worker_fd = reading_fd;
+        }
         int received = kl_power_wait(power, input, &event, pending_strip ? 0 : timeout, 0, worker_fd);
         if (*stop || kl_cover_closed(cover)) break;
         int power_event = kl_power_poll(power, received, &event);
@@ -7788,6 +7899,8 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         if (pending_strip && !received) continue;
         if (power_event == 3) break;
         if (power_event == 1) {
+            const int login_visible = ui.login != NULL;
+            kl_login_close(&ui.login);
             if (ui.controls.open) ui.shelf_visible = 0;
             kl_shelf_controls_suspend(&ui.controls);
             touched = cover_visible = 0;
@@ -7821,7 +7934,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                 ui.intro_id[0] = '\0';
             }
             if (kl_power_wallpaper(power, display, font, ui.shelf_cache->recent_cover,
-                                   ui.shelf_visible ? KL_SLEEP_SHELF : KL_SLEEP_PLAIN)) { result = -1; break; }
+                                   !login_visible && ui.shelf_visible ? KL_SLEEP_SHELF : KL_SLEEP_PLAIN)) { result = -1; break; }
         }
         if (power->sleeping) {
             (void)poll_upload(&ui);
@@ -7838,6 +7951,15 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         if (received < 0) {
             if (!input->sync_lost || kl_core_input_recover(input)) { result = -1; break; }
             touched = 0;
+        }
+        if (ui.login) {
+            touched = 0;
+            int action = kl_login_event(ui.login,display->xres,display->yres,received>0?&event:NULL);
+            if (action != KL_LOGIN_WAIT) {
+                finish_library_login(&ui, action);
+                redraw = scene = 1;
+            }
+            continue;
         }
         redraw = 0;
         if (!touched) kl_shelf_controls_poll(&ui.controls);
@@ -7997,6 +8119,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         }
         if (!touched && kl_comments_poll(&ui.comments)) redraw = 1;
     }
+    kl_login_close(&ui.login);
     kl_shelf_controls_suspend(&ui.controls);
     end_upload(&ui);
     for (unsigned attempt = 0; ui.uploader.pid && attempt < 25; attempt++) {

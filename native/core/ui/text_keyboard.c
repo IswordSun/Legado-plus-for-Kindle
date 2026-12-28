@@ -14,6 +14,10 @@ static int chinese(const kl_core_text_input *input, unsigned options) {
     return !(options & KL_CORE_TEXT_KEYBOARD_DAV) && input->language == KL_CORE_TEXT_PINYIN;
 }
 
+static int private_input(unsigned options) {
+    return (options & (KL_CORE_TEXT_KEYBOARD_PRIVATE_ASCII | KL_CORE_TEXT_KEYBOARD_PASSWORD)) != 0;
+}
+
 /* Keep every row aligned to the same edges, including the last few pixels
    left over on narrow screens. Boxes describe touch areas, not keycaps. */
 static kl_core_ui_box cell(kl_core_ui_box row, int start, int span, int total) {
@@ -29,6 +33,7 @@ int kl_core_text_keyboard_geometry_with_options(const kl_core_text_input *input,
         (h < 800 && kl_core_ui_viewport_supported(w,h + kl_core_ui_unit(w,64)));
     if (!input || !g || !supported ||
         input->mode < KL_CORE_TEXT_PINYIN || input->mode > KL_CORE_TEXT_SYMBOL) return -1;
+    if (private_input(options) && (input->language != KL_CORE_TEXT_ENGLISH || input->composition[0])) return -1;
     memset(g, 0, sizeof(*g));
     int s = w < h ? w : h;
     int margin = kl_core_ui_unit(s, 8), pad = kl_core_ui_unit(s, 12);
@@ -38,7 +43,7 @@ int kl_core_text_keyboard_geometry_with_options(const kl_core_text_input *input,
     int y = h - total, action = kl_core_ui_unit(s, 128);
     g->panel = (kl_core_ui_box){0, y, w, total};
     g->composition = (kl_core_ui_box){2*pad, y, w - 4*pad - 2*action, compose};
-    g->paste = (kl_core_ui_box){w - pad - 2*action, y, action, compose};
+    if (!private_input(options)) g->paste = (kl_core_ui_box){w - pad - 2*action, y, action, compose};
     g->hide = (kl_core_ui_box){w - pad - action, y, action, compose};
 
     int dav = (options & KL_CORE_TEXT_KEYBOARD_DAV) != 0;
@@ -92,7 +97,7 @@ int kl_core_text_keyboard_geometry_with_options(const kl_core_text_input *input,
             g->characters[k] = cp;
         }
     }
-    int language = input->mode == KL_CORE_TEXT_PINYIN ? KL_CORE_TEXT_ENGLISH :
+    int language = private_input(options) || input->mode == KL_CORE_TEXT_PINYIN ? KL_CORE_TEXT_ENGLISH :
                    input->mode == KL_CORE_TEXT_ENGLISH ? KL_CORE_TEXT_PINYIN : input->language;
     g->modes[KL_CORE_TEXT_NUMBER] = cell(row, 0, 11, 100);
     g->modes[KL_CORE_TEXT_SYMBOL] = cell(row, 11, 11, 100);
@@ -111,6 +116,7 @@ kl_core_text_keyboard_action kl_core_text_keyboard_hit_with_options(const kl_cor
     if (x < 0 || y < 0 || x >= w || y >= h ||
         kl_core_text_keyboard_geometry_with_options(input,w,h,options,&g)) return none;
     if (inside(g.hide,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_HIDE,0};
+    int manual = (options & KL_CORE_TEXT_KEYBOARD_PRIVATE_ASCII) != 0;
     if (inside(g.paste,x,y) && kl_core_clipboard_available())
         return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_PASTE,0};
     if (inside(g.modifier,x,y)) {
@@ -122,10 +128,11 @@ kl_core_text_keyboard_action kl_core_text_keyboard_hit_with_options(const kl_cor
         if (inside(g.keys[i],x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,g.characters[i]};
     for (size_t i=0; i<4; ++i)
         if (inside(g.modes[i],x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_MODE,i};
-    if (inside(g.comma,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,chinese(input,options)?0xff0c:','};
+    if (inside(g.comma,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,manual?'_':chinese(input,options)?0xff0c:','};
     if (inside(g.period,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,chinese(input,options)?0x3002:'.'};
     if (inside(g.backspace,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_BACKSPACE,0};
-    if (inside(g.space,x,y)) return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SPACE,0};
+    if (inside(g.space,x,y)) return manual ? (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_KEY,'='} :
+                                            (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SPACE,0};
     if (inside(g.submit,x,y)) {
         if (options & KL_CORE_TEXT_KEYBOARD_SUBMIT_DISABLED) return none;
         return (kl_core_text_keyboard_action){KL_CORE_TEXT_KEYBOARD_SUBMIT,0};
@@ -226,7 +233,8 @@ static int render_strip(const kl_core_text_input *input, painter *p, const kl_co
         text += start;
     }
     if (label(p,g->composition,text,0,input->composition[0]?0:85) ||
-        (kl_core_clipboard_available() && label(p,g->paste,"粘贴",1,0)) ||
+        (g->paste.w && kl_core_clipboard_available() &&
+         label(p,g->paste,"粘贴",1,0)) ||
         label(p,g->hide,dav?"取消":"收起",1,0)) return -1;
     fill(p,(kl_core_ui_box){g->hide.x,strip.y+header/4,1,header/2},171);
     if (g->shortcuts) {
@@ -288,11 +296,12 @@ static int render_keyboard(const kl_core_text_input *input,kl_core_font *font,ui
     if (button(&p,g.backspace,s,NULL,189)) return -1;
     backspace(&p,g.backspace,s);
     int cn = chinese(input,options);
-    return button(&p,g.space,s,"空格",255) ||
+    int manual = (options & KL_CORE_TEXT_KEYBOARD_PRIVATE_ASCII) != 0;
+    return button(&p,g.space,s,manual?"=":"空格",255) ||
            button(&p,g.submit,s,submit_label && *submit_label ? submit_label:"完成",
                   options & KL_CORE_TEXT_KEYBOARD_SUBMIT_DISABLED ? 189 : 24) ||
            kl_core_font_size(font,kl_core_ui_text_size(s,44)) ||
-           button(&p,g.comma,s,cn?"，":",",255) ||
+           button(&p,g.comma,s,manual?"_":cn?"，":",",255) ||
            button(&p,g.period,s,cn?"。":".",255) ? -1:0;
 }
 int kl_core_text_keyboard_render_with_options(const kl_core_text_input *input,kl_core_font *font,uint8_t *canvas,int w,int h,int stride,const char *submit_label,unsigned options){

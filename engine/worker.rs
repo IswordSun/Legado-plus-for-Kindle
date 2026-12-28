@@ -26,6 +26,8 @@ mod covers;
 mod reviews;
 #[path = "kindle_source_reviews.rs"]
 mod source_reviews;
+#[path = "kindle_source_progress.rs"]
+mod source_progress;
 #[path = "kindle_local_books.rs"]
 mod local_books;
 #[path = "kindle_epub.rs"]
@@ -158,6 +160,8 @@ enum Request {
     ImportSourcesUrl { url: String, #[serde(default)] subscribe: bool },
     SourceView { filter: Option<String> },
     SetSourceGroup { sources: Vec<String>, group: String },
+    SourceLogin { source: String, action: String, index: Option<usize>, revision: Option<String>,
+                  layout: Option<String>, form: Option<Value> },
     SourceEdit { source: String, revision: Option<String>, field: Option<String>, value: Option<Value> },
     UpdateSettings { hours: Option<u64>, remove: Option<String> },
     UpdateTick { subscription: Option<String> },
@@ -166,11 +170,14 @@ enum Request {
     Dictionary { action: String, id: Option<String> },
     ImportLocalBooks { inbox: PathBuf },
     UploadBooks { address: Ipv4Addr, netmask: Option<Ipv4Addr> },
+    AuthorizeBrowser { address: Ipv4Addr, netmask: Ipv4Addr, mode: String, url: String, qr: Option<String> },
+    PhoneInput { address: Ipv4Addr, netmask: Ipv4Addr, source: String, revision: String },
     FixedPage { url: String, index: usize, view: fixed_pages::Viewport, #[serde(default)] raw: bool },
     Sources,
     SetSource { source: String, enabled: bool },
     DeleteSources { sources: Vec<String> },
     Search { source: String, key: String, page: i32 },
+    PersonalShelf { source: String, page: i32 },
     TestSource { source: String, key: String },
     SearchSources {
         source: Option<String>, key: String, page: i32,
@@ -339,7 +346,7 @@ impl BookBinding {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ShelfBook {
     #[serde(default)]
@@ -350,6 +357,10 @@ struct ShelfBook {
     author: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     previous_bindings: Vec<BookBinding>,
+    // Persist the explicit choice with the binding in the same shelf commit.
+    // If an edition was removed, the displayed fallback is not a new choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edition_choice: Option<(u64, String)>,
     #[serde(default, skip_serializing_if = "is_unopened")]
     last_opened: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +525,7 @@ fn update_shelf_locked(state: &Path, update: ShelfUpdate) -> Result<Value, Box<d
             } else {
                 book.id = book.binding.id()?;
                 book.previous_bindings.clear();
+                book.edition_choice = None;
                 book.last_opened = 0;
                 book
             }
@@ -559,6 +571,7 @@ fn update_shelf_locked(state: &Path, update: ShelfUpdate) -> Result<Value, Box<d
                 return Err("the target already belongs to a different shelf book".into());
             }
             let mut book = books.remove(index);
+            sync::choose_edition(&mut book, &target)?;
             book.previous_bindings.retain(|binding| !binding.same_book(&target));
             book.previous_bindings.push(std::mem::replace(&mut book.binding, target));
             bookmark = new_bookmark;
@@ -932,6 +945,7 @@ async fn test_source(core: &ReaderCore, source: &str, key: &str) -> Result<Value
 
 #[derive(Default)]
 struct SearchBatch<'a> {
+    personal: bool,
     offset: usize,
     preview: bool,
     resume: Option<&'a str>,
@@ -942,7 +956,7 @@ struct SearchBatch<'a> {
 const MAX_RESUME_SOURCES: usize = 16384;
 const SEARCH_PENDING: u8 = b'p';
 const SEARCH_DELIVERED: u8 = b's';
-const SEARCH_ERRORS: [(&str, &str); 8] = [
+const SEARCH_ERRORS: [(&str, &str); 10] = [
     ("WEBVIEW_REQUIRED", "webViewRequired"),
     ("SCRIPT_TIMEOUT", "jsTimedOut"),
     ("SOURCE_LOGIN_REQUIRED", "loginRequired"),
@@ -951,6 +965,8 @@ const SEARCH_ERRORS: [(&str, &str); 8] = [
     ("SOURCE_PAGE_TOO_LARGE", "oversizedResponses"),
     ("SOURCE_PAGE_INCOMPLETE", "incompleteResponses"),
     ("RATE_LIMITED", "rateLimited"),
+    ("SHELF_MISSING", "shelfMissing"),
+    ("SHELF_DELEGATION", "shelfDelegation"),
 ];
 
 fn search_cursor(context: &sha2::Sha256, states: &[u8]) -> String {
@@ -981,7 +997,7 @@ async fn search_hits(
 )
     -> Result<Value, Box<dyn Error>>
 {
-    if key.trim().is_empty() || page < 1 {
+    if (batch.personal && source.is_none()) || (!batch.personal && key.trim().is_empty()) || page < 1 {
         return Err("search requires a keyword and a positive page".into());
     }
     let source = source.map(json_source_name).transpose()?;
@@ -1017,7 +1033,13 @@ async fn search_hits(
     let pending = sources.into_iter().skip(start).enumerate().zip(states.clone())
         .filter_map(|(job, state)| (state == SEARCH_PENDING).then_some(job));
     let mut jobs = stream::iter(pending).map(|(index, item)| async move {
-        let result = timeout(per_source, core.search(&item.file_name, key, page, None)).await;
+        let result = timeout(per_source, async {
+            if batch.personal {
+                core.kindle_personal_shelf(&item.file_name, page).await
+            } else {
+                core.search(&item.file_name, key, page, None).await
+            }
+        }).await;
         (index, item, result)
     }).buffer_unordered(SEARCH_CONCURRENCY);
 
@@ -1988,11 +2010,27 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
         Request::ImportLocalBooks { inbox } => local_books::import_inbox(state, &inbox),
         Request::FixedPage { url, index, view, raw } => fixed_pages::render(state, &url, index, view, raw),
         Request::UploadBooks { address, netmask } => upload::serve(state, address, netmask).await,
+        Request::AuthorizeBrowser { .. } | Request::PhoneInput { .. } => unreachable!("handled before database initialization"),
         Request::Import { sources } => import_sources(core, state, sources).await,
         Request::ImportSourcesFile { inbox } => import_sources(core, state, read_source_import(&inbox)?).await,
         Request::ImportSourcesUrl { url, subscribe } => source_tools::import_link(core, state, &url, subscribe).await,
         Request::SourceView { filter } => source_tools::view(core, filter).await,
         Request::SetSourceGroup { sources, group } => source_tools::assign(core, state, sources, group).await,
+        Request::SourceLogin { source, action, index, revision, layout, form } => {
+            // A synced edit must not replace the approved script while it is running.
+            let guard = open_state_lock(state, "kindle-sources.lock")?;
+            guard.try_lock_shared()?;
+            let text = core.read_source(json_source_name(&source)?, None).await?;
+            let hash = sync::digest(text.as_bytes());
+            if action == "submit" && revision.as_deref() != Some(hash.as_str()) {
+                return Err("login form changed".into());
+            }
+            let spec = serde_json::from_str(&text).map_err(|_| "invalid source")?;
+            let mut result = reader_core::parser::js::source_login::run(&spec, state, &action, index,
+                &form.unwrap_or(Value::Null), layout.as_deref(), &hash).map_err(|_| "source login failed")?;
+            result["revision"] = json!(hash);
+            Ok(result)
+        }
         Request::SourceEdit { source, revision, field, value } =>
             source_tools::edit(core, state, &source, revision, field, value).await,
         Request::UpdateSettings { hours, remove } => source_tools::settings(state, hours, remove),
@@ -2047,8 +2085,14 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             }
             Ok(serde_json::to_value(core.search(source, &key, page, None).await?)?)
         }
+        Request::PersonalShelf { source, page } => {
+            let guard = open_state_lock(state, "kindle-sources.lock")?;
+            guard.try_lock_shared()?;
+            let batch = SearchBatch { personal: true, ..Default::default() };
+            search_hits(core, Some(&source), "", page, None, batch).await
+        }
         Request::SearchSources { source, key, page, source_offset, source_resume, preview } => {
-            let batch = SearchBatch { offset: source_offset, preview, resume: source_resume.as_deref() };
+            let batch = SearchBatch { offset: source_offset, preview, resume: source_resume.as_deref(), personal: false };
             search_hits(core, source.as_deref(), &key, page, None, batch).await
         }
         Request::TestSource { source, key } => test_source(core, &source, &key).await,
@@ -2092,8 +2136,17 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
                 };
                 if let Some(window) = offline_window {
                     offline_catalog(core, state, source, scope.book_url, &url, &chapters, window).await?
-                } else if let Some(book) = target.filter(|_| include_updates) {
-                    shelf_catalog::reader_rows(state, &book, chapters)?
+                } else if include_updates {
+                    let mut rows = match target {
+                        Some(book) => shelf_catalog::reader_rows(state, &book, chapters)?,
+                        None => serde_json::to_value(chapters)?,
+                    };
+                    if !refresh {
+                        if let Some(progress) = source_reviews::load(core, source).await.and_then(|s| s.progress()) {
+                            progress.resume(book_url.as_deref(), &mut rows).await;
+                        }
+                    }
+                    rows
                 } else {
                     serde_json::to_value(chapters)?
                 }
@@ -2129,6 +2182,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             if offline_open && (cache_only || cached_read || refresh) {
                 return Err("conflicting offline chapter modes".into());
             }
+            let mut progress = None;
             let (mut result, title_image, mut images, image_edits) = if source == local_books::SOURCE {
                 (local_books::content(state, &url)?, None, Vec::new(), Vec::new())
             } else {
@@ -2151,10 +2205,15 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
                 };
                 if chapter.body.trim().is_empty() { return Err("empty chapter content".into()); }
                 let mut result = json!({"body": chapter.body});
-                if !cache_only && reviews::ChapterLink::parse(&url).is_err() {
-                    if let Some(source) = source_reviews::load(core, name).await {
-                        let flags = source.flags();
-                        if flags != 0 { result["reviewFlags"] = json!(flags); }
+                if !cache_only {
+                    if let Some(rule) = source_reviews::load(core, name).await {
+                        if reviews::ChapterLink::parse(&url).is_err() {
+                            let flags = rule.flags();
+                            if flags != 0 { result["reviewFlags"] = json!(flags); }
+                        }
+                        if mark_read && !refresh && !offline_open && !cached_read {
+                            progress = rule.progress();
+                        }
                     }
                 }
                 if let Some(notes) = chapter.footnotes { result["footnotes"] = notes; }
@@ -2207,6 +2266,9 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             // Pagination and search are passive even if a caller sets mark_read.
             if cached_read {
                 return Ok(result);
+            }
+            if let Some(progress) = progress {
+                progress.record(book_url.as_deref(), &url).await;
             }
             if (mark_read || offline_open) && source != local_books::SOURCE {
                 if let Some(book_url) = book_url.as_deref().filter(|url| !url.is_empty()) {
@@ -2329,7 +2391,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             update_shelf(state, ShelfUpdate::Switch { id, current, target, bookmark: None })
         }
         Request::SwitchSources { id, source_offset, source_resume } => {
-            let batch = SearchBatch { offset: source_offset, preview: false, resume: source_resume.as_deref() };
+            let batch = SearchBatch { offset: source_offset, preview: false, resume: source_resume.as_deref(), personal: false };
             switch_sources(core, state, &id, batch).await
         }
         Request::PrepareSwitch { id, source, url, progress } =>
@@ -2345,6 +2407,11 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
 async fn run() -> Result<Value, Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let state = PathBuf::from(args.next().ok_or("usage: kindle-worker STATE_DIR")?);
+    let option = args.next();
+    if let Some(ref option) = option {
+        if option != "--interactive" { return Err("unknown worker option".into()); }
+        reader_core::parser::js::source_login::enable_interactive();
+    }
     if !state.is_absolute() || args.next().is_some() {
         return Err("expected one absolute state directory".into());
     }
@@ -2366,6 +2433,14 @@ async fn run() -> Result<Value, Box<dyn Error>> {
         return maintenance::run(&state, &action);
     }
     guard.try_lock_shared()?;
+    // The original, interactive worker owns the login. The temporary browser
+    // page neither opens the database nor needs access to the source session.
+    if let Request::AuthorizeBrowser { address, netmask, mode, url, qr } = request {
+        return upload::authorize(&state, address, netmask, &mode, &url, qr, option.is_some()).await;
+    }
+    if let Request::PhoneInput { address, netmask, source, revision } = request {
+        return upload::phone_input(&state, address, netmask, source, revision).await;
+    }
     if let Request::AppUpdate { install } = request {
         return app_update::run(&state, install.as_deref()).await;
     }
@@ -2402,6 +2477,16 @@ fn retry_seconds(error: &ReaderCoreError) -> Option<u64> {
 }
 
 fn error_code(error: &ReaderCoreError) -> &'static str {
+    use reader_core::parser::js::source_login::ShelfIssue;
+    if let ReaderCoreError::Anyhow(source) = error {
+        if let Some(issue) = source.downcast_ref::<ShelfIssue>() {
+            return match issue {
+                ShelfIssue::Login => "SOURCE_LOGIN_REQUIRED",
+                ShelfIssue::Missing => "SHELF_MISSING",
+                ShelfIssue::Delegation => "SHELF_DELEGATION",
+            };
+        }
+    }
     if let ReaderCoreError::App(AppError::Internal(source)) = error {
         // Legacy rules call the HTTP client through anyhow before reaching ReaderCore.
         if source.is::<reqwest::Error>() || source.is::<BookScriptNetworkError>() {

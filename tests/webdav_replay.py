@@ -29,6 +29,7 @@ CLOUD_FILES = "/dav/legado/books/"
 LOCATIONS = "/dav/kindle-legado/legado/book_file_"
 COVERS = "/dav/kindle-legado/legado/shelf_covers_v1.json"
 EDITS = {f"/dav/kindle-legado/legado/{kind}_edits_v1.json" for kind in ("shelf", "source", "cover")}
+EDITS.add("/dav/kindle-legado/legado/shelf_editions_v1.json")
 THUMBNAILS = "/dav/kindle-legado/legado/cover_thumbnail_"
 ANCESTORS_MISSING = b'<D:error xmlns:D="DAV:" xmlns:S="urn:nutstore"><S:exception>AncestorsNotFound</S:exception></D:error>'
 UNRELATED_CONFLICT = b'<D:error xmlns:D="DAV:" xmlns:S="urn:nutstore"><S:exception>Conflict</S:exception></D:error>'

@@ -1,8 +1,12 @@
-# Kindle-Legado
+<img src="device/assets/launch-icon.png" width="64" alt="开源阅读plus">
 
-「开源阅读」适用于已越狱的 Kindle。你可以读本地书、追连载，也可以通过 WebDAV 在多台 Kindle 之间同步书架、阅读进度、书签和笔记。
+# Legado plus for Kindle
 
-**[下载 v0.7.2 安装包](https://github.com/IswordSun/Kindle-Legado/releases/download/v0.7.2/kindle-legado-0.7.2-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.2.md)
+「开源阅读plus」适用于已越狱的 Kindle。你可以读本地书、追连载，也可以通过 WebDAV 在多台 Kindle 之间同步书架、阅读进度、书签和笔记。
+
+**[下载 v0.7.2 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.2/kindle-legado-0.7.2-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.2.md)
+
+当前发布的 v0.7.2 仍显示原名「开源阅读」。新版沿用 `kindle-legado` 目录和现有 WebDAV 路径。
 
 - **首次安装**　请先安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
 - **从旧版升级**　v0.7.1 及更早版本需先备份，再[手动升级](release/INSTALL.md#升级与回退)一次。之后可通过「设置 → [在线升级](release/ONLINE-UPDATE.md)」获取新版本。
@@ -14,7 +18,7 @@
 - **图文阅读**　插图随正文一起排版。图书详情会显示从当前章起能连续离线读多少章，还能按需下载正文、补齐插图。
 - **快捷面板**　从书库顶部下拉或轻点状态栏，即可选择 Wi-Fi、切换蓝牙或调节亮度。可用控件随机型而异。
 
-Kindle-Legado **不内置或提供书源**。阅读本地书无需导入书源。
+Legado plus for Kindle **不内置或提供书源**。阅读本地书无需导入书源。
 
 ## 界面预览
 
@@ -41,7 +45,7 @@ Kindle-Legado **不内置或提供书源**。阅读本地书无需导入书源�
 
 ## 参考文档
 
-[全部版本](https://github.com/IswordSun/Kindle-Legado/releases) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [源码构建](release/SOURCE.md)
+[全部版本](https://github.com/IswordSun/Legado-plus-for-Kindle/releases) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [源码构建](release/SOURCE.md)
 
 ## 许可
 

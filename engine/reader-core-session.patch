@@ -11033,3 +11033,462 @@
          self.apply_source_cookie(user_ns, source, &mut spec.headers)
              .await;
          Ok(spec)
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -10,2 +10,4 @@
+ mod script_login;
++#[path = "kindle_source_login.rs"]
++pub mod source_login;
+ pub(crate) use script_login::check as eval_login_check;
+@@ -546,2 +548,5 @@
+     let mut request = request?;
++    if source_login::active() {
++        source_login::check_url(request.url())?;
++    }
+     let login = JS_SOURCE_SCOPE.with(|source| {
+@@ -549,3 +554,3 @@
+     });
+-    let client = if login.is_empty() { client } else {
++    let client = if login.is_empty() && !source_login::active() { client } else {
+         js_client(if page.is_some() { "page" } else { "javascript" }, true)
+@@ -563,3 +568,19 @@
+     }
+-    let result = send_response_blocking_pool(client, request, path, format);
++    let pending = source_login::phone::pending_site();
++    let bound = JS_SOURCE_SCOPE.with(|scope| {
++        crate::kindle_source_session::site_cookie::bind(&scope.borrow(), &mut request, pending.as_deref())
++    })?;
++    let client = if let Some(auth) = &bound { auth.client()? } else { client };
++    let result = send_response_blocking_pool(client, request, path, format).and_then(|mut reply| {
++        if let Some(auth) = &bound {
++            reply.headers.clear();
++            anyhow::ensure!(!auth.reflected(&reply.body), "invalid site response");
++        }
++        Ok(reply)
++    });
++    if source_login::active() {
++        let checked = result.as_ref().ok().filter(|r| (200..300).contains(&r.code));
++        source_login::phone::response(bound.as_ref().map(|a| a.site.as_str()), checked.is_some(),
++            checked.map_or("", |r| r.body.as_str()));
++    }
+     if let Some(limit) = result.as_ref().err()
+@@ -1266,3 +1287,3 @@
+         script_dates::install(&java_obj)?;
+-        java_obj.set("getVerificationCode", Func::new(unavailable_verification))?;
++        java_obj.set("getVerificationCode", Func::new(source_login::verification))?;
+         java_obj.set("__installBytes", Func::new(script_aes::install))?;
+@@ -1271,6 +1292,7 @@
+             "toast",
+-            Func::new(|msg: Opt<Value<'_>>| -> bool {
++            Func::new(|msg: Opt<Value<'_>>| -> Option<bool> {
++                if source_login::active() { return None; }
+                 let msg = msg.0.map(js_callback_arg_to_string).unwrap_or_default();
+                 tracing::info!(target: "reader_core::js_source::toast", "{msg}");
+-                true
++                Some(true)
+             }),
+@@ -1279,6 +1301,7 @@
+             "longToast",
+-            Func::new(|msg: Opt<Value<'_>>| -> bool {
++            Func::new(|msg: Opt<Value<'_>>| -> Option<bool> {
++                if source_login::active() { return None; }
+                 let msg = msg.0.map(js_callback_arg_to_string).unwrap_or_default();
+                 tracing::info!(target: "reader_core::js_source::toast", "long: {msg}");
+-                true
++                Some(true)
+             }),
+@@ -1288,2 +1311,3 @@
+             Func::new(|msg: Opt<Value<'_>>| -> bool {
++                if source_login::active() { return false; }
+                 let msg = msg.0.map(js_callback_arg_to_string).unwrap_or_default();
+@@ -1324,2 +1348,3 @@
+         }
++        if source_login::active() { source_login::phone::install(&java_obj)?; }
+         java_obj.set("open", Func::new(|_kind: String, _target: String, _extra: Opt<String>| -> bool { false }))?;
+--- a/crates/reader-core/src/model/book_source.rs
++++ b/crates/reader-core/src/model/book_source.rs
+@@ -164,2 +164,5 @@
+         }
++    }
++    if let Some(value @ (Value::Array(_) | Value::Object(_))) = obj.get("loginUi") {
++        obj.insert("loginUi".into(), Value::String(value.to_string()));
+     }
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -887,2 +887,3 @@
+             if let Some(source) = self.get_legado_source_by_file(file_name, &path).await? {
++                crate::kindle_source_session::forget(&source.book_source_url);
+                 self.source_service
+@@ -991,2 +992,11 @@
+                 added += 1;
++            }
++            if let Some(old) = previous.filter(|_| crate::kindle_source_session::managed(&source.book_source_url)) {
++                let mut old = old.clone();
++                old.book_source_group = source.book_source_group.clone();
++                old.enabled = source.enabled;
++                old.kindle_source_file = source.kindle_source_file.clone();
++                if serde_json::to_value(&old)? != serde_json::to_value(&source)? {
++                    crate::kindle_source_session::forget(&source.book_source_url);
++                }
+             }
+@@ -4790,2 +4800,5 @@
+ struct LegadoSourceMetaSeed {
++    login_url: Option<String>,
++    login_ui: Option<Value>,
++    login_check_js: Option<String>,
+     rule_review: Option<Value>,
+@@ -5034,2 +5047,11 @@
+     let mut out = Vec::new();
++    let login_ui = seed.login_ui.as_ref().map(|ui| ui.as_str().unwrap_or("[]"));
++    if let Some(kind) = crate::parser::js::source_login::kind(login_ui, seed.login_url.as_deref(), seed.login_check_js.as_deref()) {
++        out.push(kind.to_owned());
++    }
++    if crate::parser::js::source_login::has_personal_shelf(seed.login_ui.as_ref())
++        || (seed.rule_explore.is_some() && crate::parser::js::source_login::declares_shelf(seed.explore_url.as_deref()))
++    {
++        out.push("personalShelf".to_owned());
++    }
+     crate::kindle_review_rules::add_capabilities(&seed.book_source_url, seed.rule_review.as_ref(), &mut out);
+--- a/crates/reader-core/src/crawler/fetcher.rs
++++ b/crates/reader-core/src/crawler/fetcher.rs
+@@ -139,2 +139,4 @@
+     pub(crate) has_login_headers: bool,
++    #[serde(skip)]
++    pub(crate) login_generation: Option<String>,
+     #[serde(skip)]
+@@ -161,2 +163,3 @@
+             has_login_headers: false,
++            login_generation: None,
+             retry_defaults: Vec::new(),
+--- a/crates/reader-core/src/crawler/url_analyzer.rs
++++ b/crates/reader-core/src/crawler/url_analyzer.rs
+@@ -42,2 +42,3 @@
+             let mut rule_url = m_url.to_string();
++            let login_generation = crate::kindle_source_session::request_generation(source);
+             let mut header_spec = source_header_spec(source)?;
+@@ -209,2 +210,3 @@
+                 has_login_headers,
++                login_generation,
+                 retry_defaults,
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -332,4 +332,14 @@
+     async fn fetch_checked(&self, source: &BookSource, spec: RequestSpec) -> Result<FetchResponse, AppError> {
++        let generation = spec.login_generation.clone();
++        let requested = spec.url.clone();
++        let login_headers = spec.has_login_headers;
++        let expire = |url: &str, status: u16| {
++            if let (Some(id), 401) = (generation.as_deref(), status) {
++                crate::kindle_source_session::expire_page(&source.book_source_url, id, &requested, url, login_headers);
++            }
++        };
+         let Some(script) = source.login_check_js.as_deref().filter(|s| !s.trim().is_empty()) else {
+-            return Self::check_status(self.fetch_with_rate(source, spec).await?);
++            let page = self.fetch_with_rate(source, spec).await?;
++            expire(&page.url, page.status);
++            return Self::check_status(page);
+         };
+@@ -349,4 +359,6 @@
+         } else {
++            expire(&url, status);
+             BookPageHttpStatus(status).into()
+         }))?;
++        expire(&page.url, page.status);
+         Self::check_status(page)
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1080,2 +1080,21 @@
+                         Some(ScriptAction::Row(doc.clone(), id)), js_markup_or_string)
++}
++
++// Some chapter rules assign the body to result and finish with an optional
++// transformation. A skipped final if-block has an undefined completion in
++// QuickJS. Read the changed output in the same context, never rerun requests.
++pub(super) fn eval_chapter_script(
++    script: &str, input: &str, document: &str, base_url: &str,
++) -> anyhow::Result<String> {
++    eval_js_with_output(script, Some(input), Some(document), Some(base_url), None, None, None,
++        None, None, |ctx, value| {
++            if value.is_undefined() && script.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).ends_with('}') {
++                let output: Value = ctx.globals().get("result")?;
++                if let Some(text) = output.as_string() {
++                    let body = text.to_string()?;
++                    if body != input { return Ok(body); }
++                }
++            }
++            js_value_to_string(ctx, value)
++        })
+ }
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -473,3 +473,8 @@
+                 ran_script = true;
+-                text = eval_field_script(script, &text, document.as_deref().unwrap_or(&text), base_url)?;
++                let doc = document.as_deref().unwrap_or(&text);
++                text = if !preserve_image_options && tail.is_empty() {
++                    super::js::eval_chapter_script(script, &text, doc, base_url)?
++                } else {
++                    eval_field_script(script, &text, doc, base_url)?
++                };
+             }
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1018,4 +1018,5 @@
+     UpdateToc(UpdateScript),
+     Row(RowDocument, ego_tree::NodeId),
++    JsonField,
+     List(Option<(RowDocument, script_selectors::RowSelection)>, bool, Option<script_selectors::SavedRows>),
+ }
+@@ -1098,3 +1099,10 @@
+             js_value_to_string(ctx, value)
+         })
++}
++
++pub(super) fn eval_json_field_script(
++    script: &str, row: &str, base_url: &str,
++) -> anyhow::Result<String> {
++    eval_js_with_output(script, Some(row), None, Some(base_url), None, None, None,
++                        None, Some(ScriptAction::JsonField), js_value_to_string)
+ }
+@@ -1344,4 +1352,5 @@
+         if row.is_some() { java_obj.set("__htmlRow", true)?; }
+         if json { java_obj.set("__jsonRows", true)?; }
++        if matches!(&action, Some(ScriptAction::JsonField)) { java_obj.set("__jsonField", true)?; }
+         java_obj.set("__selectors", Func::new(move |ctx| script_selectors::loader(ctx, row.clone(), saved.clone())))?;
+         java_obj.set("toNumChapter", Func::new(script_selectors::chapter_number))?;
+@@ -1740,4 +1749,20 @@
+         delete java.__jsonRows;
+         globalThis.result = ensureSelectors().jsonRows(globalThis.input);
++    } else if (java.__jsonField) {
++        delete java.__jsonField;
++        // Fields see their JSON row. Keep the original serialization for
++        // JSON.parse(result), string coercion and older string operations.
++        // Only the row is wrapped; no global prototypes or source code change.
++        const text = globalThis.input;
++        globalThis.result = new Proxy(JSON.parse(text), {
++            get(target, key, receiver) {
++                if (key === Symbol.toPrimitive ||
++                    (key === 'toString' && !Object.prototype.hasOwnProperty.call(target, key)))
++                    return () => text;
++                if (key in target) return Reflect.get(target, key, receiver);
++                const value = text[key];
++                return typeof value === 'function' ? value.bind(text) : value;
++            }
++        });
+     } else if (java.__htmlRow) {
+         delete java.__htmlRow;
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -1841,5 +1841,14 @@
+     if let Some(script) = js {
+         let script = interpolate_json_templates(script, v, base_url, ctx);
+-        if let Ok(res) = ctx.script(|| eval_field_script(&script, &text, &full_json, base_url)) {
++        // Only an initial JS stage receives the row itself. A preceding
++        // selector or replacement produces text, even when that text is JSON.
++        let row = selector.is_empty() && regex_part.is_none() && (v.is_object() || v.is_array());
++        if let Ok(res) = ctx.script(|| {
++            if row {
++                super::js::eval_json_field_script(&script, &text, base_url)
++            } else {
++                eval_field_script(&script, &text, &full_json, base_url)
++            }
++        }) {
+             text = res;
+             // Apply tail template after JS evaluation — replaces {{result}} with JS output.
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -2438,6 +2438,35 @@
+         .map_err(js_join_error)?
+     }
+-
++
++    pub async fn kindle_personal_shelf(
++        &self,
++        file_name: &str,
++        page: i32,
++    ) -> Result<Vec<BookItem>, ReaderCoreError> {
++        use crate::parser::js::source_login::{self, ShelfIssue};
++        let source = self.require_legado_source(file_name, None).await?;
++        if source_login::status(&source.book_source_url) != "signedIn" {
++            return Err(ReaderCoreError::Anyhow(ShelfIssue::Login.into()));
++        }
++        // Compatibility with providers explicitly opting into the old
++        // device grant + keyword convention. Never guess a search keyword.
++        let ui = source.login_ui.as_deref().map(serde_json::Value::from);
++        if source_login::has_personal_shelf(ui.as_ref()) {
++            if !source_login::check_shelf_grant(&source) {
++                return Err(ReaderCoreError::Anyhow(ShelfIssue::Login.into()));
++            }
++            return self.search(file_name, "我的书架", page, None).await;
++        }
++        if source.rule_explore.is_none() || !source_login::declares_shelf(source.explore_url.as_deref()) {
++            return Err(ReaderCoreError::Anyhow(ShelfIssue::Missing.into()));
++        }
++        let kinds = self.book_service.explore_kinds(&source)?;
++        let target = source_login::shelf_target(&kinds)
++            .map_err(|error| ReaderCoreError::Anyhow(error.into()))?;
++        let books = self.book_service.explore_book(USER_NS, &source, target, page).await?;
++        Ok(books.into_iter().map(BookItem::from).collect())
++    }
++
+     pub async fn explore(
+         &self,
+         file_name: &str,
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -537,7 +537,9 @@
+         if rule_find_url.trim().is_empty() {
+             return Err(AppError::BadRequest("ruleFindUrl required".to_string()));
+         }
+-        let mut spec = analyze_url(rule_find_url, "", page, &source.book_source_url, source)?;
++        let mut spec = self.checked_page_js(source, || {
++            analyze_url(rule_find_url, "", page, &source.book_source_url, source)
++        })??;
+-
++
+         self.apply_source_cookie(user_ns, source, &mut spec.headers)
+             .await;
+@@ -547,7 +549,7 @@
+     }
+-
++
+     pub fn explore_kinds(&self, source: &BookSource) -> Result<Vec<ExploreKind>, AppError> {
+-        parse_explore_kinds(source)
++        self.checked_page_js(source, || parse_explore_kinds(source))?
+     }
+-
++
+     pub async fn test_book_source_availability(
+@@ -2009,6 +2011,10 @@
+         },
+     )?;
+-
++
++    parse_explore_menu(text)
++}
++
++pub(crate) fn parse_explore_menu(text: String) -> Result<Vec<ExploreKind>, AppError> {
+     for json_text in [&text, &normalize_relaxed_explore_json(&text)] {
+         if let Ok(kinds) = serde_json::from_str::<Vec<ExploreKind>>(json_text) {
+             return Ok(kinds
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -330,6 +330,12 @@
+     }
+
+     async fn fetch_checked(&self, source: &BookSource, spec: RequestSpec) -> Result<FetchResponse, AppError> {
++        self.fetch_checked_with_policy(source, spec, false).await
++    }
++
++    async fn fetch_checked_with_policy(
++        &self, source: &BookSource, spec: RequestSpec, same_origin: bool,
++    ) -> Result<FetchResponse, AppError> {
+         let generation = spec.login_generation.clone();
+         let requested = spec.url.clone();
+         let login_headers = spec.has_login_headers;
+@@ -339,11 +345,14 @@
+             }
+         };
+         let Some(script) = source.login_check_js.as_deref().filter(|s| !s.trim().is_empty()) else {
+-            let page = self.fetch_with_rate(source, spec).await?;
++            let page = self.fetch_with_rate_policy(source, spec, same_origin).await?;
+             expire(&page.url, page.status);
+             return Self::check_status(page);
+         };
+-        let res = self.fetch_with_rate(source, spec.clone()).await?;
++        let res = self.fetch_with_rate_policy(source, spec.clone(), same_origin).await?;
++        if same_origin && (300..400).contains(&res.status) {
++            return Self::check_status(res);
++        }
+         let status = res.status;
+         let url = res.url.clone();
+         let checked = self.checked_page_js(source, || with_js_source(
+@@ -376,10 +385,17 @@
+         source: &BookSource,
+         spec: RequestSpec,
+     ) -> anyhow::Result<FetchResponse> {
++        self.fetch_with_rate_policy(source, spec, false).await
++    }
++
++    async fn fetch_with_rate_policy(
++        &self, source: &BookSource, spec: RequestSpec, same_origin: bool,
++    ) -> anyhow::Result<FetchResponse> {
+         if spec.web_view {
+             return Err(BookPageWebView.into());
+         }
+-        let client = self.source_http_client(source, spec.has_login_headers).await?;
++        // The login client already restricts every redirect hop to the original origin.
++        let client = self.source_http_client(source, same_origin || spec.has_login_headers).await?;
+         self.wait_for_rate(source).await;
+         let result = fetch_book_page(&client, spec, self.backoff_path(source)).await;
+         self.finish_rate(source).await;
+@@ -1198,6 +1214,7 @@
+         let mut footnotes = Footnotes::default();
+         let mut pages = PageQueue::new(chapter_url, 64);
+         let mut boundaries = Boundaries::default();
++        let mut explicit_chain = false;
+         let mut redirected_chapter = None;
+         let mut accepted = 0;
+         let mut deferred = None;
+@@ -1210,9 +1227,20 @@
+                 pages.follow(links);
+                 continue;
+             };
+-            let response = self
+-                .fetch_source_url(user_ns, source, &url, &source.book_source_url)
+-                .await?;
++            let response = if explicit_chain {
++                let spec = self.source_request(user_ns, source, &url, &source.book_source_url).await?;
++                if spec.url != url { break; }
++                match self.fetch_checked_with_policy(source, spec, true).await {
++                    Ok(page) if url::Url::parse(&page.url)
++                        .is_ok_and(|u| chapter_boundaries::same_origin(chapter_url, &u)) => page,
++                    Ok(_) => break,
++                    Err(AppError::Internal(error)) if error.downcast_ref::<BookPageHttpStatus>()
++                        .is_some_and(|status| (300..400).contains(&status.0)) => break,
++                    Err(error) => return Err(error),
++                }
++            } else {
++                self.fetch_source_url(user_ns, source, &url, &source.book_source_url).await?
++            };
+             if !pages.accept_redirect(&url, &response.url) {
+                 continue;
+             }
+@@ -1246,19 +1274,28 @@
+             {
+                 redirected_chapter = Some(response.url.clone());
+             }
+-            let mut links = links.into_iter()
+-                .filter(|link| match next_chapter {
+-                    Some(next) => page_key(link) != page_key(next),
+-                    None => should_follow_content_page(chapter_url, &response.url, link)
+-                        || redirected_chapter.as_deref().is_some_and(|landing| {
+-                            should_follow_content_page(landing, &response.url, link)
+-                        }),
+-                })
+-                .collect::<Vec<_>>();
+             if pages.fetched == 1 && !links.is_empty() {
+                 boundaries = Boundaries::load(self, user_ns, &catalog, chapter_url).await;
+             }
++            let mut links = links;
+             links.retain(|link| !boundaries.contains(&page_key(link)));
++            if let Some(next) = next_chapter {
++                links.retain(|link| page_key(link) != page_key(next));
++            } else if !links.is_empty() {
++                let numbered = |link: &String| should_follow_content_page(chapter_url, &response.url, link)
++                    || redirected_chapter.as_deref().is_some_and(|landing| {
++                        should_follow_content_page(landing, &response.url, link)
++                    });
++                if explicit_chain || (pages.follow_chain && !links.iter().any(numbered)) {
++                    let selector = rule.and_then(|r| r.next_content_url.as_deref());
++                    let anchor = boundaries.next_anchor(chapter_url, selector, &response, &links);
++                    explicit_chain = anchor.is_some();
++                    links.clear();
++                    links.extend(anchor);
++                } else {
++                    links.retain(numbered);
++                }
++            }
+             if !crate::kindle_illustrations::has_prose(&content, &images) {
+                 if pages.fetched != 1 || !links.is_empty() {
+                     return Err(AppError::BadRequest("empty chapter content page".into()));

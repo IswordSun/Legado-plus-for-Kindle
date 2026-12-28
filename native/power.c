@@ -162,7 +162,7 @@ int kl_power_wallpaper(const kl_power *power, kl_core_eink *display, kl_core_fon
     } else {
         int row = kl_core_ui_unit(canvas.w, 76), y = canvas.h / 2 - row;
         if (kl_core_font_size(font, kl_core_ui_text_size(canvas.w, 48)) ||
-            label(&canvas, (kl_core_ui_box){0, y, canvas.w, row}, "开源阅读", 1, 24) ||
+            label(&canvas, (kl_core_ui_box){0, y, canvas.w, row}, "开源阅读plus", 1, 24) ||
             kl_core_font_size(font, kl_core_ui_text_size(canvas.w, 27)) ||
             label(&canvas, (kl_core_ui_box){0, y + row, canvas.w, row}, "按电源键继续", 1, 88)) return -1;
     }

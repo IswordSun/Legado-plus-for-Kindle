@@ -51,6 +51,7 @@ typedef struct {
     size_t count;
     size_t new_count;
     size_t linear_count;
+    size_t device_resume; /* One-based chapter from the provider, zero when unavailable. */
     size_t capacity;
     kl_toc_entry *navigation;
     size_t navigation_count;

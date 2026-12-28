@@ -198,7 +198,7 @@ fn capture(state: &Path, progress: &Path, account: &str) -> Result<Option<Snapsh
     let _shelf = state_lock(state, "kindle-shelf.lock")?;
     let Some(_reader) = reading_lease(state)? else { return Ok(None); };
     let mut snapshot = Snapshot::default();
-    for book in read_shelf(state)? {
+    for book in sync::all_bindings(read_shelf(state)?) {
         book.binding.validate()?;
         let id = book.binding.id()?;
         let path = bookmark_path(progress, &book.id, &id)?.with_extension("json.annotations.json");
@@ -259,7 +259,7 @@ fn apply(state: &Path, snapshot: Snapshot, remote: Collection, account: &str) ->
     let mut received = 0;
     let mut removed = 0;
     let mut skipped = snapshot.skipped;
-    for current in read_shelf(state)? {
+    for current in sync::all_bindings(read_shelf(state)?) {
         let id = current.binding.id()?;
         let Some((local, remote)) = snapshot.books.get(&id).zip(remote.books.get(&id)) else { continue; };
         if local.binding != current.binding || read(&local.path).ok().as_ref() != Some(&local.file) {

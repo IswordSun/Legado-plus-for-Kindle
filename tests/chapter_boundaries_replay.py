@@ -128,6 +128,69 @@ def offline(command, fields, origin):
     print('Offline reopen of refreshed book and all four queued chapters passed')
 
 
+def explicit_last_page(command, server, origin):
+    def run(op, **fields):
+        result = request(command, op, **fields)
+        assert result['ok'], (op, result, server.calls[-8:])
+        return result['result']
+
+    def anchor(href, label='下一页'):
+        return f'<a class="next" href="{href}">{label}</a>'
+
+    spec = make_sources(origin)[0]
+    spec['ruleContent'].update(content='@css:article@text', nextContentUrl='@css:.next@href')
+    source, = run('import', sources=spec)['files']
+    book = dict(source=source, book_url=origin + '/illustrated/book')
+    catalog, first, last = '/illustrated/toc', '/illustrated/chapter-1', '/illustrated/chapter-2'
+    page, end = '/illustrated/part/tail', '/illustrated/part/end'
+    server.routes[catalog] = ''.join(
+        f'<div class="chapter"><a class="title" href="{url}">{name}</a></div>'
+        for name, url in [('上篇', first), ('下篇', last)])
+    toc = dict(book, url=origin + catalog)
+    read = dict(book, url=origin + last, toc_url=toc['url'])
+    start = '<article>落日。</article>'
+    more = anchor('part/tail')
+    server.routes[first] = '<article>上篇。</article>' + more
+    server.routes[last] = start + more
+    server.routes[page] = '<article>归舟。</article>' + anchor('end', '<span>下一頁</span>')
+    server.routes[end] = '<article>靠岸。</article>' + anchor('?other', '下一章')
+
+    def check(expected, calls, **fields):
+        server.calls.clear()
+        body = run('content', refresh=True, **dict(read, **fields))['body']
+        assert (body, server.calls) == (expected, calls), (body, server.calls)
+
+    check('落日。', [last])  # No verified catalog yet.
+    assert len(run('toc', **toc)) == 2
+    check('上篇。', [first], url=origin + first)  # Missing next alone does not prove this is the last chapter.
+    check('落日。\n归舟。\n靠岸。', [last, page, end])
+    assert run('content', cached_read=True, **read)['body'] == '落日。\n归舟。\n靠岸。'
+    for links in (anchor('part/tail', '下一章'), anchor(first + '#top'), more + anchor('part/end'),
+                  anchor('part/tail', '其他') + '<a href="part/tail">下一页</a>'):
+        server.routes[last] = start + links
+        check('落日。', [last])
+    server.routes[last] = start + more + more
+    server.redirects[page] = end
+    check('落日。\n靠岸。', [last, page, end])
+    server.redirects[page] = first
+    check('落日。', [last, page, first])
+    with site() as (remote, destination):
+        remote.routes[end] = '<article>其他网站。</article>'
+        server.redirects[page] = destination + end
+        check('落日。', [last, page])
+        server.routes[last] = start + anchor(destination + end)
+        check('落日。', [last])
+        assert not remote.calls, remote.calls
+    del server.redirects[page]
+    server.routes[last] = start + more
+    spec.update(bookSourceUrl=origin + '/scripted-pages')
+    spec['ruleContent']['nextContentUrl'] = '@js:"part/tail"'
+    scripted, = run('import', sources=spec)['files']
+    assert len(run('toc', **dict(toc, source=scripted))) == 2
+    check('落日。', [last], source=scripted)
+    print('Explicit last-page anchors, catalog proof, scripts, wrong targets and redirect origins passed')
+
+
 def long_catalog(command, server, origin, source, session=None, count=10_000):
     # The device starts a new worker process for each queued download.
     toc = dict(source=source, book_url=origin + '/long', url=origin + '/long/toc')
@@ -182,6 +245,7 @@ if __name__ == '__main__':
         command = [str(parser.parse_args().worker.resolve()), tmp + '/state']
         with site() as (server, origin):
             fields = verify(command, server, origin)
+            explicit_last_page(command, server, origin)
             long_catalog(command, server, origin, fields['source'], Path(tmp) / 'session')
             del os.environ['KL_SOURCE_SESSION']
             long_catalog(command, server, origin, fields['source'], count=1000)

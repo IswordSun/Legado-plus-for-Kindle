@@ -1,5 +1,5 @@
 #!/bin/sh
-# Name: 开源阅读
+# Name: 开源阅读plus
 # DontUseFBInk
 export KL_DOCUMENT_LAUNCH=1
 export KL_CORE_RETURN_APP=com.lab126.store

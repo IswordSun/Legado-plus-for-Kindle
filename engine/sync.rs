@@ -6,6 +6,7 @@ use super::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::{stream, StreamExt};
+use reader_core::model::book_source::{book_source_from_value, migrate_legacy_book_source_value};
 use reader_core::{service::sync_webdav::{StrongEtagRequired, WebDavClient, WebDavConfig, WebDavStatusError}, ReaderCoreError};
 use reqwest::{header::HeaderValue, StatusCode, Url};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,9 @@ use tokio::time::{timeout, Duration};
 const DOMAIN: &str = "library_v1";
 const SHELF_DOMAIN: &str = "shelf_data_v1";
 const ORDER_DOMAIN: &str = "shelf_order_v1";
+#[path = "kindle_sync_editions.rs"]
+mod editions;
+pub(super) use editions::{all_bindings, choose_edition};
 const COVERS_DOMAIN: &str = "shelf_covers_v1";
 const COVER_BATCH: usize = 16;
 const COVER_CONCURRENCY: usize = 3;
@@ -242,10 +246,14 @@ impl ShelfOrder {
         let mut ranks = BTreeMap::new();
         let mut changed = false;
         for book in shelf.iter_mut() {
-            let binding = book.binding.id()?;
-            let Some(&(rank, opened)) = cloud.get(binding.as_str()).or_else(|| cloud.get(book.id.as_str())) else {
-                continue;
-            };
+            // A recent open on an inactive edition still belongs to this book.
+            let mut best = cloud.get(book.id.as_str()).copied();
+            for binding in std::iter::once(&book.binding).chain(&book.previous_bindings) {
+                if let Some(&entry) = cloud.get(binding.id()?.as_str()) {
+                    if best.is_none_or(|prior| entry.0 < prior.0) { best = Some(entry); }
+                }
+            }
+            let Some((rank, opened)) = best else { continue; };
             ranks.insert(book.id.clone(), rank);
             let opened = if book.last_opened < FIRST_OPEN_TIMESTAMP { opened } else { opened.max(book.last_opened) };
             changed |= book.last_opened != opened;
@@ -260,8 +268,7 @@ impl ShelfOrder {
     }
 }
 
-async fn sync_shelf_order(dav: &WebDavClient, shelf: &[ShelfBook]) -> Result<Option<ShelfOrder>> {
-    let local = ShelfOrder::from_shelf(shelf)?;
+async fn sync_shelf_order(dav: &WebDavClient, local: ShelfOrder) -> Result<Option<ShelfOrder>> {
     local.validate()?;
     timeout(Duration::from_secs(10), async {
         for _ in 0..4 {
@@ -656,19 +663,53 @@ fn apply(
     state: &Path, progress: &Path, remote: Collection, before: BTreeMap<String, Option<Anchor>>,
     mut journal: Journal, mut journal_changed: bool, background: bool, checkpoint: bool, order: Option<ShelfOrder>,
     edits: BTreeMap<String, sync_edits::Edit<bool>>,
+    choices: Option<(&editions::Families, &editions::Families)>,
 ) -> Result<Value> {
     let _lock = state_lock(state, "kindle-shelf.lock")?;
-    let shelf = read_shelf(state)?;
+    let mut shelf = read_shelf(state)?;
     let archive = state.join("kindle-shelf-removed.json");
     let mut removed = read_shelf_file(&archive)?;
     // Re-read under the shelf lock: the user may have edited the shelf during HTTP.
     let mut membership = sync_edits::Membership::load(state, sync_edits::BOOKS, Some(&journal.account))?;
     let restored = edits.keys().filter(|id| membership.removed(id)).collect::<BTreeSet<_>>();
     membership.merge(&edits);
+    let reader = try_lease(state, "kindle-reading.lock")?;
+    let reading = reader.is_none();
+    let mut editions_changed = false;
+    let mut editions_failed = false;
+    let initial_size = shelf.len();
+    // Never change a live reader's binding or undo a choice made during HTTP.
+    if let Some((initial, rows)) = choices {
+        if !rows.is_empty() && &editions::snapshot(&shelf)? != initial {
+            match editions::rebase(&mut shelf, initial, rows) {
+                Ok(changed) => editions_changed = changed,
+                Err(_) => editions_failed = true,
+            }
+        } else if !reading && !rows.is_empty() {
+            let mut projected = shelf.clone();
+            match editions::project(&mut projected, progress, &remote, rows, &membership, &removed) {
+                Ok(true) => { editions_changed = true; shelf = projected; }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("WebDAV edition migration: {error}");
+                    editions_failed = true;
+                }
+            }
+        }
+    }
+    let mut added = shelf.len().saturating_sub(initial_size);
     let mut hidden = 0;
     let mut visible = Vec::with_capacity(shelf.len());
     for row in shelf {
-        if membership.removed(&row.binding.id()?) {
+        // A reader lease or a failed edition request can defer the fallback.
+        // Never move the entire row into the archive while a sibling survives.
+        let mut archive_row = membership.removed(&row.binding.id()?);
+        if archive_row {
+            for prior in &row.previous_bindings {
+                if !membership.removed(&prior.id()?) { archive_row = false; break; }
+            }
+        }
+        if archive_row {
             removed.retain(|old| old.id != row.id);
             removed.push(row);
             hidden += 1;
@@ -678,7 +719,7 @@ fn apply(
     }
     let mut shelf = visible;
     if hidden > 0 { save_shelf_file(&archive, &removed, None, true)?; }
-    let (mut added, mut updated, mut conflicts) = (0, 0, 0);
+    let (mut updated, mut conflicts) = (0, 0);
     let mut pending = BTreeMap::new();
     for (id, book) in &remote.books {
         if membership.removed(id) { continue; }
@@ -698,7 +739,7 @@ fn apply(
         let mut row = archived.filter(|row| row.binding.same_book(&book.binding) &&
                 !shelf.iter().any(|current| current.id == row.id)).cloned().unwrap_or_else(|| ShelfBook {
             id: id.clone(), binding: book.binding.clone(), name: book.name.clone(), author: book.author.clone(),
-            previous_bindings: Vec::new(), last_opened: 0, cover_file: None, skip_shelf_refresh: false,
+            previous_bindings: Vec::new(), edition_choice: None, last_opened: 0, cover_file: None, skip_shelf_refresh: false,
             cloud_only: cloud,
         });
         row.cloud_only = cloud;
@@ -709,7 +750,7 @@ fn apply(
         Some(order) => order.apply(&mut shelf)?,
         None => false,
     };
-    if added > 0 || hidden > 0 || order_changed {
+    if added > 0 || hidden > 0 || order_changed || editions_changed {
         save_shelf_file(&state.join("kindle-shelf.json"), &shelf, None, true)?;
     }
     membership.save(state, sync_edits::BOOKS)?;
@@ -720,14 +761,12 @@ fn apply(
     let journal_count = journal.books.len();
     journal.books.retain(|id, _| remote.books.contains_key(id));
     journal_changed |= journal_count != journal.books.len();
-    let reader = try_lease(state, "kindle-reading.lock")?;
-    let reading = reader.is_none();
     let mut conflict_changed = journal_changed;
-    for book in &shelf {
+    for book in all_bindings(shelf) {
         let id = book.binding.id()?;
         let Some(record) = remote.books.get(&id) else { continue; };
         if book.cloud_only && journal.pending.contains_key(&id) { continue; }
-        let (path, mut local, px) = position(progress, book, journal.books.get(&id))?;
+        let (path, mut local, px) = position(progress, &book, journal.books.get(&id))?;
         let snapshot = before.get(&id).and_then(Option::as_ref);
         if reading || checkpoint || local.as_ref() != snapshot {
             // Acknowledge only the snapshot we sent. The reader may already have saved another page.
@@ -758,8 +797,9 @@ fn apply(
     let mut result = json!({"status": "synced", "added": added, "positions": updated,
                             "missingLocal": missing, "conflicts": conflicts});
     if hidden > 0 { result["removed"] = json!(hidden); }
+    if editions_failed { result["editionsFailed"] = json!(true); }
     if background {
-        result["changed"] = Value::Bool(hidden > 0 || added > 0 || updated > 0 || conflict_changed || pending_changed || order_changed);
+        result["changed"] = Value::Bool(hidden > 0 || added > 0 || updated > 0 || conflict_changed || pending_changed || order_changed || editions_changed);
     }
     Ok(result)
 }
@@ -793,7 +833,7 @@ impl Connection {
         let dav = WebDavClient::new(client, WebDavConfig {
             enabled: true, provider: "custom".into(), base_url: url.into(), username: config.username,
             root_dir: "kindle-legado".into(), allow_http: config.allow_http,
-            enabled_domains: vec![DOMAIN.into(), SHELF_DOMAIN.into(), ORDER_DOMAIN.into(), COVERS_DOMAIN.into(),
+            enabled_domains: vec![DOMAIN.into(), SHELF_DOMAIN.into(), ORDER_DOMAIN.into(), COVERS_DOMAIN.into(), editions::DOMAIN.into(),
                                   sync_annotations::DOMAIN.into(), reading_stats::DOMAIN.into(), sync_edits::BOOKS.into(),
                                   sync_edits::SOURCES.into(), sync_edits::COVERS.into()],
             deferred_domains: Vec::new(),
@@ -946,19 +986,88 @@ pub(super) async fn cache_cloud_cover(dav: &WebDavClient, path: &Path, image: &s
     save_bytes(path, &bytes)
 }
 
+// Local originals use their file hash. Online titles have no file, and their
+// on-device shelf ID can survive a source switch. Key the current binding.
+fn shelf_cover_key(book: &ShelfBook) -> Option<String> {
+    if book.binding.source == local_books::SOURCE {
+        return local_books::book_hash(&book.binding.book_url).ok().map(str::to_owned);
+    }
+    Some(digest(format!("online-cover-v1:{}", book.binding.id().ok()?).as_bytes()))
+}
+
+fn present_cover(directory: &Path, name: &str) -> bool {
+    covers::is_cover_file(name) && fs::symlink_metadata(directory.join(name))
+        .is_ok_and(|info| info.is_file() && info.len() > 0)
+}
+
+// No image decoding on the idle path. A full-size source image can arrive
+// during DAV I/O, so check again under the shelf lock before installing.
+fn accepts_cover(book: &ShelfBook, directory: &Path, thumbnail: &str) -> bool {
+    if book.binding.source == local_books::SOURCE { return book.cloud_only; }
+    book.cover_file.as_deref().is_none_or(|name| name == thumbnail || !present_cover(directory, name))
+}
+
+#[cfg(test)]
+mod shelf_cover_tests {
+    use super::*;
+
+    fn online() -> ShelfBook {
+        serde_json::from_value(json!({"name":"Sample","author":"","source":"one.legado.json",
+            "bookUrl":"https://one.invalid/b","tocUrl":"https://one.invalid/toc"})).unwrap()
+    }
+
+    #[test]
+    fn matches_android_key_and_separates_same_title_editions() {
+        let mut book = online();
+        let key = shelf_cover_key(&book).unwrap();
+        assert_eq!(key, "89bca5ae40636d8fd90cbc04be16fb214191e383693d1af7716d7c0b4f867c4f");
+        book.binding.toc_url.push_str("?page=1");
+        assert_eq!(shelf_cover_key(&book).unwrap(), key);
+        book.binding.source = "two.legado.json".into();
+        assert_ne!(shelf_cover_key(&book).unwrap(), key);
+        book.binding.source = local_books::SOURCE.into();
+        book.binding.book_url = format!("local://{key}");
+        assert_eq!(shelf_cover_key(&book).unwrap(), key);
+    }
+
+    #[test]
+    fn fills_missing_online_art_but_preserves_a_concurrent_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = online();
+        let thumbnail = "11111111111111111111111111111111.png";
+        let original = "22222222222222222222222222222222.jpg";
+        assert!(accepts_cover(&book, dir.path(), thumbnail));
+        book.cover_file = Some(original.into());
+        assert!(accepts_cover(&book, dir.path(), thumbnail));
+        fs::write(dir.path().join(original), b"already downloaded").unwrap();
+        assert!(!accepts_cover(&book, dir.path(), thumbnail));
+        assert!(!present_cover(dir.path(), "22222222222222222222222222222222.img"));
+        book.binding.source = local_books::SOURCE.into();
+        book.cover_file = None;
+        assert!(!accepts_cover(&book, dir.path(), thumbnail));
+        book.cloud_only = true;
+        assert!(accepts_cover(&book, dir.path(), thumbnail));
+    }
+}
+
 async fn sync_shelf_covers(state: &Path, dav: &WebDavClient) -> Result<(usize, usize, bool)> {
     let _sync = state_lock(state, "kindle-webdav-covers.lock")?;
     let shelf = read_shelf(state)?;
     let books: Vec<_> = shelf.iter().filter_map(|book| {
-        if book.binding.source != local_books::SOURCE || (!book.cloud_only && book.cover_file.is_none()) { return None; }
-        Some((local_books::book_hash(&book.binding.book_url).ok()?, book))
+        if book.binding.source == local_books::SOURCE && !book.cloud_only && book.cover_file.is_none() { return None; }
+        Some((shelf_cover_key(book)?, book))
     }).collect();
     if books.is_empty() { return Ok((0, 0, false)); }
 
     let (index, tag) = read_cover_index(dav).await?;
-    let uploads = books.iter().filter_map(|&(key, book)| {
-        if book.cloud_only || index.contains_key(key) { return None; }
-        Some((key, book.cover_file.as_deref()?))
+    let directory = state.join("reader/cache/covers");
+    let uploads = books.iter().filter_map(|(key, book)| {
+        if index.contains_key(key) || (book.cloud_only && book.binding.source == local_books::SOURCE) { return None; }
+        // The shelf response overlays custom .img files. Only the original
+        // cache reference from the persisted shelf belongs in this index.
+        let name = book.cover_file.as_deref()?;
+        if book.binding.source != local_books::SOURCE && !present_cover(&directory, name) { return None; }
+        Some((key, name))
     }).take(COVER_BATCH);
     let mut uploads = stream::iter(uploads).map(|(key, input)| async move {
         let Some(bytes) = covers::shared_thumbnail(state, input)? else {
@@ -979,11 +1088,10 @@ async fn sync_shelf_covers(state: &Path, dav: &WebDavClient) -> Result<(usize, u
     drop(uploads);
     let (index, published) = save_cover_index(dav, index, tag, &uploaded).await?;
 
-    let directory = state.join("reader/cache/covers");
-    let downloads = books.iter().filter_map(|&(key, book)| {
-        if !book.cloud_only { return None; }
+    let downloads = books.iter().filter_map(|(key, book)| {
         let image = index.get(key)?;
         let name = format!("{}.png", &image[..32]);
+        if !accepts_cover(book, &directory, &name) { return None; }
         let path = directory.join(&name);
         let cached = fs::symlink_metadata(&path).is_ok_and(|info|
             info.is_file() && (1..=covers::SHARED_COVER_LIMIT as u64).contains(&info.len()));
@@ -1005,10 +1113,11 @@ async fn sync_shelf_covers(state: &Path, dav: &WebDavClient) -> Result<(usize, u
     let _shelf = state_lock(state, "kindle-shelf.lock")?;
     let mut shelf = read_shelf(state)?;
     let mut received = 0;
-    for book in shelf.iter_mut().filter(|book| book.cloud_only && book.binding.source == local_books::SOURCE) {
-        let Some(image) = local_books::book_hash(&book.binding.book_url).ok().and_then(|key| ready.get(key)) else {
+    for book in &mut shelf {
+        let Some(image) = shelf_cover_key(book).and_then(|key| ready.get(&key)) else {
             continue;
         };
+        if !accepts_cover(book, &directory, image) { continue; }
         book.cover_file = Some(image.clone());
         received += 1;
     }
@@ -1043,11 +1152,57 @@ struct SourceBaseline {
 }
 
 fn source_version(rule: &Value) -> Result<(String, bool)> {
-    let mut body = rule.clone();
+    // Hash the same representation collect_sources will read back. Other clients
+    // may reorder fields, omit null defaults, or have no Kindle file binding yet.
+    let mut source = book_source_from_value(rule.clone())?;
+    // Always populate the optional slot, then keep the historical removal order:
+    // serde_json's preserve_order map removes by swapping with the last entry.
+    source.kindle_source_file = Some(String::new());
+    raw_source_version(serde_json::to_value(source)?)
+}
+
+fn raw_source_version(mut body: Value) -> Result<(String, bool)> {
     let object = body.as_object_mut().ok_or("invalid source")?;
     object.remove("kindleSourceFile");
     let enabled = object.remove("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
     Ok((digest(&serde_json::to_vec(&body)?), enabled))
+}
+
+fn apply_source_update(cloud: &mut Value, rule: &Value, enabled: bool) -> Result<()> {
+    // Only collect_sources' typed fields can be edited on this device. Keep
+    // extensions from newer peers, but never restore a cleared known field.
+    let known = serde_json::to_value(book_source_from_value(cloud.clone())?)?;
+    let mut next = rule.clone();
+    if let Some(file) = cloud.get("kindleSourceFile") { next["kindleSourceFile"] = file.clone(); }
+    next["enabled"] = json!(enabled);
+    let fields = next.as_object_mut().ok_or("invalid source")?;
+    for (name, value) in cloud.as_object_mut().ok_or("invalid source")? {
+        if !fields.contains_key(name) {
+            // Probe each key alone. Two stale aliases for the same field can
+            // mask one another when migrated together, reviving cleared rules.
+            if name != "httpUserAgent" &&
+                migrate_legacy_book_source_value(json!({(name):null})).get(name).is_some() {
+                fields.insert(name.clone(), value.take());
+            }
+            continue;
+        }
+        let Some(target) = fields.get_mut(name).and_then(Value::as_object_mut) else { continue };
+        let Some(previous) = known.get(name).and_then(Value::as_object) else { continue };
+        if let Value::String(raw) = value { *value = serde_json::from_str(raw)?; }
+        if let Value::Object(object) = value {
+            for (key, item) in object {
+                if !previous.contains_key(key) { target.entry(key.clone()).or_insert_with(|| item.take()); }
+            }
+        }
+    }
+    *cloud = next;
+    Ok(())
+}
+
+fn recheck_source_edits(remote: &shelf_exchange::Sources, local: &shelf_exchange::Sources,
+                        baseline: &SourceBaseline, edits: &sync_edits::Membership) -> bool {
+    remote.keys().any(|url| edits.removed(&digest(url.as_bytes()))) ||
+        local.keys().any(|url| !remote.contains_key(url) && baseline.rules.contains_key(&digest(url.as_bytes())))
 }
 
 fn merge_rules(remote: &mut shelf_exchange::Sources, local: &shelf_exchange::Sources,
@@ -1065,11 +1220,10 @@ fn merge_rules(remote: &mut shelf_exchange::Sources, local: &shelf_exchange::Sou
         let (theirs, cloud_enabled) = source_version(cloud)?;
         if let Some((old, old_enabled)) = baseline.rules.get(&key) {
             if ours != theirs && &ours != old {
-                if &theirs == old {
-                    let binding = cloud.get("kindleSourceFile").cloned();
-                    *cloud = rule.clone();
-                    if let Some(file) = binding { cloud["kindleSourceFile"] = file; }
-                    cloud["enabled"] = json!(cloud_enabled);
+                // On the first sync after upgrading, a baseline from a peer's
+                // noncanonical JSON may only match the original wire digest.
+                if &theirs == old || &raw_source_version(cloud.clone())?.0 == old {
+                    apply_source_update(cloud, rule, cloud_enabled)?;
                 } else {
                     // Both edited this rule offline. Keep the already committed version.
                     conflicts += 1;
@@ -1081,6 +1235,127 @@ fn merge_rules(remote: &mut shelf_exchange::Sources, local: &shelf_exchange::Sou
         }
     }
     Ok(conflicts)
+}
+
+#[cfg(test)]
+mod source_version_tests {
+    use super::*;
+
+    const URL: &str = "https://example.invalid/";
+
+    fn kindle_rule() -> Value {
+        let source = book_source_from_value(json!({
+            "bookSourceName":"Example", "bookSourceUrl":URL,
+            "kindleSourceFile":"example.json", "enabled":true,
+            "ruleSearch":{"bookList":"list", "name":"title"},
+            "ruleContent":{"content":"article", "subContent":"continued"}
+        })).unwrap();
+        serde_json::to_value(source).unwrap()
+    }
+
+    #[test]
+    fn keeps_legacy_digest_and_separates_enabled() {
+        let rule = kindle_rule();
+        // Pre-normalization digest of this exact Kindle snapshot.
+        let expected = "fb275ce6e13ded537d2367ddf1a11c6d4ca38be25fcb23a9fecb69323a5273b8".to_owned();
+        assert_eq!(raw_source_version(rule.clone()).unwrap().0, expected);
+        assert_eq!(source_version(&rule).unwrap(), (expected.clone(), true));
+        let mut reordered = json!({
+            "ruleContent":{"subContent":"continued", "content":"article"},
+            "ruleSearch":{"name":"title", "kind":null, "bookList":"list"},
+            "bookSourceUrl":URL, "bookSourceName":"Example"
+        });
+        assert_eq!(source_version(&reordered).unwrap(), (expected.clone(), true));
+        reordered["kindleSourceFile"] = json!("different.json");
+        reordered["enabled"] = json!(false);
+        assert_eq!(source_version(&reordered).unwrap(), (expected.clone(), false));
+        reordered["ruleSearch"]["name"] = json!("different");
+        assert_ne!(source_version(&reordered).unwrap().0, expected);
+    }
+
+    #[test]
+    fn retains_cloud_extensions_without_reviving_cleared_fields() {
+        let mut cloud = kindle_rule();
+        cloud["futureField"] = json!({"v":42});
+        cloud["ruleSearch"]["futureSelector"] = json!("tag");
+        cloud["ruleContent"] = json!(r#"{"content":"article","subContent":"continued","future":1}"#);
+        cloud["ruleSearchName"] = json!("stale");
+        cloud["ruleSearchNoteUrl"] = json!("stale");
+        cloud["ruleSearchBookUrl"] = json!("stale");
+        cloud["httpUserAgent"] = json!("stale");
+        let mut local = kindle_rule();
+        assert_eq!(source_version(&cloud).unwrap(), source_version(&local).unwrap());
+        local["kindleSourceFile"] = json!("other.json");
+        local["ruleSearch"] = Value::Null;
+        local["ruleContent"].as_object_mut().unwrap().remove("subContent");
+        apply_source_update(&mut cloud, &local, true).unwrap();
+        assert_eq!(cloud["kindleSourceFile"], "example.json");
+        assert_eq!(cloud["futureField"]["v"], 42);
+        assert_eq!(cloud["ruleContent"]["future"], 1);
+        assert!(cloud["ruleContent"].get("subContent").is_none());
+        assert!(cloud.get("ruleSearchName").is_none());
+        assert!(cloud.get("ruleSearchNoteUrl").is_none() && cloud.get("ruleSearchBookUrl").is_none());
+        assert!(cloud.get("httpUserAgent").is_none());
+        assert_eq!(source_version(&cloud).unwrap(), source_version(&local).unwrap());
+    }
+
+    #[test]
+    fn migrates_old_noncanonical_baseline_without_losing_offline_edits() {
+        let mut cloud = kindle_rule();
+        cloud["futureField"] = json!("keep");
+        let raw = raw_source_version(cloud.clone()).unwrap();
+        assert_ne!(raw, source_version(&cloud).unwrap());
+        let mut baseline = SourceBaseline::default();
+        baseline.rules.insert(digest(URL.as_bytes()), raw);
+        let edits = serde_json::from_value(json!({"account":"test","entries":{}})).unwrap();
+        let mut local = kindle_rule();
+        local["bookSourceName"] = json!("offline");
+        let local = BTreeMap::from([(URL.to_string(), local)]);
+        let mut remote = BTreeMap::from([(URL.to_string(), cloud)]);
+        assert_eq!(merge_rules(&mut remote, &local, &baseline, &edits).unwrap(), 0);
+        assert_eq!(remote[URL]["bookSourceName"], "offline");
+        assert_eq!(remote[URL]["futureField"], "keep");
+        remote.get_mut(URL).unwrap()["bookSourceName"] = json!("other edit");
+        assert_eq!(merge_rules(&mut remote, &local, &baseline, &edits).unwrap(), 1);
+        assert_eq!(remote[URL]["bookSourceName"], "other edit");
+    }
+
+    #[test]
+    fn rechecks_inconsistent_membership_but_not_new_or_unchanged_rules() {
+        let key = digest(URL.as_bytes());
+        let rules = BTreeMap::from([(URL.to_string(), kindle_rule())]);
+        let empty = BTreeMap::new();
+        let mut baseline = SourceBaseline::default();
+        let mut edits: sync_edits::Membership = serde_json::from_value(json!({"account":"test","entries":{}})).unwrap();
+        assert!(!recheck_source_edits(&empty, &rules, &baseline, &edits));
+        assert!(!recheck_source_edits(&rules, &empty, &baseline, &edits));
+        baseline.rules.insert(key.clone(), source_version(&kindle_rule()).unwrap());
+        assert!(!recheck_source_edits(&rules, &rules, &baseline, &edits));
+        assert!(recheck_source_edits(&empty, &rules, &baseline, &edits));
+        edits.change(key, true).unwrap();
+        assert!(recheck_source_edits(&rules, &empty, &baseline, &edits));
+    }
+
+    #[test]
+    fn distinguishes_parallel_toggle_from_real_conflict() {
+        let mut baseline = SourceBaseline::default();
+        baseline.rules.insert(digest(URL.as_bytes()), source_version(&kindle_rule()).unwrap());
+        let edits = serde_json::from_value(json!({"account":"test","entries":{}})).unwrap();
+        let mut local = kindle_rule();
+        local["ruleSearch"]["name"] = json!("local");
+        let local = BTreeMap::from([(URL.to_string(), local)]);
+        let mut cloud = kindle_rule();
+        cloud["enabled"] = json!(false);
+        cloud["ruleSearch"]["futureSelector"] = json!("tag");
+        let mut remote = BTreeMap::from([(URL.to_string(), cloud)]);
+        assert_eq!(merge_rules(&mut remote, &local, &baseline, &edits).unwrap(), 0);
+        assert_eq!(remote[URL]["ruleSearch"]["name"], "local");
+        assert_eq!(remote[URL]["ruleSearch"]["futureSelector"], "tag");
+        assert_eq!(remote[URL]["enabled"], false);
+        remote.get_mut(URL).unwrap()["ruleSearch"]["name"] = json!("remote");
+        assert_eq!(merge_rules(&mut remote, &local, &baseline, &edits).unwrap(), 1);
+        assert_eq!(remote[URL]["ruleSearch"]["name"], "remote");
+    }
 }
 
 async fn sync_shelf_data(core: &ReaderCore, state: &Path, dav: &WebDavClient, account: &str) -> Result<Value> {
@@ -1103,12 +1378,18 @@ async fn sync_shelf_data(core: &ReaderCore, state: &Path, dav: &WebDavClient, ac
         data
     };
     let (remote, conflicts) = timeout(Duration::from_secs(25), async {
-        for _ in 0..4 {
+        for attempt in 0..4 {
             let (remote, validator) = match dav.get_versioned_domain(SHELF_DOMAIN, MAX_SOURCE_IMPORT_BYTES).await
                 .map_err(|error| dav_error(error, "WebDAV shelf data read failed"))? {
                 Some((value, tag)) => (serde_json::from_value::<ShelfData>(value)?, Some(tag)),
                 None => (ShelfData::default(), None),
             };
+            if attempt > 0 || recheck_source_edits(&remote.sources, &source_snapshot, &baseline, &membership) {
+                // A peer can delete or restore a rule between the two GETs,
+                // or while we are trying to write the shelf with If-Match.
+                let edits = membership.publish(dav, sync_edits::SOURCES).await?;
+                membership.merge(&edits);
+            }
             remote.organization.validate()?;
             let (valid, invalid) = shelf_exchange::source_rules(remote.sources.values().cloned().collect())?;
             if invalid > 0 || !valid.keys().eq(remote.sources.keys()) ||
@@ -1202,9 +1483,12 @@ async fn sync_connected(
     let journal_changed = journal.account != account;
     if journal_changed { journal = Journal { account, ..Journal::default() }; }
     let journal_path = state.join(JOURNAL);
-    let (shelf, local, membership) = {
+    let (shelf, local, membership, order, initial) = {
         let _shelf = state_lock(state, "kindle-shelf.lock")?;
         let shelf = read_shelf(state)?;
+        let order = ShelfOrder::from_shelf(&shelf)?;
+        let initial = editions::snapshot(&shelf)?;
+        let shelf = all_bindings(shelf).collect::<Vec<_>>();
         let mut local = BTreeMap::new();
         for book in &shelf {
             book.binding.validate()?;
@@ -1212,7 +1496,7 @@ async fn sync_connected(
             let here = position(progress, book, journal.books.get(&id))?.1;
             local.insert(id, here);
         }
-        (shelf, local, sync_edits::Membership::load(state, sync_edits::BOOKS, Some(&journal.account))?)
+        (shelf, local, sync_edits::Membership::load(state, sync_edits::BOOKS, Some(&journal.account))?, order, initial)
     };
     let library = timeout(Duration::from_secs(25), async {
         for _ in 0..4 {
@@ -1249,14 +1533,30 @@ async fn sync_connected(
     let edits = async {
         if checkpoint { Ok(BTreeMap::new()) } else { membership.publish(dav, sync_edits::BOOKS).await }
     };
-    let (remote, order, edits) = futures::join!(library, sync_shelf_order(dav, &shelf), edits);
+    let (remote, order, edits) = futures::join!(library, sync_shelf_order(dav, order), edits);
     let order_failed = order.is_err();
     let order = order.unwrap_or_else(|error| {
         eprintln!("WebDAV shelf order: {error}");
         None
     });
     let remote = remote.map_err(|_| WebDavTimeout)??;
-    let mut result = apply(state, progress, remote, local, journal, journal_changed, background, checkpoint, order, edits?)?;
+    let edits = edits?;
+    // Publish only after library_v1 contains every member. Checkpoints stay
+    // short and never change shelf structure on behalf of a sleeping reader.
+    let mut failed = false;
+    let choices = if checkpoint { None } else {
+        match editions::exchange(dav, &initial, &remote).await {
+            Ok((rows, partial)) => { failed = partial; Some(rows) }
+            Err(e) => {
+                eprintln!("WebDAV edition exchange: {e}");
+                failed = true;
+                None
+            }
+        }
+    };
+    let mut result = apply(state, progress, remote, local, journal, journal_changed, background, checkpoint, order, edits,
+        choices.as_ref().map(|rows| (&initial, rows)))?;
+    if failed { result["editionsFailed"] = json!(true); }
     if order_failed { result["orderFailed"] = json!(true); }
     Ok(result)
 }

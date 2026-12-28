@@ -20,7 +20,7 @@
          } catch (error) {
 -          summary.textContent = '无法启动微信读书，请检查书库脚本入口';
 +          var isLegado = /\/tech\.isword\.legado\/start-store\.sh$/.test(this.getAttribute('href'));
-+          summary.textContent = isLegado ? '无法启动开源阅读，请检查书库脚本入口' : '无法启动微信读书，请检查书库脚本入口';
++          summary.textContent = isLegado ? '无法启动开源阅读plus，请检查书库脚本入口' : '无法启动微信读书，请检查书库脚本入口';
          }
          return false;
 @@ -76,3 +78,5 @@

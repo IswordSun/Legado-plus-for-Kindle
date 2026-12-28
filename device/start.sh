@@ -513,11 +513,12 @@ export KL_POSITION="$ROOT/data/position.json"
 export KL_BOOK="$ROOT/inbox/book.json"
 export KL_WORKER="$bin/kindle-worker"
 if [ "$RUNTIME" != "$ROOT" ]; then
+    export KL_SOURCE_AUTH="$PRIVATE/source-auth"
     export KL_SOURCE_SESSION="$RUNTIME/source-cookies"
     export KL_SOURCE_CACHE="$PRIVATE/script-cache"
     export KL_SOURCE_MEMORY="$RUNTIME/script-cache"
 else
-    unset KL_SOURCE_SESSION KL_SOURCE_CACHE KL_SOURCE_MEMORY
+    unset KL_SOURCE_AUTH KL_SOURCE_SESSION KL_SOURCE_CACHE KL_SOURCE_MEMORY
 fi
 export KL_UPLOAD_FIREWALL="$RUNTIME/bin/wifi-upload-firewall.sh"
 export KL_WORKER_STATE="$ROOT/data/source-state"

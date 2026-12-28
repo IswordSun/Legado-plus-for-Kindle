@@ -270,7 +270,10 @@ pub(super) async fn view(core: &ReaderCore, filter: Option<String>) -> Result<Va
             };
             if !matches { continue; }
         }
-        rows.push(json!({"source":s.file_name,"name":s.name,"enabled":s.enabled,
+        let status = if s.capabilities.iter().any(|v| v.starts_with("login")) {
+            reader_core::parser::js::source_login::status(&s.url)
+        } else { "" };
+        rows.push(json!({"loginStatus":status,"source":s.file_name,"name":s.name,"enabled":s.enabled,
             "group":group.chars().take(48).collect::<String>(),"kind":kind,"capabilities":s.capabilities}));
     }
     Ok(Value::Array(rows))

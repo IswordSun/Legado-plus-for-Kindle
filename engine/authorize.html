@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>开源阅读plus · 书源授权</title>
+<style>
+  :root {
+    color-scheme: light;
+    font: 16px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    color: #202820; background: #f4f2eb;
+    --green: #235943; --muted: #59635a; --line: #dfdfd4;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body, h1, h2, p { margin: 0; }
+  header { background: #fffefa; border-bottom: 1px solid var(--line); }
+  .brand {
+    max-width: 64rem; margin: auto; padding: 1rem clamp(1rem, 4vw, 2.5rem);
+    display: flex; align-items: center; gap: .75rem; font-weight: 700;
+  }
+  .brand-mark { width: 2.125rem; height: 2.125rem; border-radius: .55rem; background: var(--green); }
+  main { max-width: 32rem; margin: clamp(1.6rem, 7vh, 4rem) auto; padding: 0 1rem; }
+  h1 { font: 700 clamp(2rem, 6vw, 2.75rem)/1.2 Georgia, "Songti SC", SimSun, serif; }
+  ol { display: flex; align-items: center; list-style: none; padding: 0; margin: 1rem 0 1.35rem; }
+  li { display: flex; align-items: center; font-size: .88rem; color: var(--muted); }
+  li + li { flex: 1; }
+  li + li::before { content: ""; flex: 1; height: 1px; margin: 0 .7rem; background: #bac3b9; }
+  li[aria-current] { font-weight: 700; color: var(--green); }
+  article {
+    background: #fffefa; padding: clamp(1rem, 5vw, 1.65rem); border-radius: 1rem;
+    border: 1px solid var(--line); box-shadow: 0 3px 8px #242c2010;
+  }
+  h2, label { display: block; font-size: 1.1rem; font-weight: 700; }
+  p { margin-top: .5rem; color: var(--muted); font-size: .92rem; }
+  input, button, a {
+    display: block; margin-top: 1rem; width: 100%; min-height: 3rem;
+    border: 1px solid var(--green); border-radius: .55rem; padding: .65rem;
+    text-align: center; font: inherit; font-weight: 700;
+  }
+  input { font: 1.35rem ui-monospace, monospace; letter-spacing: .25em; border-color: #aab2a6; color: inherit; }
+  input::placeholder { color: #8b948e; }
+  button, a { color: white; background: var(--green); cursor: pointer; text-decoration: none; }
+  a + button { color: var(--green); background: #edf4ec; border-color: #b4c5b6; }
+  a[hidden] + button { color: white; background: var(--green); border-color: var(--green); }
+  button:disabled { opacity: .6; cursor: wait; }
+  :focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+  #host { color: var(--green); overflow-wrap: anywhere; }
+  canvas { display: block; max-width: 100%; height: auto; margin: 1rem auto; image-rendering: pixelated; }
+  #error { color: #9d342b; }
+  #error:empty { display: none; }
+  footer { color: var(--muted); margin: 1rem .15rem; font-size: .83rem; }
+</style>
+<header><div class="brand"><svg aria-hidden="true" viewBox="-18 -18 136 136" class="brand-mark"><path fill="white" fill-rule="evenodd" d="M0,19 C0,13 6,11 16,11 C29,11 48.4,17 48.4,24 L48.4,81 Q48.4,86 49.6,89 C38,77 21,74 6,77 C2,77.8 0,75 0,71 Z M51.6,24 C51.6,17 71,11 84,11 C94,11 100,13 100,19 L100,71 C100,75 97.5,78 93,77 C77,74.5 61,78 50.4,89 Q51.6,86 51.6,81 Z M74,23 Q72,23 72,25 L72,32 L64,32 Q62,32 62,34 L62,38 Q62,40 64,40 L72,40 L72,48 Q72,50 74,50 L78,50 Q80,50 80,48 L80,40 L88,40 Q90,40 90,38 L90,34 Q90,32 88,32 L80,32 L80,25 Q80,23 78,23 Z M53,81 C62,54 85,67 97,50 C96,67 92,70 82,71 C67,72 59,75 53,81 Z"/></svg>开源阅读plus</div></header>
+<main>
+  <h1>书源授权</h1>
+  <ol aria-label="授权步骤">
+    <li aria-current="step">连接 Kindle</li><li>网站授权</li><li>设备验证</li>
+  </ol>
+  <article>
+    <form id="pair" autocomplete="off" hidden>
+      <label for="pin">输入 Kindle 上的 8 位访问码</label>
+      <p>请连接同一可信 Wi-Fi，并保持 Kindle 授权页面打开。</p>
+      <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" placeholder="00000000" required>
+      <button id="connect" type="submit">连接 Kindle</button>
+    </form>
+    <section id="site" hidden>
+      <h2 id="host" tabindex="-1" dir="ltr"></h2>
+      <p id="instructions"></p>
+      <canvas id="qr" aria-label="网站授权二维码" role="img" hidden></canvas>
+      <a id="open" target="_blank" rel="noopener noreferrer" hidden>前往网站授权 ↗</a>
+      <button id="confirm" type="button">已授权，通知 Kindle</button>
+    </section>
+    <section id="done" hidden>
+      <h2 tabindex="-1" id="sent">已通知 Kindle</h2>
+      <p id="next"></p>
+    </section>
+    <p role="status" id="status"></p>
+    <p role="alert" id="error"></p>
+    <noscript>请在浏览器启用 JavaScript 后重新打开此页面。</noscript>
+  </article>
+  <footer>请核对网站域名。只在对应网站或手机应用中登录，本页无需账号、密码或 Cookie。</footer>
+</main>
+<script>
+  'use strict';
+  const el = id => document.getElementById(id);
+  let code = '', mode = '';
+  function step(index) {
+    document.querySelectorAll('li').forEach((li, i) => {
+      if (i === index) li.setAttribute('aria-current', 'step');
+      else li.removeAttribute('aria-current');
+    });
+    ['pair', 'site', 'done'].forEach((id, i) => { el(id).hidden = i !== index; });
+    if (index) el(index === 1 ? 'host' : 'sent').focus();
+  }
+  function drawQR(data, size) {
+    if (!Number.isInteger(size) || size < 21 || size > 177 || size % 4 !== 1 ||
+        typeof data !== 'string' || data.length > 42000) throw Error();
+    const bits = atob(data);
+    if (bits.length !== size * size || /[^\x00\x01]/.test(bits)) throw Error();
+    const canvas = el('qr'), ctx = canvas.getContext('2d');
+    const scale = Math.max(1, Math.floor(Math.min(300, el('site').clientWidth) / (size + 8)));
+    canvas.width = canvas.height = (size + 8) * scale;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#000';
+    for (let i = 0; i < bits.length; i++) {
+      if (bits.charCodeAt(i)) ctx.fillRect((4 + i % size) * scale, (4 + Math.floor(i / size)) * scale, scale, scale);
+    }
+    canvas.hidden = false;
+  }
+  function showSite(data) {
+    const url = new URL(data.url);
+    if (!['scan', 'web', 'code'].includes(data.mode) || url.protocol !== 'https:' ||
+        !url.host || url.host !== data.host || url.username || url.password) throw Error();
+    mode = data.mode;
+    el('host').textContent = url.host;
+    step(1);
+    if (mode === 'scan') {
+      el('instructions').textContent = '请用对应的手机应用扫描下方二维码，确认授权后再通知 Kindle。';
+      drawQR(data.qr, data.size);
+    } else {
+      el('instructions').textContent = mode === 'code'
+        ? '在新页面获取授权码，返回这里通知 Kindle，然后在 Kindle 上输入授权码。'
+        : '在新页面完成网站授权后，回到这里通知 Kindle。仅在浏览器登录不会同步登录状态。';
+      if (mode === 'code') el('confirm').textContent = '已获取授权码，通知 Kindle';
+      el('open').href = url.href;
+      el('open').hidden = false;
+    }
+  }
+  async function send(confirm) {
+    const button = el(confirm ? 'confirm' : 'connect');
+    if (button.disabled) return;
+    el('pin').disabled = true;
+    button.disabled = true;
+    el('error').textContent = '';
+    el('status').textContent = confirm ? '正在通知 Kindle…' : '正在连接 Kindle…';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(confirm ? '/confirm' : '/challenge', {
+        method: 'POST', headers: {'X-Kindle-Code': code}, credentials: 'omit',
+        cache: 'no-store', redirect: 'error', referrerPolicy: 'same-origin', signal: controller.signal
+      });
+      if (!confirm && response.status === 403) {
+        el('error').textContent = '访问码无效，请核对 Kindle 当前显示的号码。';
+        step(0);
+        code = '';
+      } else if (!confirm && response.status === 200) {
+        showSite(await response.json());
+      } else if (confirm && response.status === 204) {
+        code = '';
+        el('open').removeAttribute('href');
+        el('qr').width = 0;
+        el('next').textContent = mode === 'code' ? '请在 Kindle 上输入授权码。' : '请在 Kindle 上查看验证结果。';
+        step(2);
+      } else throw Error();
+    } catch {
+      if (!confirm) { code = ''; step(0); }
+      el('error').textContent = confirm ? '未收到回复，请先查看 Kindle 上的验证状态。' :
+        '无法连接，请检查 Wi-Fi 和 Kindle 上的授权页面。若已过期，请重新开始授权。';
+    } finally {
+      clearTimeout(timer);
+      el('status').textContent = '';
+      button.disabled = false;
+      el('pin').disabled = false;
+    }
+  }
+  el('pair').addEventListener('submit', event => {
+    event.preventDefault();
+    code = el('pin').value;
+    el('pin').value = '';
+    send(false);
+  });
+  el('confirm').addEventListener('click', () => send(true));
+  if (/^#[0-9]{8}$/.test(location.hash)) code = location.hash.slice(1);
+  if (location.hash) history.replaceState(null, '', location.pathname);
+  if (code) send(false);
+  else step(0);
+</script>
+</html>

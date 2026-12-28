@@ -56,11 +56,13 @@ pagination_patch="$root/engine/reader-core-pagination.patch"
 epub_patch="$root/engine/reader-core-epub-deps.patch"
 webdav_patch="$root/engine/reader-core-webdav.patch"
 session_patch="$root/engine/reader-core-session.patch"
+des_patch="$root/engine/reader-core-des-deps.patch"
 if [ ! -f "$checkout/Cargo.lock" ] ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$pagination_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$epub_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$webdav_patch" >/dev/null 2>&1 ||
-   ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$session_patch" >/dev/null 2>&1; then
+   ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$session_patch" >/dev/null 2>&1 ||
+   ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$des_patch" >/dev/null 2>&1; then
     mkdir -p "$checkout"
     # Restore the pinned sources before replacing an older patch in this build cache.
     # The archive cannot overwrite the module added by the Kindle patch.
@@ -70,6 +72,7 @@ if [ ! -f "$checkout/Cargo.lock" ] ||
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$epub_patch"
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$webdav_patch"
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$session_patch"
+    patch -f -s --fuzz=0 -p1 -d "$checkout" < "$des_patch"
 fi
 if [ -n "${LEGADO_EXPECTED_CARGO_LOCK:-}" ] &&
    ! cmp -s "$LEGADO_EXPECTED_CARGO_LOCK" "$checkout/Cargo.lock"; then
@@ -84,6 +87,7 @@ cp "$root/engine/covers.rs" "$checkout/crates/reader-core/examples/kindle_covers
 cp "$root/engine/local_books.rs" "$checkout/crates/reader-core/examples/kindle_local_books.rs"
 cp "$root/engine/txt_import.rs" "$checkout/crates/reader-core/examples/kindle_txt_import.rs"
 cp "$root/engine/epub.rs" "$checkout/crates/reader-core/examples/kindle_epub.rs"
+cp "$root/engine/epub_reference.rs" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/epub_sections.rs" "$checkout/crates/reader-core/examples/kindle_epub_sections.rs"
 for module in import html docx rtf; do
     cp "$root/engine/document_$module.rs" "$checkout/crates/reader-core/examples/kindle_document_$module.rs"
@@ -94,12 +98,14 @@ cp "$root/engine/fixed_pages.rs" "$checkout/crates/reader-core/examples/kindle_f
 cp "$root/engine/fixed_epub.rs" "$checkout/crates/reader-core/examples/kindle_fixed_epub.rs"
 cp "$root/engine/imported-epub.css" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/update-key.hex" "$checkout/crates/reader-core/examples/"
-for module in source_tools app_update maintenance dictionaries source_reviews; do
+for module in source_tools app_update maintenance dictionaries source_reviews source_progress phone_reading; do
     cp "$root/engine/$module.rs" "$checkout/crates/reader-core/examples/kindle_$module.rs"
 done
 cp "$root/engine/upload.rs" "$checkout/crates/reader-core/examples/kindle_upload.rs"
 cp "$root/engine/upload.html" "$checkout/crates/reader-core/examples/"
+cp "$root/engine/authorize.html" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/sync_edits.rs" "$checkout/crates/reader-core/examples/kindle_sync_edits.rs"
+cp "$root/engine/sync_editions.rs" "$checkout/crates/reader-core/examples/kindle_sync_editions.rs"
 cp "$root/engine/sync.rs" "$checkout/crates/reader-core/examples/kindle_sync.rs"
 cp "$root/engine/shelf_groups.rs" "$checkout/crates/reader-core/examples/kindle_shelf_groups.rs"
 cp "$root/engine/shelf_exchange.rs" "$checkout/crates/reader-core/examples/kindle_shelf_exchange.rs"
@@ -123,6 +129,7 @@ cp "$root/engine/footnotes.rs" "$checkout/crates/reader-core/src/kindle_footnote
 cp "$root/engine/illustrations.rs" "$checkout/crates/reader-core/src/kindle_illustrations.rs"
 cp "$root/engine/java_regex.rs" "$checkout/crates/reader-core/src/kindle_java_regex.rs"
 cp "$root/engine/source_session.rs" "$checkout/crates/reader-core/src/kindle_source_session.rs"
+cp "$root/engine/site_cookie.rs" "$checkout/crates/reader-core/src/kindle_site_cookie.rs"
 cp "$root/engine/login_headers.rs" "$checkout/crates/reader-core/src/kindle_login_headers.rs"
 cp "$root/engine/script_cookies.rs" "$checkout/crates/reader-core/src/kindle_script_cookies.rs"
 cp "$root/engine/script_cache.rs" "$checkout/crates/reader-core/src/kindle_script_cache.rs"
@@ -141,6 +148,11 @@ cp "$root/engine/search_template.rs" "$checkout/crates/reader-core/src/crawler/k
 cp "$root/engine/script_http.rs" "$checkout/crates/reader-core/src/parser/kindle_script_http.rs"
 cp "$root/engine/script_http.js" "$checkout/crates/reader-core/src/parser/kindle_script_http.js"
 cp "$root/engine/script_login.rs" "$checkout/crates/reader-core/src/parser/kindle_script_login.rs"
+cp "$root/engine/source_login.rs" "$checkout/crates/reader-core/src/parser/kindle_source_login.rs"
+cp "$root/engine/source_web.rs" "$checkout/crates/reader-core/src/parser/kindle_source_web.rs"
+cp "$root/engine/source_browser.rs" "$checkout/crates/reader-core/src/parser/kindle_source_browser.rs"
+cp "$root/engine/source_phone.rs" "$checkout/crates/reader-core/src/parser/kindle_source_phone.rs"
+cp "$root/engine/source_grant.rs" "$checkout/crates/reader-core/src/parser/kindle_source_grant.rs"
 cp "$root/engine/script_request.rs" "$checkout/crates/reader-core/src/parser/kindle_script_request.rs"
 cp "$root/engine/script_request.js" "$checkout/crates/reader-core/src/parser/kindle_script_request.js"
 

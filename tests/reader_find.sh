@@ -10,6 +10,9 @@ if [[ $(uname) == Darwin ]]; then flags+=(-Wl,-dead_strip); else flags+=(-Wl,--g
     tests/audit_document_limits.c native/core/chapter/document.c native/core/protocol/json_util.c \
     native/core/reader/layout.c -lm -o "$work/document-limits"
 "$work/document-limits"
+"${CC:-cc}" -O1 -Inative/core tests/epub_image_fit.c native/core/reader/{layout,epub_hyphen}.c \
+    native/core/vendor/liblinebreak/{linebreak,linebreakdata,linebreakdef}.c -lm -pthread -o "$work/image-fit"
+"$work/image-fit"
 "${CC:-cc}" -O1 -Inative -Inative/core -Inative/core/eink -Inative/core/ui "${flags[@]}" \
     tests/reader_find.c tests/text_keyboard.c tests/reader_themes.c native/reader_find.c native/reader_chrome.c native/reader_script.c \
     native/book.c native/worker.c native/epub.c native/epub_document.c native/image.c native/core/eink/draw.c native/annotations.c native/text_projection.c \

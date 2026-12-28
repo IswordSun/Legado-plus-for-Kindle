@@ -1,14 +1,14 @@
 {
   "items": [
     {
-      "name": "Kindle-Legado 阅读",
+      "name": "开源阅读plus",
       "action": "/bin/sh",
       "params": "/mnt/us/kindle-legado/start.sh",
       "exitmenu": true,
       "status": false
     },
     {
-      "name": "Kindle-Legado 恢复原厂界面",
+      "name": "开源阅读plus 恢复原厂界面",
       "action": "/bin/sh",
       "params": "/mnt/us/kindle-legado/start.sh --recover",
       "exitmenu": true,

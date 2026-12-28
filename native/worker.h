@@ -17,6 +17,8 @@ typedef struct {
     size_t length;
     size_t capacity;
     FILE *sidecar;
+    /* Foreground requests only. Exchange challenges on a private socket. */
+    int interactive;
 } kl_worker;
 
 /* The worker owns at most one child. Initialize it to zero before first use. */

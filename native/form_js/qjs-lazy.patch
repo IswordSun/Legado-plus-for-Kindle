@@ -1,0 +1,227 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -673,7 +673,9 @@
+     uint8_t super_allowed : 1;
+     uint8_t arguments_allowed : 1;
+     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
+-    /* XXX: 5 bits available */
++    uint8_t needs_finalization : 1; /* nested function, no frame or IC yet */
++    uint8_t finalization_failed : 1; /* also guards against re-entry */
++    /* XXX: 3 bits available */
+     uint8_t *byte_code_buf; /* (self pointer) */
+     int byte_code_len;
+     JSAtom func_name;
+@@ -14816,6 +14818,8 @@
+ static void print_func_name(JSFunctionBytecode *b);
+ #endif
+
++static __exception int finalize_bytecode(JSContext *ctx, JSFunctionBytecode *b);
++
+ /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValue func_obj,
+                                JSValue this_obj, JSValue new_target,
+@@ -14899,6 +14903,8 @@
+                          argv, flags);
+     }
+     b = p->u.func.function_bytecode;
++    if (unlikely(b->needs_finalization) && finalize_bytecode(caller_ctx, b))
++        return JS_EXCEPTION;
+
+     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
+         arg_allocated_size = b->arg_count;
+@@ -17604,6 +17610,8 @@
+     init_list_head(&sf->var_ref_list);
+     p = JS_VALUE_GET_OBJ(func_obj);
+     b = p->u.func.function_bytecode;
++    if (unlikely(b->needs_finalization) && finalize_bytecode(ctx, b))
++        return -1;
+     sf->is_strict_mode = b->is_strict_mode;
+     sf->cur_pc = b->byte_code_buf;
+     arg_buf_len = max_int(b->arg_count, argc);
+@@ -20389,29 +20397,39 @@
+     return (atom * 0x9e370001) >> (32 - hash_bits);
+ }
+
+-static void emit_ic(JSParseState *s, JSAtom atom)
++/* Collect IC keys from the final, reachable property opcodes during
++   frame analysis. Parsing still emits normal, reference-owning atoms. */
++#define emit_ic(s, atom) ((void)0)
++
++static __exception int collect_ic(JSContext *ctx, JSInlineCache **pic, JSAtom atom)
+ {
+     uint32_t h;
+-    JSContext *ctx;
+-    JSInlineCache *ic;
++    JSInlineCache *ic = *pic;
+     JSInlineCacheHashSlot *ch;
+
+-    ic = s->cur_func->ic;
+-    ctx = s->ctx;
+-    if (ic->count + 1 >= ic->capacity && resize_ic_hash(ctx, ic))
+-        return;
++    if (!ic) {
++        *pic = ic = init_ic(ctx);
++        if (!ic)
++            return -1;
++    }
+     h = get_index_hash(atom, ic->hash_bits);
+     for (ch = ic->hash[h]; ch != NULL; ch = ch->next)
+         if (ch->atom == atom)
+-            return;
++            return 0;
++    if (ic->count + 1 >= ic->capacity) {
++        if (resize_ic_hash(ctx, ic))
++            return -1;
++        h = get_index_hash(atom, ic->hash_bits);
++    }
+     ch = js_malloc(ctx, sizeof(*ch));
+     if (unlikely(!ch))
+-        return;
++        return -1;
+     ch->atom = JS_DupAtom(ctx, atom);
+     ch->index = 0;
+     ch->next = ic->hash[h];
+     ic->hash[h] = ch;
+     ic->count += 1;
++    return 0;
+ }
+
+ static int update_label(JSFunctionDef *s, int label, int delta)
+@@ -28439,7 +28457,6 @@
+     //fd->pc2line_last_line_num = line_num;
+     //fd->pc2line_last_pc = 0;
+
+-    fd->ic = init_ic(ctx);
+     return fd;
+ }
+
+@@ -32006,16 +32023,15 @@
+ }
+
+ static __exception int compute_stack_size(JSContext *ctx,
+-                                          JSFunctionDef *fd,
+-                                          int *pstack_size)
++                                          const uint8_t *bc_buf, int bc_len,
++                                          int *pstack_size, JSInlineCache **pic)
+ {
+     StackSizeState s_s, *s = &s_s;
+     int i, diff, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level;
+     const JSOpCode *oi;
+-    const uint8_t *bc_buf;
++    JSInlineCache *ic = NULL;
+
+-    bc_buf = fd->byte_code.buf;
+-    s->bc_len = fd->byte_code.size;
++    s->bc_len = bc_len;
+     /* bc_len > 0 */
+     s->stack_level_tab = js_malloc(ctx, sizeof(s->stack_level_tab[0]) *
+                                    s->bc_len);
+@@ -32076,6 +32092,12 @@
+             }
+         }
+         switch(op) {
++        case OP_get_field:
++        case OP_get_field2:
++        case OP_put_field:
++            if (collect_ic(ctx, &ic, get_u32(bc_buf + pos + 1)))
++                goto fail;
++            break;
+         case OP_tail_call:
+         case OP_tail_call_method:
+         case OP_return:
+@@ -32191,14 +32213,50 @@
+     js_free(ctx, s->pc_stack);
+     js_free(ctx, s->catch_pos_tab);
+     js_free(ctx, s->stack_level_tab);
++    if (ic && rebuild_ic(ctx, ic))
++        goto fail_ic;
++    *pic = ic;
+     *pstack_size = s->stack_len_max;
+     return 0;
+  fail:
+     js_free(ctx, s->pc_stack);
+     js_free(ctx, s->catch_pos_tab);
+     js_free(ctx, s->stack_level_tab);
+-    *pstack_size = 0;
++ fail_ic:
++    if (ic)
++        free_ic(ctx->rt, ic);
++    return -1;
++}
++
++/* Only the control-flow walk and inline caches are deferred. Parsing,
++   name/closure resolution, constant pools and labels are already complete.
++   Publish only a fully analysed frame, shared by all closures of this body. */
++static __exception int finalize_bytecode(JSContext *ctx, JSFunctionBytecode *b)
++{
++    int stack_size;
++
++    if (b->finalization_failed) {
++        JS_ThrowInternalError(ctx, "function finalization failed");
++        goto fail;
++    }
++    b->finalization_failed = TRUE;
++    if (compute_stack_size(ctx, b->byte_code_buf, b->byte_code_len,
++                           &stack_size, &b->ic))
++        goto fail;
++    b->stack_size = stack_size;
++    b->finalization_failed = FALSE;
++    b->needs_finalization = FALSE;
++    return 0;
++ fail:
++#ifdef __wasm__
++    /* Under the form worker's hard heap cap even an Error object may be
++       unavailable. Abort this isolated instance instead of allowing a
++       script catch or Promise handler to turn an OOM into a valid form. */
++    __builtin_trap();
++#else
++    JS_SetUncatchableError(ctx, ctx->rt->current_exception, TRUE);
+     return -1;
++#endif
+ }
+
+ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
+@@ -32332,7 +32390,9 @@
+     if (resolve_labels(ctx, fd))
+         goto fail;
+
+-    if (compute_stack_size(ctx, fd, &stack_size) < 0)
++    stack_size = 0;
++    if (!fd->parent && compute_stack_size(ctx, fd->byte_code.buf,
++                                          fd->byte_code.size, &stack_size, &fd->ic))
+         goto fail;
+
+     function_size = sizeof(*b);
+@@ -32420,11 +32480,7 @@
+     b->realm = JS_DupContext(ctx);
+     b->ic = fd->ic;
+     fd->ic = NULL;
+-    rebuild_ic(ctx, b->ic);
+-    if (b->ic->count == 0) {
+-      free_ic(ctx->rt, b->ic);
+-      b->ic = NULL;
+-    }
++    b->needs_finalization = (fd->parent != NULL);
+
+     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+
+@@ -34022,6 +34078,9 @@
+     uint32_t flags;
+     int idx, i;
+
++    /* Never serialize a placeholder stack size into the built-in DOM. */
++    if (b->needs_finalization && finalize_bytecode(s->ctx, b))
++        return -1;
+     bc_put_u8(s, BC_TAG_FUNCTION_BYTECODE);
+     flags = idx = 0;
+     bc_set_flags(&flags, &idx, b->has_prototype, 1);
+@@ -55936,7 +55995,8 @@
+             break;
+         }
+     }
+-    assert(cr != NULL);
++    if (unlikely(!cr))
++        return; /* leave the uncached opcode and original atom intact */
+     i = cr->index;
+     do {
+         if (sh == cr->shape[i]) {

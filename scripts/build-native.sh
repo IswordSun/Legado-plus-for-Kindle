@@ -40,16 +40,29 @@ case "$target" in
         freetype_libs=("$deps/lib/libfreetype.a")
         for source in eink/{eink,draw}.c input/{input,input_events}.c \
                       device/{lipc,network,profile,power,frontlight,warmth,wifi_task,status}.c \
-                      ui/{text_input,text_keyboard,status_view,clipboard}.c reader/selection.c; do
+                      ui/{text_input,text_keyboard,status_view,clipboard}.c reader/selection.c vendor/qrcodegen.c; do
             sources+=("$core/$source")
         done
-        sources+=("$root/native/library.c" "$root/native/shelf_controls.c" "$root/native/wifi_networks.c" "$root/native/wifi_picker.c" "$root/native/downloads.c" "$root/native/reader_settings.c"
+        sources+=("$root/native/browser_assist.c" "$root/native/source_login.c" "$root/native/library.c" "$root/native/shelf_controls.c" "$root/native/wifi_networks.c" "$root/native/wifi_picker.c" "$root/native/downloads.c" "$root/native/reader_settings.c"
                   "$root/native/app_settings.c" "$root/native/power.c" "$root/native/wallpaper.c" "$root/native/reviews.c"
                   "$root/native/reader_find.c" "$root/native/annotations.c" "$root/native/dictionary.c")
         output_name=kindle-legado
         ;;
     *) echo "Usage: $0 [host|kindlepw2|kindlehf]" >&2; exit 2 ;;
 esac
+
+if [ "$target" != host ] && [ "${KL_TEST_SOURCE_LOGIN:-0}" = 1 ]; then
+    # The scripted reader includes both units to exercise the actual event loop.
+    ui_sources=("$root/tests/source_login_ui.c" "$root/tests/source_login_library.c")
+    for source in "${sources[@]}"; do
+        case "$source" in
+            "$root/native/reader.c"|"$root/native/source_login.c"|"$root/native/library.c") continue ;;
+        esac
+        ui_sources+=("$source")
+    done
+    "${compiler[@]}" "${flags[@]}" "${ui_sources[@]}" "${freetype_libs[@]}" -pthread -lm -o "$output/login-ui"
+    exit 0
+fi
 
 if [ "$target" != host ] && [ "${KL_CODE_OBFUSCATION:-0}" = 1 ]; then
     source_staging=$(mktemp -d "$output/obfuscation.XXXXXX")

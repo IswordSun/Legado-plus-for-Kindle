@@ -11,8 +11,8 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const API: &str = "https://api.github.com/repos/IswordSun/Kindle-Legado/releases/latest";
-const RELEASES: &str = "https://github.com/IswordSun/Kindle-Legado/releases/";
+const API: &str = "https://api.github.com/repos/IswordSun/Legado-plus-for-Kindle/releases/latest";
+const RELEASES: &str = "https://github.com/IswordSun/Legado-plus-for-Kindle/releases/";
 const MIRRORS: [&str; 2] = ["https://ghfile.geekertao.top/", "https://gh-proxy.com/"];
 const MAX_PACKAGE: u64 = 256 << 20;
 const MAX_EXPANDED: u64 = 512 << 20;
@@ -84,6 +84,7 @@ impl Release {
         let sig = hex::decode(v["signature"].as_str()?).ok()?;
         let r = serde_json::from_value::<Self>(v).ok()?.validate()?;
         let message = format!(
+            // Wire identifier shared with already deployed clients and scripts/sign-update.py.
             "Kindle-Legado/update/1\n{}\n{}\n{}\n",
             r.version, r.bytes, r.sha256
         );
@@ -123,7 +124,7 @@ fn client(redirect: bool) -> Result<Client> {
         .no_proxy()
         .http1_only()
         .https_only(true)
-        .user_agent("Kindle-Legado-Updater")
+        .user_agent("Legado-plus-for-Kindle-Updater")
         .no_gzip()
         .no_brotli()
         .no_deflate()

@@ -68,11 +68,41 @@ enum Layer {
 static LOCAL: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(Mutex::default);
 
 #[derive(Default, Deserialize, Serialize)]
-struct SourceValues {
+pub(crate) struct SourceValues {
+    // Not exposed as a named or default script variable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sites: Values<crate::kindle_source_session::site_cookie::Credential>,
     default: Option<String>,
     named: Values<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     captured: Option<Captured>,
+}
+
+#[cfg(unix)]
+impl SourceValues {
+    // Browser window state is optional. Reserve room for credentials and
+    // settings, including ordinary variable writes after a browser login.
+    pub(crate) fn encode_for_file(&mut self, updated_site: Option<&str>) -> io::Result<Vec<u8>> {
+        use crate::kindle_source_session::site_cookie::Credential;
+        let mut bytes = serde_json::to_vec(&self)?;
+        // Up to 16 sites. Discard the new window first, then the largest
+        // remaining areas. Never truncate a key or touch a cookie jar.
+        while bytes.len() > MAX_FILE {
+            let candidate = self.sites.iter_mut().filter_map(|(site, entry)| {
+                let Credential::Web { local, .. } = entry else { return None };
+                if local.is_empty() { return None; }
+                let size: usize = local.iter().map(|(k, v)| k.len() + v.len()).sum();
+                Some(((Some(site.as_str()) == updated_site, size), local))
+            }).max_by_key(|(priority, _)| *priority);
+            let Some((_, area)) = candidate else {
+                return Err(io::Error::other("source script cache exceeds its size limit"));
+            };
+            area.clear();
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, &self)?;
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,7 +139,7 @@ impl SourceVariables {
             let mut values = serde_json::from_slice(&file.read(MAX_FILE)?).unwrap_or_default();
             let (result, changed) = apply(&mut values);
             if changed {
-                file.publish(&encode(&values)?)?;
+                file.publish(&values.encode_for_file(None)?)?;
             }
             return Ok(result);
         }

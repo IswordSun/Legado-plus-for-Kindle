@@ -3,7 +3,6 @@ use base64::Engine as _;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
@@ -24,7 +23,12 @@ pub(super) const MAX_IMAGE: usize = 2 * 1024 * 1024;
 pub(super) const MAX_RASTER: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: usize = 8 * 1024 * 1024;
 const MAX_IMAGES_PER_CHAPTER: usize = 64;
+const MAX_SVG_PER_CHAPTER: usize = 12;
+const INLINE_SVG_SIDE: usize = 1536;
 pub(super) const MAX_CHAPTERS: usize = 4096;
+// Match native/book.c for both spine and navigation. Conversion pipelines
+// retain their own tighter limits on generated sections and illustrations.
+const MAX_EPUB_ENTRIES: usize = 16384;
 pub(super) const FIXED_INDEX: &str = "epub-fixed.json";
 const MAX_NAVIGATION_SCAN: usize = 8 * 1024 * 1024;
 const NAVIGATION_VERSION: u8 = 7;
@@ -79,12 +83,21 @@ pub(super) struct Navigation {
     headings: Vec<NavigationHeading>,
 }
 
-// Only these two manifest types can supply linked styles and external notes.
 // Keep exact normalized names so undeclared ZIP entries stay inaccessible.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct ReadingResources {
     css: BTreeSet<String>,
     xhtml: BTreeSet<String>,
+    // Older indexes only tracked styles and external notes. Load their SVG
+    // declarations on demand without reimporting or changing the book ID.
+    #[serde(default)]
+    svg: Option<BTreeSet<String>>,
+}
+
+impl Default for ReadingResources {
+    fn default() -> Self {
+        Self { css: BTreeSet::new(), xhtml: BTreeSet::new(), svg: Some(BTreeSet::new()) }
+    }
 }
 
 impl ReadingResources {
@@ -92,6 +105,7 @@ impl ReadingResources {
         match media {
             "text/css" => { self.css.insert(path); }
             "application/xhtml+xml" => { self.xhtml.insert(path); }
+            "image/svg+xml" => { self.svg.get_or_insert_with(BTreeSet::new).insert(path); }
             _ => {}
         }
     }
@@ -243,7 +257,7 @@ pub(super) fn bounded_archive<R: Read + Seek>(mut input: R, limit: usize) -> Res
 }
 
 pub(super) fn archive<R: Read + Seek>(input: R) -> Result<ZipArchive<R>, Box<dyn Error>> {
-    bounded_archive(input, 16384)
+    bounded_archive(input, MAX_EPUB_ENTRIES)
 }
 
 pub(super) fn member<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -293,29 +307,7 @@ fn caption(text: &str, limit: usize) -> String {
     title[..title.floor_char_boundary(limit)].to_owned()
 }
 
-// Resolve publication-relative links against the container root without using the host filesystem.
-pub(super) fn reference(base: &str, href: &str) -> Option<(String, String)> {
-    let href = href.trim();
-    let (raw_path, raw_fragment) = href.split_once('#').unwrap_or((href, ""));
-    if href.is_empty() || raw_path.contains('?') { return None; }
-    let path = urlencoding::decode(raw_path).ok()?;
-    let fragment = urlencoding::decode(raw_fragment).ok()?;
-    if path.starts_with('/') || path.split('/').next().is_some_and(|part| part.contains(':')) ||
-        path.contains('\\') || path.chars().any(char::is_control) ||
-        fragment.chars().any(char::is_control) { return None; }
-    if path.is_empty() { return (!base.is_empty()).then(|| (base.to_owned(), fragment.into_owned())); }
-    let mut parts = Vec::new();
-    if let Some((parent, _)) = base.rsplit_once('/') { parts.extend(parent.split('/')); }
-    for part in path.split('/') {
-        match part {
-            "" | "." => (),
-            ".." => { parts.pop()?; }
-            part => parts.push(part),
-        }
-    }
-    let path = parts.join("/");
-    (!path.is_empty() && path.len() <= 512).then(|| (path, fragment.into_owned()))
-}
+include!("epub_reference.rs");
 
 fn navigation_link(find: &mut impl FnMut(&str) -> Option<usize>, base: &str, href: &str, title: String, depth: usize)
     -> Option<Navigation>
@@ -350,7 +342,7 @@ fn from_nav(text: &str, base: &str, find: &mut impl FnMut(&str) -> Option<usize>
             .count().saturating_sub(1);
         let mut seen_headings = HashSet::new();
         for anchor in toc.select(&link) {
-            if entries.len() >= MAX_CHAPTERS { break; }
+            if entries.len() >= MAX_EPUB_ENTRIES { break; }
             let title = navigation_caption(anchor);
             let Some(mut entry) = navigation_link(find, base, anchor.attr("href").unwrap_or_default(), title,
                                                   depth(anchor)) else { continue; };
@@ -371,37 +363,68 @@ fn from_nav(text: &str, base: &str, find: &mut impl FnMut(&str) -> Option<usize>
     entries
 }
 
-fn without_ncx_public_doctype(text: &str) -> Cow<'_, str> {
-    // The shared XML parser handles SYSTEM declarations but not the EPUB 2 PUBLIC declaration.
-    // An NCX catalogue never needs to load the external DTD.
-    if let Some(start) = text.find("<!DOCTYPE ncx") {
-        if let Some(end) = text[start..].find('>').map(|end| start + end) {
-            let declaration = &text[start..end];
-            if declaration.split_ascii_whitespace().nth(2) == Some("PUBLIC") &&
-                !declaration.contains('[') {
-                return Cow::Owned(format!("{}{}", &text[..start], &text[end + 1..]));
-            }
-        }
-    }
-    Cow::Borrowed(text)
-}
-
+// Large anthologies can have many more navigation points than XHTML files.
+// Scan in document order, keeping only the current label and no XML tree.
+// quick-xml does not fetch the EPUB 2 public DTD or resolve external entities.
 fn from_ncx(text: &str, base: &str, find: &mut impl FnMut(&str) -> Option<usize>) -> Result<Vec<Navigation>, Box<dyn Error>> {
-    let text = without_ncx_public_doctype(text);
-    let xml = parser::parse(&text)?;
-    let map = child(xml_root(&xml, "ncx")?, "navMap").ok_or("missing NCX map")?;
-    let mut stack: Vec<_> = children(map).collect::<Vec<_>>().into_iter().rev().map(|node| (node, 0)).collect();
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().expand_empty_elements = true;
     let mut entries = Vec::new();
-    while let Some((node, depth)) = stack.pop() {
-        if entries.len() >= MAX_CHAPTERS { break; }
-        if node.name().local_part() != "navPoint" { continue; }
-        let title = child(node, "navLabel").and_then(|label| child(label, "text"))
-            .map(|text| caption(&xml_text(text), 180)).unwrap_or_default();
-        if let Some(href) = child(node, "content").and_then(|content| content.attribute_value("src")) {
-            if let Some(entry) = navigation_link(find, base, href, title, depth) { entries.push(entry); }
+    let mut depth = 0usize;
+    let mut in_map = false;
+    let mut found_map = false;
+    let mut point = 0usize;
+    let mut in_label = false;
+    let mut title = String::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) => {
+                depth += 1;
+                if depth > 128 { return Err("excessive NCX nesting".into()); }
+                let name = tag.local_name();
+                match name.as_ref() {
+                    b"ncx" if depth == 1 => {}
+                    _ if depth == 1 => return Err("invalid NCX root".into()),
+                    b"navMap" if depth == 2 => { in_map = true; found_map = true; }
+                    b"navPoint" if in_map && depth == point + 3 => {
+                        point += 1;
+                        title.clear();
+                    }
+                    b"navLabel" if point > 0 && depth == point + 3 => in_label = true,
+                    b"content" if point > 0 && depth == point + 3 && !title.is_empty() => {
+                        if let Some(src) = tag.try_get_attribute("src")? {
+                            let href = src.decode_and_unescape_value(reader.decoder())?;
+                            if let Some(entry) = navigation_link(find, base, &href, caption(&title, 180), point - 1) {
+                                if entries.len() == MAX_EPUB_ENTRIES { return Err("too many NCX entries".into()); }
+                                entries.push(entry);
+                            }
+                        }
+                        title.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(tag) => {
+                match tag.local_name().as_ref() {
+                    b"navLabel" if depth == point + 3 => in_label = false,
+                    b"navPoint" if point > 0 && depth == point + 2 => point -= 1,
+                    b"navMap" if depth == 2 => in_map = false,
+                    _ => {}
+                }
+                depth -= 1;
+            }
+            Event::Text(t) if in_label && depth == point + 4 => title.push_str(&t.decode()?),
+            Event::CData(t) if in_label && depth == point + 4 => title.push_str(&t.decode()?),
+            Event::GeneralRef(t) if in_label && depth == point + 4 => {
+                let entity = format!("&{};", t.decode()?);
+                title.push_str(&quick_xml::escape::unescape(&entity)?);
+            }
+            Event::Eof => break,
+            _ => {}
         }
-        stack.extend(children(node).collect::<Vec<_>>().into_iter().rev().map(|node| (node, depth + 1)));
     }
+    if !found_map || depth != 0 { return Err("missing or incomplete NCX map".into()); }
     Ok(entries)
 }
 
@@ -419,13 +442,13 @@ fn complete_navigation<R: Read + Seek>(book: &mut Publication, zip: &mut ZipArch
         let Ok(file) = zip.by_name(&chapter.path) else { continue; };
         let size = file.size();
         drop(file);
-        if size > remaining as u64 || book.navigation.len() == MAX_CHAPTERS { break; }
+        if size > remaining as u64 || book.navigation.len() == MAX_EPUB_ENTRIES { break; }
         remaining -= size as usize;
         let Ok(text) = text_member(zip, &chapter.path, MAX_MARKUP) else { continue; };
         let document = Html::parse_document(&text);
         let mut seen = HashSet::new();
         for entry in document.select(&headings) {
-            if book.navigation.len() == MAX_CHAPTERS { break; }
+            if book.navigation.len() == MAX_EPUB_ENTRIES { break; }
             let fragment = entry.attr("id").unwrap_or_default();
             if fragment.is_empty() || fragment.chars().any(char::is_control) {
                 continue;
@@ -448,7 +471,7 @@ fn complete_navigation<R: Read + Seek>(book: &mut Publication, zip: &mut ZipArch
     if book.navigation.is_empty() { return; }
     let covered: HashSet<_> = book.navigation.iter().map(|point| point.index).collect();
     for (index, chapter) in book.chapters.iter().enumerate() {
-        if book.navigation.len() == MAX_CHAPTERS { break; }
+        if book.navigation.len() == MAX_EPUB_ENTRIES { break; }
         if !covered.contains(&index) {
             book.navigation.push(Navigation { index, title: chapter.title.clone(), fragment: String::new(),
                 depth: 0, numbered_heading: false, headings: Vec::new() });
@@ -705,7 +728,7 @@ fn inspect_archive<R: Read + Seek>(mut zip: ZipArchive<R>, fallback_title: &str,
             }
             continue;
         }
-        if chapters.len() == MAX_CHAPTERS { return Err("too many EPUB spine members".into()); }
+        if chapters.len() == MAX_EPUB_ENTRIES { return Err("too many EPUB spine members".into()); }
         let (chapter, page) = read_spine(&mut zip, item.ok_or("missing EPUB spine member")?, properties, chapters.len())?;
         fixed.push(page);
         chapters.push(chapter);
@@ -716,11 +739,11 @@ fn inspect_archive<R: Read + Seek>(mut zip: ZipArchive<R>, fallback_title: &str,
     let mut supplemental = Vec::new();
     let mut read_navigation = |zip: &mut ZipArchive<R>, nav: &ManifestItem, ncx: bool|
         -> Result<Vec<Navigation>, Box<dyn Error>> {
-        let text = text_member(zip, &nav.path, MAX_MARKUP)?;
+        let text = text_member(zip, &nav.path, if ncx { MAX_NAVIGATION_SCAN } else { MAX_MARKUP })?;
         let mut find = |path: &str| {
             if let Some(index) = indices.get(path) { return Some(*index); }
             let index = chapters.len() + supplemental.len();
-            if index >= MAX_CHAPTERS { return None; }
+            if index >= MAX_EPUB_ENTRIES { return None; }
             let (item, properties, before) = candidates.remove(path)?;
             let (chapter, page) = read_spine(zip, item, properties, index).ok()?;
             indices.insert(&item.path, index);
@@ -743,7 +766,7 @@ fn inspect_archive<R: Read + Seek>(mut zip: ZipArchive<R>, fallback_title: &str,
     // The remaining supplemental documents are addressable from the body.
     for path in supplemental_order {
         let index = chapters.len() + supplemental.len();
-        if index >= MAX_CHAPTERS { break; }
+        if index >= MAX_EPUB_ENTRIES { break; }
         if indices.contains_key(path) { continue; }
         let Some((item, properties, before)) = candidates.remove(path) else { continue; };
         if let Ok((chapter, page)) = read_spine(&mut zip, item, properties, index) {
@@ -888,7 +911,7 @@ pub(super) fn toc(book: &Publication, url: &str) -> Value {
     let numbered = book.navigation.iter().any(|point| point.index < book.chapters.len() && point.numbered_heading);
     let mut chapter_number = 0;
     let mut navigation = Vec::with_capacity(book.navigation.len());
-    let mut heading_budget = MAX_CHAPTERS.saturating_sub(book.navigation.len());
+    let mut heading_budget = MAX_EPUB_ENTRIES.saturating_sub(book.navigation.len());
     for point in &book.navigation {
         let Some(&chapter) = reading_indices.get(point.index) else { continue; };
         for heading in point.headings.iter().take(heading_budget) {
@@ -949,7 +972,8 @@ fn cache_image<R: Read + Seek>(zip: &mut ZipArchive<R>, directory: &Path, path: 
     -> Result<PathBuf, Box<dyn Error>>
 {
     let pixels = image.width * image.height;
-    let scaled = image.bytes > MAX_IMAGE || pixels > budget;
+    let vector = extension == "svg";
+    let scaled = vector || image.bytes > MAX_IMAGE || pixels > budget;
     let (target, width, height) = if scaled {
         let ratio = ((budget.min(1986 * 2648) as f64 / pixels as f64).sqrt())
             .min(4096. / image.width.max(image.height) as f64).min(1.);
@@ -961,7 +985,8 @@ fn cache_image<R: Read + Seek>(zip: &mut ZipArchive<R>, directory: &Path, path: 
     } else { (base.with_extension(extension), image.width, image.height) };
     if target.is_file() { return Ok(target); }
     let bytes = if scaled {
-        let png = super::fixed_pages::epub_image(directory, path, width, height)?;
+        let media = if vector { fixed_epub::Media::Svg } else { fixed_epub::Media::Image };
+        let png = super::fixed_pages::epub_image(directory, path, media, width, height)?;
         if !covers::image_dimensions(&png).is_some_and(|(w, h)| w <= width && h <= height) {
             return Err("invalid scaled EPUB image".into());
         }
@@ -1097,7 +1122,7 @@ fn read_resources<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<ReadingReso
     let manifest = child(xml_root(&xml, "package")?, "manifest").ok_or("missing EPUB manifest")?;
     let mut members = ReadingResources::default();
     for item in children(manifest).filter(|entry| entry.name().local_part() == "item") {
-        let Some(media @ ("text/css" | "application/xhtml+xml")) = item.attribute_value("media-type") else { continue };
+        let Some(media @ ("text/css" | "application/xhtml+xml" | "image/svg+xml")) = item.attribute_value("media-type") else { continue };
         if let Some((name, _)) = item.attribute_value("href").and_then(|href| reference(&path, href)) {
             members.insert(name, media);
         }
@@ -1275,6 +1300,7 @@ pub(super) fn read_chapter<R: Read + Seek>(zip: &mut ZipArchive<R>, book: &mut P
     if let Some(directory) = directory {
         let links = Selector::parse("img, image").expect("constant selector");
         let mut candidates = HashMap::new();
+        let mut vectors = 0;
         for node in doc.select(&links) {
             let href = node.attr("src").or_else(|| node.attr("data-src")).or_else(|| node.attr("xlink:href"))
                 .or_else(|| node.attr("href")).or_else(|| {
@@ -1283,19 +1309,35 @@ pub(super) fn read_chapter<R: Read + Seek>(zip: &mut ZipArchive<R>, book: &mut P
                 });
             let Some(href) = href else { continue };
             if candidates.len() >= MAX_IMAGES_PER_CHAPTER { break; }
-            if candidates.contains_key(href) { continue; }
+            if href.len() >= 2048 || candidates.contains_key(href) { continue; }
             if let Some((path, _)) = reference(&origin, href) {
                 if let Some(extension) = book.images.get(&path) {
                     if let Ok(info) = raster_info(zip, &path) {
-                        candidates.insert(href, (path, extension, info));
+                        candidates.insert(href, (path, extension.as_str(), info));
                     }
+                } else if vectors < MAX_SVG_PER_CHAPTER && zip.index_for_name(&path).is_some() {
+                    if book.reading_resources.as_ref().and_then(|r| r.svg.as_ref()).is_none() {
+                        book.reading_resources = Some(read_resources(zip).unwrap_or_default());
+                    }
+                    if !book.reading_resources.as_ref().and_then(|r| r.svg.as_ref())
+                        .is_some_and(|members| members.contains(&path)) { continue; }
+                    let Ok(file) = zip.by_name_raw(path.as_bytes()) else { continue; };
+                    if !file.is_file() || file.encrypted() || file.size() > MAX_FIXED_MARKUP as u64 ||
+                        !matches!(file.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+                        continue;
+                    }
+                    // Reserve a square in the chapter budget. The isolated page
+                    // decoder fits the SVG into it and emits an unpadded PNG.
+                    let info = Raster { bytes: file.size() as usize, width: INLINE_SVG_SIDE, height: INLINE_SVG_SIDE };
+                    candidates.insert(href, (path, "svg", info));
+                    vectors += 1;
                 }
             }
         }
         // Match the native reader's per-chapter pixel budget. Keep small art
         // unchanged and share the remaining space among the larger images.
         let mut candidates: Vec<_> = candidates.into_iter().collect();
-        candidates.sort_by_key(|(_, (_, _, info))| info.width * info.height);
+        candidates.sort_by_key(|(href, (_, _, info))| (info.width * info.height, *href));
         let mut left = MAX_IMAGE_PIXELS;
         for (i, (href, (path, extension, info))) in candidates.iter().enumerate() {
             let budget = left / (candidates.len() - i);

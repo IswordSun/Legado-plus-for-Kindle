@@ -76,7 +76,14 @@ impl Scope {
                 if size >= entry.0 { *entry = (size, cookie.value().to_owned()); }
             }
         }
-        if let Some(name) = key.filter(|s| !s.is_empty()) {
+        for (name, reference) in super::site_cookie::references(&self.source, &url).unwrap_or_default() {
+            fields.insert(name, (usize::MAX, reference));
+        }
+        let key = key.filter(|s| !s.is_empty());
+        if fields.is_empty() || key.is_some_and(|name| !fields.contains_key(name)) {
+            crate::parser::js::source_login::phone::missing_cookie(&url);
+        }
+        if let Some(name) = key {
             return fields.remove(name).map(|(_, value)| value);
         }
         let value = fields.into_iter().map(|(k, (_, v))| format!("{k}={v}"))
@@ -162,7 +169,11 @@ pub(crate) fn install<'js>(
         pairs(&header).is_some_and(|values| merger.change(&site, Change::Merge(values)))
     }))?;
     let remove = Function::new(ctx.clone(), move |site: String, key: Opt<Option<String>>| {
-        scope.change(&site, Change::Remove(key.0.flatten().as_deref()));
+        let name = key.0.flatten();
+        if let Some(url) = address(&site) {
+            super::site_cookie::remove(&scope.source, &url, name.as_deref());
+        }
+        scope.change(&site, Change::Remove(name.as_deref()));
         ""
     })?;
     cookie.set("removeCookie", remove.clone())?;

@@ -1,4 +1,4 @@
-//! Login headers set by a source script live only for the current app session.
+//! Login headers use volatile storage until an explicit login succeeds.
 //! They are independent of form fields, book variables and HTTP cookie jars.
 use super::SourceFile;
 use reqwest::{header::{HeaderName, HeaderValue}, redirect::Policy, Url};
@@ -42,6 +42,7 @@ fn store(source: &str, raw: &str) -> Option<()> {
     if let Some(file) = SourceFile::open("KL_SOURCE_SESSION", "login", source) {
         let _lock = file.lock().ok()?;
         if raw.is_empty() {
+            if file.pending.is_some() { return file.publish(&[]).ok(); }
             return match std::fs::remove_file(&file.file) {
                 Ok(()) => Some(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(()),

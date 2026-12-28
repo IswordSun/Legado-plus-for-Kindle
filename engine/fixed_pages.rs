@@ -217,10 +217,10 @@ pub(super) fn install(directory: &Path, original: &Path, extension: &str, fallba
 }
 
 // Use the same isolated, memory-limited rasterizer for large inline illustrations.
-pub(super) fn epub_image(directory: &Path, path: &str, width: usize, height: usize)
+pub(super) fn epub_image(directory: &Path, path: &str, media: fixed_epub::Media, width: usize, height: usize)
     -> Result<Vec<u8>, Box<dyn Error>>
 {
-    let page = fixed_epub::Page::cover(path, fixed_epub::Media::Image);
+    let page = fixed_epub::Page::cover(path, media);
     let args = fixed_epub::View::single(0, &page).arguments([width, height, 0, 0, 0, 0].map(|n| n.to_string()));
     decoder("epub-cover", &directory.join("book.epub"), &args, width * height + 128 * 1024)
 }

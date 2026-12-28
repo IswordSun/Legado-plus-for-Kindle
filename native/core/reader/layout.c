@@ -719,6 +719,25 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                         join=0;row=y;prefix_end=0;occupied=0;
                     }
                 }
+                /* Keep a short lead-in and its illustration together when an
+                   auto-sized EPUB image would miss by only a few lines.
+                   Reserve a line for the caption if it follows. Never shrink
+                   an image by more than a fifth or override publisher sizing. */
+                if(c->epub_word_spacing && prior && !prior->image && !art->float_side &&
+                   !art->flags && !art->sizing.width && !art->sizing.height &&
+                   row>available-h && h>available/2){
+                    int room=available-row;
+                    size_t next=art->end;
+                    while(next<len && newline((unsigned char)s[next])) ++next;
+                    int caption=next<len && (image+1==image_count || images[image+1].start>next);
+                    if(caption && room-after_gap-c->line_height>=h-h/5)
+                        room-=after_gap+c->line_height;
+                    if(room>=h-h/5){
+                        w=(int)(((int64_t)w*room+h/2)/h);
+                        if(w<1)w=1;
+                        h=room;
+                    }
+                }
                 if(!viewport&&row>available-h){
                     if(!adjoining)break;
                     y=row_next>float_bottom?row_next:float_bottom;

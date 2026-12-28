@@ -1,0 +1,60 @@
+--- a/source/svg/svg-run.c
++++ b/source/svg/svg-run.c
+@@ -1458,5 +1458,5 @@
+ 			fz_strlcat(path, href_att, sizeof path);
+ 			fz_urldecode(path);
+
+-			buf = fz_read_archive_entry(ctx, doc->zip, path);
++			buf = fz_try_read_archive_entry(ctx, doc->zip, path);
+ 		}
+--- a/source/html/html-imp.h
++++ b/source/html/html-imp.h
+@@ -580,4 +580,5 @@
+ 			fz_link *svg_links; /* normalized to the image bounds */
+ 			const char *usemap;
++			fz_xml *svg_origin; /* retained by fixed_xml until layout finishes */
+ 		};
+ 	} content;
+--- a/source/html/html-parse.c
++++ b/source/html/html-parse.c
+@@ -768,5 +768,5 @@
+
+ static void generate_image(fz_context *ctx, fz_html_box *box, fz_image *img, struct genstate *g,
+-	const char *usemap, fz_link **links)
++	fz_xml *node, fz_link **links)
+ {
+ 	fz_html_box *flow = find_flow_encloser(ctx, box);
+@@ -787,4 +787,13 @@
+ 		if (image_flow)
+ 		{
++			const char *usemap = g->fixed_epub ? fz_xml_att(node, "usemap") : NULL;
++			const char *src = g->fixed_epub ? fz_xml_att(node, "src") : NULL;
++			const char *ext = src ? strrchr(src, '.') : NULL;
++			image_flow->content.svg_origin = NULL;
++			if (g->fixed_epub && (links || (ext && !fz_strcasecmp_ascii(ext, ".svg"))))
++			{
++				image_flow->content.svg_origin = node;
++				g->has_image_maps = 1;
++			}
+ 			image_flow->content.usemap = usemap;
+ 			if (usemap && strchr(usemap, '#')) g->has_image_maps = 1;
+@@ -1346,5 +1355,4 @@
+
+ 	int w, h;
+-	const char *usemap = g->fixed_epub ? fz_xml_att(node, "usemap") : NULL;
+ 	const char *w_att = fz_xml_att(node, "width");
+ 	const char *h_att = fz_xml_att(node, "height");
+@@ -1375,5 +1383,5 @@
+ 			img_inline_box = new_box(ctx, g, node, BOX_INLINE, &local_style);
+ 			append_box(ctx, root_box, img_inline_box);
+-			generate_image(ctx, img_inline_box, img, g, usemap, links);
++			generate_image(ctx, img_inline_box, img, g, node, links);
+ 		}
+ 		else
+@@ -1386,5 +1394,5 @@
+ 			img_inline_box = new_box(ctx, g, NULL, BOX_INLINE, &local_style);
+ 			append_box(ctx, root_box, img_inline_box);
+-			generate_image(ctx, img_inline_box, img, g, usemap, links);
++			generate_image(ctx, img_inline_box, img, g, node, links);
+ 		}
+ 	}

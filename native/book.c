@@ -236,7 +236,7 @@ static char *display_label(kl_core_json_span field) {
 static int chapter(const char *json, size_t length, void *context) {
     kl_book *book = context;
     enum { URL, NAME, VOLUME, OPENING, LINEAR_BEFORE, FIXED_PAGE, FIXED_ORIENTATION,
-           ORIENTATION, BYTES, HASH, DISPLAY_NAME, DISPLAY_VOLUME, IS_VIP, VIP, OFFLINE_READY, NEW_CHAPTER };
+           ORIENTATION, BYTES, HASH, DISPLAY_NAME, DISPLAY_VOLUME, IS_VIP, VIP, OFFLINE_READY, NEW_CHAPTER, DEVICE_RESUME };
     kl_core_json_field fields[] = {
         [URL] = {.key = "url"},
         [NAME] = {.key = "name"},
@@ -254,6 +254,7 @@ static int chapter(const char *json, size_t length, void *context) {
         [VIP] = {.key = "vip"},
         [OFFLINE_READY] = {.key = "offlineReady"},
         [NEW_CHAPTER] = {.key = "newChapter"},
+        [DEVICE_RESUME] = {.key = "deviceResume"},
     };
     if (kl_core_json_fields(json, length, fields, sizeof(fields) / sizeof(fields[0]))) return -1;
     char url[KL_URL_CAP], name[256], volume[256], opening[KL_URL_CAP];
@@ -282,6 +283,9 @@ static int chapter(const char *json, size_t length, void *context) {
     (void)kl_core_json_span_bool(fields[OFFLINE_READY].value, &next.offline_ready);
     if (!kl_core_json_span_bool(fields[NEW_CHAPTER].value, &next.new_chapter) && next.new_chapter)
         book->new_count++;
+    int resume;
+    if (!kl_core_json_span_bool(fields[DEVICE_RESUME].value, &resume) && resume)
+        book->device_resume = book->device_resume ? SIZE_MAX : book->count + 1;
     int read_orientation = kl_core_json_span_int(fields[FIXED_ORIENTATION].value, &orientation);
     if (read_orientation) read_orientation = kl_core_json_span_int(fields[ORIENTATION].value, &orientation);
     if (!read_orientation && orientation >= 1 && orientation <= 2)
@@ -512,6 +516,8 @@ int kl_book_take_toc(kl_book *book, const kl_worker *worker) {
     book->count = toc.count;
     book->new_count = toc.new_count;
     book->linear_count = toc.linear_count;
+    book->device_resume = strcmp(book->source, KL_LOCAL_SOURCE) && toc.device_resume <= toc.linear_count
+        ? toc.device_resume : 0;
     book->capacity = toc.capacity;
     book->navigation = toc.navigation;
     book->navigation_count = toc.navigation_count;
@@ -977,18 +983,26 @@ int kl_book_read_position(const char *path, const char *expected_source, const c
 }
 
 size_t kl_book_position(const kl_book *book, const char *path, kl_position *position) {
+    size_t remote = book->device_resume ? book->device_resume - 1 : 0;
     if (kl_book_read_position(path, book->source, book->toc_url, position)) {
         /* Start at the beginning only on first open. For an unreadable or
            mismatched position let the user pick a chapter before saving. */
         struct stat info;
-        if (stat(path, &info)) return errno == ENOENT ? 0 : SIZE_MAX;
+        if (stat(path, &info)) return errno == ENOENT ? remote : SIZE_MAX;
         /* A directory at the save path blocks writes but contains no
            position to protect. Still allow reading in unsaved mode. */
         return S_ISDIR(info.st_mode) ? 0 : SIZE_MAX;
     }
     if (!book->linear_count || strcmp(position->finished_chapter, book->chapters[book->linear_count - 1].url))
         position->finished_chapter[0] = '\0';
-    return kl_book_find_chapter(book, position->chapter);
+    size_t local = kl_book_find_chapter(book, position->chapter);
+    /* A provider has chapter precision only. Never discard a finer local
+       offset within the same chapter or move the user backwards. */
+    if (remote > local && local < book->linear_count) {
+        *position = (kl_position){.px = position->px};
+        return remote;
+    }
+    return local;
 }
 
 static FILE *begin_save(const char *path, char *temp, size_t capacity) {

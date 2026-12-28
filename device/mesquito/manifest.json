@@ -1,9 +1,9 @@
 {
   "minVersion": 1,
-  "version": 1,
+  "version": 2,
   "waf": false,
   "id": "tech.isword.legado",
-  "name": "开源阅读",
+  "name": "开源阅读plus",
   "author": "isword",
   "description": "书源、书架与离线阅读",
   "icon": "icon.png",

@@ -1,8 +1,10 @@
 //! Distinguish a chapter's continuation links from the other chapters in its pager.
-use super::{page_key, read_verified_cache, BookService};
+use super::{page_address, page_key, read_verified_cache, BookService, FetchResponse};
 use crate::dto::ChapterItem;
+use scraper::{Html, Selector};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use url::Url;
 
 pub(crate) enum Catalog<'a> {
     Live(&'a [ChapterItem]),
@@ -48,12 +50,78 @@ impl Boundaries {
 
     fn new<'a>(urls: impl Iterator<Item = &'a str>) -> Self {
         let mut keys: Vec<_> = urls.map(|url| key(&page_key(url))).collect();
-        keys.sort_unstable();
+        // Preserve the last chapter in the index, without a second copy of the catalog.
+        if let Some((_, rest)) = keys.split_last_mut() {
+            rest.sort_unstable();
+        }
         Self(keys)
     }
 
     pub(super) fn contains(&self, page: &str) -> bool {
-        !self.0.is_empty() && self.0.binary_search(&key(page)).is_ok()
+        self.0.split_last().is_some_and(|(last, rest)| {
+            let page = key(page);
+            *last == page || rest.binary_search(&page).is_ok()
+        })
+    }
+
+    // A path alone cannot identify a continuation like "part/end". Require
+    // both a verified last chapter and the source's actual anchor, not a
+    // script result or a similarly named link elsewhere in the document.
+    pub(super) fn next_anchor(
+        &self,
+        chapter: &str,
+        rule: Option<&str>,
+        page: &FetchResponse,
+        links: &[String],
+    ) -> Option<String> {
+        if self.0.last()? != &key(&page_key(chapter)) || links.is_empty() {
+            return None;
+        }
+        let selector = rule?.trim().strip_suffix("@href")?.trim();
+        let selector = Selector::parse(selector.strip_prefix("@css:").unwrap_or(selector)).ok()?;
+        let base = Url::parse(&page.url).ok()?;
+        if !same_origin(chapter, &base) || !page.body.trim_start().starts_with('<') {
+            return None;
+        }
+        let document = Html::parse_document(&page.body);
+        let mut result = None;
+        for anchor in document.select(&selector) {
+            if anchor.value().name() != "a"
+                || !matches!(
+                    anchor.text().collect::<String>().trim(),
+                    "下一页" | "下一頁"
+                )
+            {
+                continue;
+            }
+            let Some(raw) = anchor.attr("href").map(str::trim) else {
+                continue;
+            };
+            if raw.is_empty() || raw.contains(['{', '}', '<', '>']) || raw.contains("@js:") {
+                continue;
+            }
+            let Ok(mut url) = base.join(raw) else {
+                continue;
+            };
+            url.set_fragment(None);
+            let address = url.as_str();
+            if !same_origin(chapter, &url)
+                || self.contains(address)
+                || address == page_address(&page.url)
+                || !links
+                    .iter()
+                    .any(|link| link.split('#').next() == Some(address))
+            {
+                continue;
+            }
+            // Duplicate controls at the top and bottom are common. Two
+            // different destinations are ambiguous, so don't guess.
+            if result.as_deref().is_some_and(|first| first != address) {
+                return None;
+            }
+            result = Some(address.to_owned());
+        }
+        result
     }
 
     async fn cached(root: &Path, path: &Path) -> Option<Self> {
@@ -79,6 +147,13 @@ impl Boundaries {
         }
         Some(keys)
     }
+}
+
+pub(super) fn same_origin(chapter: &str, url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && Url::parse(page_address(chapter)).is_ok_and(|first| first.origin() == url.origin())
 }
 
 // A download can launch a separate worker for each chapter. Keep one bounded,
@@ -126,7 +201,7 @@ mod session {
 
         pub(super) fn open(path: &Path) -> Option<Self> {
             Some(Self {
-                file: SourceFile::open("KL_SOURCE_SESSION", "chapter-pages", "v1")?,
+                file: SourceFile::open("KL_SOURCE_SESSION", "chapter-pages", "v2")?,
                 stamp: Self::stamp(path)?,
             })
         }

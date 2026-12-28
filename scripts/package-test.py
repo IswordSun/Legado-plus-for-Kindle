@@ -24,13 +24,21 @@ TARGETS = {"kindlepw2": ("armv7-unknown-linux-musleabi", 0x200),
 APP = "kindle-legado"
 EXTENSION = f"extensions/{APP}"
 STORE_CARD = "apps/tech.isword.legado"
+# Scriptlets reads the display title from # Name. Keep installed paths stable
+# so USB upgrades replace the existing library entries in place.
 DOCUMENT_LAUNCHERS = {
     "documents/开源阅读.sh": ("device/documents/start.sh", ""),
     "documents/开源阅读恢复.sh": ("device/documents/recover.sh", " --recover"),
 }
+LEGACY_COVER = f"{APP}/assets/document-cover-v2.png"
+PLUS_COVER = f"{APP}/assets/document-cover-v3.png"
+PLUS_ARTWORK = {
+    PLUS_COVER: ("device/assets/document-cover-v3.png", 0o644),
+    f"{APP}/assets/developer-avatar.png": ("device/assets/developer-avatar.png", 0o644),
+}
 LAUNCH_ASSETS = {
     f"{APP}/assets/launch-icon.png": ("device/assets/launch-icon.png", 0o644),
-    f"{APP}/assets/document-cover-v2.png": ("device/assets/document-cover-v2.png", 0o644),
+    LEGACY_COVER: ("device/assets/document-cover-v2.png", 0o644),
     f"{STORE_CARD}/icon.png": ("device/assets/launch-icon.png", 0o644),
     f"{STORE_CARD}/manifest.json": ("device/mesquito/manifest.json", 0o644),
     f"{STORE_CARD}/index.html": ("device/mesquito/index.html", 0o644),
@@ -42,6 +50,8 @@ CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 CRATE_DIRECTORY = "dependencies/crates"
 CARGO_CONFIG_PATH = "rebuild/cargo-config.toml"
 CARGO_LOCK_PATH = "rebuild/Cargo.lock"
+VECTOR_CRATE = "engine/vector"
+VECTOR_LOCK_PATH = f"project/{VECTOR_CRATE}/Cargo.lock"
 CARGO_CONFIG = b'''[source.crates-io]
 replace-with = "kindle-legado"
 
@@ -73,6 +83,7 @@ EMOJI_SHA = "cd07743a4c93d8da929afdd28c1d368f11da478a1093146a13610081c2a58440"
 NATIVE_DEPS = "dependencies/native"
 UPLOAD_FIREWALL = f"{APP}/bin/wifi-upload-firewall.sh"
 STB_NOTICE = "licenses/stb-image.txt"
+QR_NOTICE = "licenses/qrcodegen-MIT.txt"
 ANDROID_CHINESE_NOTICE = f"{APP}/licenses/Quick-Chinese-Transfer-Apache-2.0.txt"
 TOOLCHAIN_NOTICES = ("Rust-stdlib-COPYRIGHT.html", "Zig-MIT.txt", "musl-COPYRIGHT.txt")
 TOOLCHAIN_RECORD = "tools.json"
@@ -219,9 +230,15 @@ def check_stripped_sections(data):
             raise ValueError("installation binary retains symbols or debug information")
 
 
-def check_launch_assets(read):
-    cover = f"/mnt/us/{APP}/assets/document-cover-v2.png"
-    if f"# Icon: {cover}" not in read("documents/开源阅读.sh").decode("utf-8").splitlines():
+def with_plus_artwork(files):
+    updated = dict(files)
+    updated.update({name: mode for name, (_, mode) in PLUS_ARTWORK.items()})
+    return updated
+
+
+def check_launch_assets(read, plus=False):
+    cover = PLUS_COVER if plus else LEGACY_COVER
+    if f"# Icon: /mnt/us/{cover}" not in read("documents/开源阅读.sh").decode("utf-8").splitlines():
         raise ValueError("invalid document cover path")
     store = json.loads(read(f"{STORE_CARD}/manifest.json"))
     store_uri = f"app://tech.hackerdude.shell_integration.launcher/mnt/us/{STORE_CARD}/start-store.sh"
@@ -231,6 +248,12 @@ def check_launch_assets(read):
         raise ValueError("invalid Mesquito card paths")
     if read(f"{APP}/assets/launch-icon.png") != read(f"{STORE_CARD}/icon.png"):
         raise ValueError("startup and Mesquito icons differ")
+    if plus:
+        if read(LEGACY_COVER) != read(PLUS_COVER):
+            raise ValueError("legacy document launcher would display different artwork")
+        for asset in PLUS_ARTWORK:
+            if not read(asset).startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError(f"invalid launcher artwork {asset}")
 
 
 def write_archive(path, files, metadata):
@@ -273,6 +296,21 @@ def verify(path):
         if schema not in INSTALL_SCHEMAS or kind not in ("install", "source"):
             raise ValueError("unknown test-package format")
         install_files = INSTALL_SCHEMAS[schema]
+        plus = manifest.get("plusArtwork") is True
+        if plus:
+            if schema < 3:
+                raise ValueError("launcher artwork requires document and store launchers")
+            install_files = with_plus_artwork(install_files)
+            if kind == "source" and any(not records.get(f"project/{path}", {}).get("bytes")
+                                        for path, _ in PLUS_ARTWORK.values()):
+                raise ValueError("source archive is missing launcher artwork")
+        if manifest.get("nativeQrCode") is True:
+            install_files = {**install_files, f"{APP}/{QR_NOTICE}": 0o644}
+            paths = ([f"project/native/core/{path}" for path in
+                      (QR_NOTICE, "vendor/qrcodegen.c", "vendor/qrcodegen.h")]
+                     if kind == "source" else [f"{APP}/{QR_NOTICE}"])
+            if any(not records.get(path, {}).get("bytes") for path in paths):
+                raise ValueError("archive is missing a QR code component or its notice")
         if "mobiVersion" in manifest:
             version = manifest["mobiVersion"]
             checksum = manifest.get("mobiArchiveSha256", "")
@@ -401,7 +439,7 @@ def verify(path):
                             lines[-1] != f"exec /bin/sh {launcher}{args}"):
                         raise ValueError(f"invalid document launcher {name}")
             if schema >= 3:
-                check_launch_assets(archive.read)
+                check_launch_assets(archive.read, plus)
         elif schema >= 4 or manifest.get("offlineCargoRegistry"):
             verify_cargo_registry(archive, manifest)
     return manifest
@@ -454,6 +492,15 @@ def locked_registry(lock):
             raise ValueError(f"unsupported Cargo source for {package['name']}")
         registry[package["name"], package["version"]] = package["checksum"]
     return registry
+
+
+def merge_registry(worker, vector):
+    # A local registry has one index record and one archive per name/version,
+    # even if reader-core and the renderer pin it independently.
+    for key in worker.keys() & vector.keys():
+        if worker[key] != vector[key]:
+            raise ValueError(f"conflicting Cargo.lock checksums for {key[0]} {key[1]}")
+    return worker | vector
 
 
 def index_path(name):
@@ -515,7 +562,17 @@ def verify_cargo_registry(archive, manifest):
     else:
         with tarfile.open(fileobj=io.BytesIO(data)) as upstream:
             lock = upstream.extractfile(f"legado-{revision}/Cargo.lock").read()
-    registry = locked_registry(lock.decode())
+    vector = {}
+    if "vectorCargoLockSha256" in manifest or VECTOR_LOCK_PATH in manifest["files"]:
+        required = [f"project/{VECTOR_CRATE}/{path}" for path in ("Cargo.toml", "src/lib.rs", "src/font_face.rs")]
+        required.extend((VECTOR_LOCK_PATH, "project/engine/epub_reference.rs"))
+        if any(not manifest["files"].get(path, {}).get("bytes") for path in required):
+            raise ValueError("source archive is missing the SVG renderer or its lockfile")
+        vector_lock = archive.read(VECTOR_LOCK_PATH)
+        if digest(vector_lock) != manifest.get("vectorCargoLockSha256"):
+            raise ValueError("SVG renderer Cargo.lock checksum mismatch")
+        vector = locked_registry(vector_lock.decode())
+    registry = merge_registry(locked_registry(lock.decode()), vector)
     if archive.read(CARGO_CONFIG_PATH) != CARGO_CONFIG:
         raise ValueError("unexpected offline Cargo configuration")
     groups = index_groups(registry)
@@ -540,29 +597,42 @@ def verify_cargo_registry(archive, manifest):
                        if path.startswith(f"{CRATE_DIRECTORY}/") and path.endswith(".crate")}
     if actual_archives != expected_archives:
         raise ValueError("offline Cargo archives differ from the Rust dependency inventories")
+    for name, version in vector:
+        if f"{CRATE_DIRECTORY}/{name}-{version}.crate" not in actual_archives:
+            raise ValueError(f"missing locked SVG dependency {name} {version}")
 
 
-def cargo_sources(engine):
-    versions = {}
-    licenses = {}
-    registry = locked_registry((engine / "Cargo.lock").read_text())
+def collect_crates(engine, package_name, registry, versions, licenses):
     for kind, (target, _) in TARGETS.items():
         tree = command("cargo", "tree", "--locked", "--offline", "--manifest-path", str(engine / "Cargo.toml"),
-                       "-p", "reader-core", "--target", target, "--edges", "normal,build,dev", "--prefix", "none",
+                       "-p", package_name, "--target", target, "--edges", "normal,build,dev", "--prefix", "none",
                        "--format", "{p}|{l}")
         for line in tree.splitlines():
             package, license_name = line.split("|", 1)
             name, version, *_ = package.split()
             key = (name, version.removeprefix("v"))
             if key not in registry:
-                if name == "reader-core":
+                if name == package_name:
                     continue
                 raise ValueError(f"unaccounted Cargo source {package}")
             versions.setdefault(key, set()).add(kind)
             licenses[key] = license_name.removesuffix(" (*)")
+
+
+def cargo_sources(engine, vector=None):
+    versions = {}
+    licenses = {}
+    registry = locked_registry((engine / "Cargo.lock").read_text())
+    collect_crates(engine, "reader-core", registry, versions, licenses)
+    resolution = set()
+    if vector is not None:
+        svg = locked_registry((vector / "Cargo.lock").read_text())
+        collect_crates(vector, "legado-vector", svg, versions, licenses)
+        registry = merge_registry(registry, svg)
+        # Include any optional crates used only for resolving this smaller lock.
+        resolution.update(svg.keys() - versions.keys())
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
     cache = cargo_home / "registry/cache"
-    resolution = set()
     for line in (ROOT / "release/rust-resolution-crates.txt").read_text().splitlines():
         if line and not line.startswith("#"):
             name, version = line.split()
@@ -593,6 +663,14 @@ def cargo_sources(engine):
                     notices.extend(f"\n--- {member.name} ---\n".encode())
                     notices.extend(package_source.extractfile(member).read())
                     notices.extend(b"\n")
+            # The pinned Zune crates ship the notice in the source header.
+            if not files and name in ("zune-core", "zune-jpeg"):
+                path = f"{name}-{version}/src/lib.rs"
+                header, end, _ = package_source.extractfile(path).read(2048).partition(b"*/")
+                if not end or not header.startswith(b"/*") or b"Copyright" not in header:
+                    raise ValueError(f"missing copyright header in {path}")
+                files.append(path)
+                notices.extend(f"\n--- {path} ---\n".encode() + header + end + b"\n")
         components.append({"name": name, "version": version, "license": licenses[name, version],
                            "sha256": checksum, "targets": sorted(versions[name, version]),
                            "archive": filename, "notices": files})
@@ -609,11 +687,19 @@ def launcher_inputs(project, launcher_revision):
     optional = {
         **{name: (source, 0o755) for name, (source, _) in DOCUMENT_LAUNCHERS.items()},
         **LAUNCH_ASSETS,
+        **PLUS_ARTWORK,
     }
+    # Online upgrades replace assets, but leave the existing Scriptlets files
+    # outside the app directory intact. Their original # Icon must still work.
+    def cover_alias(install):
+        if PLUS_COVER in install:
+            install[LEGACY_COVER] = install[PLUS_COVER]
+        return install
+
     if not launcher_revision:
         install = {name: ((project / source).read_bytes(), mode)
                    for name, (source, mode) in optional.items() if (project / source).is_file()}
-        return install, {}
+        return cover_alias(install), {}
 
     available = set(command("git", "-C", str(ROOT), "ls-tree", "-r", "--name-only", launcher_revision,
                             "--", *(source for source, _ in optional.values())).splitlines())
@@ -625,7 +711,7 @@ def launcher_inputs(project, launcher_revision):
         item = (subprocess.check_output(["git", "-C", str(ROOT), "show", f"{launcher_revision}:{source}"]), mode)
         install[name] = item
         sources[f"project/{source}"] = item
-    return install, sources
+    return cover_alias(install), sources
 
 
 def package(build, version, output, launcher_ref, require_stripped=False, menu_font=None):
@@ -655,7 +741,8 @@ def package(build, version, output, launcher_ref, require_stripped=False, menu_f
     mobi_record = re.search(r"^mobi_version=([0-9.]+)$", worker_script, re.M)
     page_script = root / "scripts/build-pages.sh"
     cargo_lock = (engine / "Cargo.lock").read_bytes()
-    crates, rust, rust_notices, resolution = cargo_sources(engine)
+    vector = root / VECTOR_CRATE
+    crates, rust, rust_notices, resolution = cargo_sources(engine, vector if vector.is_dir() else None)
     runtime_files = with_shared_font_paths(RUNTIME) if shared_fonts else RUNTIME
     emoji_files = with_shared_font_paths(EMOJI_FILES) if shared_fonts else EMOJI_FILES
     emoji_font = SHARED_FONT_PATHS[EMOJI_FONT] if shared_fonts else EMOJI_FONT
@@ -757,6 +844,9 @@ def package(build, version, output, launcher_ref, require_stripped=False, menu_f
                 "tools": tools}
     if require_stripped:
         metadata["binarySymbols"] = "stripped"
+    if PLUS_COVER in install:
+        metadata["plusArtwork"] = True
+        install_files = with_plus_artwork(install_files)
     if shared_fonts:
         metadata["fontLayout"] = "shared"
     if menu_font is not None:
@@ -768,9 +858,15 @@ def package(build, version, output, launcher_ref, require_stripped=False, menu_f
         metadata["androidChineseDictionary"] = True
         install[ANDROID_CHINESE_NOTICE] = (android_chinese.read_bytes(), 0o644)
         install_files = {**install_files, ANDROID_CHINESE_NOTICE: 0o644}
+    if (core / "vendor/qrcodegen.c").is_file():
+        metadata["nativeQrCode"] = True
+        install[f"{APP}/{QR_NOTICE}"] = ((core / QR_NOTICE).read_bytes(), 0o644)
+        install_files = {**install_files, f"{APP}/{QR_NOTICE}": 0o644}
     if emoji_font in install:
         metadata["emojiFontSha256"] = digest(install[emoji_font][0])
-    corresponding = {**source_tree(root, "project", {".build"}), **launcher_sources, **crates}
+    corresponding = {**source_tree(root, "project", {".build", "target"}), **launcher_sources, **crates}
+    if vector.is_dir():
+        metadata["vectorCargoLockSha256"] = digest(corresponding[VECTOR_LOCK_PATH][0])
     if mobi_record:
         metadata.update(mobiVersion=mobi_version, mobiArchiveSha256=mobi_sha)
         corresponding[f"dependencies/{mobi_filename}"] = (mobi_archive, 0o644)

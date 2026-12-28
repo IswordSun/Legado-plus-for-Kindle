@@ -1,0 +1,21 @@
+[package]
+name = "legado-vector"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+cssparser = "0.31"
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "raster-images"] }
+imagesize = "0.13"
+ttf-parser = { version = "0.25", default-features = false }
+urlencoding = "2.1"
+
+[profile.release]
+strip = "symbols"
+opt-level = 2
+panic = "abort"

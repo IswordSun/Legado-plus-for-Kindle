@@ -11,7 +11,10 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[serde(rename_all = "camelCase")]
 pub(super) struct Source {
     book_source_url: String,
+    #[serde(default)]
     rule_review: Value,
+    #[serde(default)]
+    login_ui: Value,
 }
 
 // The native reader returns this small value unchanged when a thread opens.
@@ -37,7 +40,7 @@ pub(super) async fn load(core: &ReaderCore, source: &str) -> Option<Source> {
         .ok()?;
     let mut s: Source = serde_json::from_str(&raw).ok()?;
     if let Some(text) = s.rule_review.as_str() {
-        s.rule_review = serde_json::from_str(text).ok()?;
+        s.rule_review = serde_json::from_str(text).unwrap_or(Value::Null);
     }
     Some(s)
 }
@@ -252,6 +255,23 @@ fn attach_replies(
 }
 
 impl Source {
+    pub(super) fn progress(&self) -> Option<super::source_progress::Progress> {
+        super::source_progress::Progress::from_rule(&self.book_source_url, &self.login_ui)
+    }
+
+    async fn read_page(&self, url: Url, referer: &str) -> Result<Vec<u8>> {
+        if let Some(value) = self.rule_review.get("deviceOrigin") {
+            let origin = value.as_str().ok_or("invalid review origin")?.to_owned();
+            let source = self.book_source_url.clone();
+            return tokio::task::spawn_blocking(move || {
+                reader_core::parser::js::source_login::device_request(
+                    &source, &origin, url, None, super::reviews::MAX_BODY, std::time::Duration::from_secs(8)
+                )
+            }).await?.map_err(|_| "personal review unavailable".into());
+        }
+        super::reviews::read(&super::reviews::client()?, url.as_str(), referer).await
+    }
+
     pub(super) fn flags(&self) -> u8 {
         rules::flags(&self.book_source_url, &self.rule_review)
     }
@@ -283,8 +303,7 @@ impl Source {
             ("{{paraData}}", encoded(data)),
         ];
         let url = rules::resolve(&self.book_source_url, template, &vars).ok_or("invalid review URL")?;
-        let client = super::reviews::client()?;
-        let response = super::reviews::read(&client, url.as_str(), chapter).await?;
+        let response = self.read_page(url.clone(), chapter).await?;
         // A category archive can contain the entire chapter, but the
         // discussion may live only on its permalink. Follow at most one
         // same-origin link selected by the rule, never an arbitrary redirect.
@@ -306,7 +325,7 @@ impl Source {
         if target == url {
             return Ok(response);
         }
-        super::reviews::read(&client, target.as_str(), url.as_str()).await
+        self.read_page(target, url.as_str()).await
     }
 
     fn origin(&self) -> usize {

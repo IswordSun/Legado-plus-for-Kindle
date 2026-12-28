@@ -196,6 +196,124 @@ static void html_links(fz_context *ctx, fz_html_box *box, html_navigation *nav) 
     }
 }
 
+typedef struct {
+    fz_context *ctx;
+    fz_archive *archive;
+    fz_buffer *entry;
+} vector_source;
+
+/* One borrowed entry at a time. No MuPDF longjmp may cross the Rust stack.
+ * A NULL name requests the decoder's built-in fallback, never a host file. */
+static size_t vector_read(void *opaque, const char *name, size_t limit, const unsigned char **out) {
+    vector_source *source = opaque;
+    fz_context *ctx = source->ctx;
+    fz_stream *stream = NULL;
+    fz_var(stream);
+    fz_drop_buffer(ctx, source->entry);
+    source->entry = NULL;
+    if (!name) {
+        int length = 0, face = 0;
+        *out = fz_lookup_cjk_font(ctx, FZ_ADOBE_GB, &length, &face);
+        return length > 0 && (size_t)length <= limit ? (size_t)length : 0;
+    }
+    if (!limit || !*name || *name == '/' || strchr(name, ':') || strchr(name, '\\')) return 0;
+    fz_try(ctx) {
+        unsigned char chunk[8192];
+        stream = fz_open_archive_entry(ctx, source->archive, name);
+        source->entry = fz_new_buffer(ctx, 0);
+        size_t n;
+        while ((n = fz_read(ctx, stream, chunk, sizeof(chunk))) != 0) {
+            if (n > limit - source->entry->len)
+                fz_throw(ctx, FZ_ERROR_LIMIT, "oversized SVG resource");
+            fz_append_data(ctx, source->entry, chunk, n);
+        }
+    }
+    fz_always(ctx) fz_drop_stream(ctx, stream);
+    fz_catch(ctx) {
+        fz_ignore_error(ctx);
+        fz_drop_buffer(ctx, source->entry);
+        source->entry = NULL;
+        return 0;
+    }
+    *out = source->entry->data;
+    return source->entry->len;
+}
+
+extern int kl_paint_svg(const unsigned char *, size_t, unsigned char *, unsigned, unsigned,
+    float, float, const char *, unsigned, const char *, void *,
+    size_t (*)(void *, const char *, size_t, const unsigned char **));
+
+/* The archive parser has already collected links in document coordinates.
+ * Replace only the paint operations, without changing the page or link boxes. */
+static fz_image *vector_image(fz_context *ctx, fz_archive *archive, const char *path,
+                              fz_buffer *source, float w, float h, int vw, int vh,
+                              unsigned ordinal, const char *src) {
+    check_size(ctx, w, h);
+    float scale = fminf(vw / w, vh / h);
+    int width = fmaxf(1, roundf(w * scale)), height = fmaxf(1, roundf(h * scale));
+    if (width * height > KL_FIXED_NATIVE_PIXELS) return NULL;
+    fz_pixmap *pixels = fz_new_pixmap(ctx, fz_device_rgb(ctx), width, height, NULL, 1);
+    fz_image *image = NULL;
+    fz_var(image);
+    fz_try(ctx) {
+        vector_source assets = {ctx, archive, NULL};
+        int ok = pixels->stride == 4 * width &&
+            kl_paint_svg(source->data, source->len, pixels->samples, width, height,
+                         w, h, path, ordinal, src, &assets, vector_read);
+        fz_drop_buffer(ctx, assets.entry);
+        if (ok)
+            image = fz_new_image_from_pixmap(ctx, pixels, NULL);
+    }
+    fz_always(ctx) fz_drop_pixmap(ctx, pixels);
+    fz_catch(ctx) fz_rethrow(ctx);
+    return image;
+}
+
+typedef struct {
+    fz_archive *archive;
+    const char *path;
+    fz_buffer *markup;
+    fz_xml *root;
+    float scale;
+    unsigned remaining, pixels;
+} html_vectors;
+
+/* Wait until CSS layout has resolved the actual size. The original flow,
+ * links and clipping stay in place, including on a double-page spread. */
+static void paint_html_vectors(fz_context *ctx, fz_html_box *box, html_vectors *v) {
+    for (; box && v->remaining; box = box->next) {
+        if (box->type == BOX_FLOW) {
+            for (fz_html_flow *flow = box->u.flow.head; flow && v->remaining; flow = flow->next) {
+                if (flow->type != FLOW_IMAGE || !flow->content.svg_origin ||
+                    flow->box->style->visibility != V_VISIBLE) continue;
+                v->remaining--;
+                float w = ceilf(flow->w * v->scale), h = ceilf(flow->h * v->scale);
+                if (!(w >= 1 && h >= 1 && w <= 4096 && h <= 4096 && w * h <= v->pixels)) continue;
+                fz_xml *origin = flow->content.svg_origin;
+                const char *src = fz_xml_att(origin, "src");
+                unsigned ordinal = 0;
+                if (fz_xml_is_tag(origin, "svg")) {
+                    src = NULL;
+                    fz_xml *node = fz_xml_find_dfs(v->root, "svg", NULL, NULL);
+                    ordinal = 1;
+                    while (node && node != origin) {
+                        node = fz_xml_find_next_dfs(node, "svg", NULL, NULL);
+                        ordinal++;
+                    }
+                    if (!node) continue;
+                } else if (!src) continue;
+                v->pixels -= (unsigned)(w * h);
+                fz_image *image = vector_image(ctx, v->archive, v->path, v->markup,
+                    w, h, (int)w, (int)h, ordinal, src);
+                if (!image) continue;
+                fz_drop_image(ctx, flow->content.image);
+                flow->content.image = image;
+            }
+        }
+        if (box->down) paint_html_vectors(ctx, box->down, v);
+    }
+}
+
 static void load_slot(fz_context *ctx, fz_archive *archive, char *const fields[],
                       int viewport_w, int viewport_h, slot *page, fz_link **links, kl_epub_area **areas) {
     if (!strcmp(fields[0], "-")) return;
@@ -238,6 +356,11 @@ static void load_slot(fz_context *ctx, fz_archive *archive, char *const fields[]
             html->meta_w = w;
             html->meta_h = h;
             fz_layout_html(ctx, html, w, h, 16);
+            if (html->tree.fixed_xml) {
+                html_vectors v = {archive, path, buffer, fz_xml_root(html->tree.fixed_xml),
+                                  fminf(viewport_w / w, viewport_h / h), 12, KL_FIXED_NATIVE_PIXELS};
+                paint_html_vectors(ctx, html->tree.root->down, &v);
+            }
             list = fz_new_display_list(ctx, fz_make_rect(0, 0, w, h));
             dev = fz_new_list_device(ctx, list);
             fz_draw_html(ctx, dev, fz_identity, html, 0);
@@ -259,19 +382,32 @@ static void load_slot(fz_context *ctx, fz_archive *archive, char *const fields[]
                 fz_xml_add_att(ctx, xml->u.doc.pool, root, "width", width);
                 fz_xml_add_att(ctx, xml->u.doc.pool, root, "height", height);
             }
-            list = fz_new_display_list_from_svg_xml_with_links(ctx, xml, root, base, archive, &w, &h,
-                                                               links, KL_FIXED_LINKS, KL_FIXED_LINK_HREF);
+            int need_geometry = w <= 0 || h <= 0 || (links && fz_xml_find_dfs(root, "a", NULL, NULL));
+            if (!need_geometry)
+                image = vector_image(ctx, archive, path, buffer, w, h, viewport_w, viewport_h, 0, NULL);
+            if (!image) {
+                list = fz_new_display_list_from_svg_xml_with_links(ctx, xml, root, base, archive, &w, &h,
+                                                                   links, KL_FIXED_LINKS, KL_FIXED_LINK_HREF);
+                if (need_geometry)
+                    image = vector_image(ctx, archive, path, buffer, w, h, viewport_w, viewport_h, 0, NULL);
+                if (image) {
+                    fz_drop_display_list(ctx, list);
+                    list = NULL;
+                }
+            }
         } else if (!strcmp(fields[0], "image")) {
             if (buffer->len > 32 * 1024 * 1024) fz_throw(ctx, FZ_ERROR_LIMIT, "oversized EPUB raster member");
             image = fz_new_image_from_buffer(ctx, buffer);
             w = image->w;
             h = image->h;
+        } else fz_throw(ctx, FZ_ERROR_FORMAT, "invalid fixed EPUB media type");
+        if (image) {
             check_size(ctx, w, h);
             list = fz_new_display_list(ctx, fz_make_rect(0, 0, w, h));
             dev = fz_new_list_device(ctx, list);
             fz_fill_image(ctx, dev, image, fz_scale(w, h), 1, fz_default_color_params);
             fz_close_device(ctx, dev);
-        } else fz_throw(ctx, FZ_ERROR_FORMAT, "invalid fixed EPUB media type");
+        }
         check_size(ctx, w, h);
         *page = (slot){list, w, h};
     }

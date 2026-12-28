@@ -119,7 +119,21 @@ fn random_key(ctx: Ctx<'_>) -> Result<ArrayBuffer<'_>> {
     buffer(ctx, &key)
 }
 
+// Legacy source wire format only. For an eight-byte block, RustCrypto's
+// Pkcs7 padding produces the same bytes as Java's PKCS5Padding.
+fn legacy_des_base64(key: Bytes<'_>, iv: Bytes<'_>, input: Bytes<'_>) -> Result<String> {
+    use aes::cipher::KeyIvInit;
+    let cipher = cbc::Encryptor::<des::Des>::new_from_slices(bytes(&key)?, bytes(&iv)?)
+        .map_err(|_| Exception::throw_type(key.ctx(), "invalid DES key or IV length"))?;
+    let data = bytes(&input)?;
+    let mut encrypted = vec![0; data.len() + 8];
+    let encoded = cipher.encrypt_padded_b2b_mut::<Pkcs7>(data, &mut encrypted)
+        .map_err(|_| Exception::throw_type(input.ctx(), "invalid DES input"))?;
+    Ok(b64::STANDARD.encode(encoded))
+}
+
 pub(super) fn install<'js>(ctx: Ctx<'js>, java: Object<'js>) -> Result<()> {
     let init: Function = ctx.eval(include_str!("kindle_script_aes.js"))?;
-    init.call((java, Func::new(decode), Func::new(encode), Func::new(crypt), Func::new(random_key)))
+    init.call((java, Func::new(decode), Func::new(encode), Func::new(crypt),
+               Func::new(random_key), Func::new(legacy_des_base64)))
 }
