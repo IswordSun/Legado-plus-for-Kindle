@@ -126,15 +126,19 @@ def exercise():
     touch(735)
     third = snap("three")
     # Count the actually painted rows, ignoring the running header, clock and footer.
-    # The system bar can be either 52 or 87 pixels tall on the test AVD.
-    # Without it the first page fits one more line. Check all 45 distinct
-    # line numbers, including boundary lines, in both configurations.
-    rows = [ink_rows(frame, 115, 710, 155, 1515) for frame in (first, second, third)]
+    # The two status-bar heights shift the first row. Keep only full-size
+    # paragraph text, excluding the smaller header and the larger chapter title.
+    rows = [[(a,b) for a,b in ink_rows(frame,115,710,88,1540) if 31 <= b-a <= 39]
+            for frame in (first, second, third)]
     counts = [len(group) for group in rows]
-    assert counts == ([15, 16, 15] if rows[0][1][0] > 270 else [16, 16, 14]), counts
-    numbers = [frame.crop((121, y0, 182, y0+38)).tobytes()
+    assert counts in ([19, 20, 6], [20, 21, 4]), counts
+    # Check the digit pattern across both page breaks, not just row counts.
+    numbers = [(frame.crop((121, y0, 141, y0+36)).tobytes(),
+                frame.crop((141, y0, 162, y0+36)).tobytes())
                for frame, group in zip((first, second, third), rows) for y0, _ in group]
-    assert len(set(numbers[1:])) == 45
+    assert len(set(numbers)) == 45
+    for i,(tens,units) in enumerate(numbers,1):
+        assert tens == numbers[max(0, i//10*10-1)][0] and units == numbers[(i-1)%10][1], i
     touch(735)
     control("第二章 遠航")
     snap("next-chapter")

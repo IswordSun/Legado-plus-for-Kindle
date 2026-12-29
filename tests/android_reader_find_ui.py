@@ -58,7 +58,8 @@ def bounds(n):
 
 def origin():
     return wait_for("original chapter", lambda ui: FIRST in text(ui) and "Beacon" in text(ui)
-                    and "下一章" in text(ui) and "返回原处" not in text(ui) and "Harbour" not in text(ui))
+                    and not any(n.get("content-desc") == "收起阅读菜单" for n,_ in ui)
+                    and "返回原处" not in text(ui) and "Harbour" not in text(ui))
 
 
 def results(current=False, landscape=False):
@@ -102,9 +103,14 @@ def hit(index, name):
     body, = [n for n, _ in tree if QUERY in n.get("text", "")]
     colors = frame.crop(bounds(body)).getcolors(maxcolors=frame.width * frame.height)
     assert sum(count for count, rgb in colors if rgb == (138, 219, 196)) > 500, name  # 0xff8adbc4
+    # A focused selectable TextView used to tint the entire text block grey.
+    left, top, right, bottom = bounds(body)
+    paper = frame.getpixel((left-4, (top+bottom)//2))
+    assert sum(n for n,rgb in colors if rgb == paper) > (right-left)*(bottom-top)*.45, name
 
 
 def navigate():
+    adb("shell", "input", "tap", "420", "820")
     tap("全书查找")
     enter("输入要查找的内容", QUERY)
     tap("查找")
@@ -150,65 +156,16 @@ def landscape():
 
 def select_beacon(action, capture):
     assert action in {"查全书", "查词"}
-    # LegadoLab's Android 15 floating toolbar can be absent from the UI tree.
-    # Never use a coordinate unless both the selected word and the corresponding
-    # menu glyphs match the reference's binary luminance masks, pixel for pixel.
-    def native_action(overflow):
-        assert adb("shell", "getprop", "ro.build.version.sdk").strip() == b"35"
-        assert adb("shell", "wm", "size").strip().endswith(b"840x1640")
-        name = "overflow" if overflow else "selection"
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            frame = capture(name)
-            assert frame.size == (840, 1640)
-            # The inset after changing wm size can differ by one status bar.
-            # Default first-line indentation moves the word by two em.
-            location = next(((x, y) for y in range(310, 425) for x in (47, 129)
-                             if frame.getpixel((x, y)) == (160, 191, 181)), None)
-            if location is None:
-                time.sleep(.15)
-                continue
-            x, top = location
-            dy = top - 369
-
-            def mask(left, upper, right, lower):
-                crop = frame.crop((left, upper + dy, right, lower + dy))
-                bits = crop.convert("L").point(lambda v: 255 if v < 105 else 0, "1")
-                return sha256(bits.tobytes()).hexdigest()
-
-            beacon = mask(x, 369, x + 134, 417) == "30d9d96b0002d7678180e3de5ac6b7aed66e374939155c63bb368a64d1ec52ca"
-            if overflow:
-                # The back arrow and exact 查全书 row identify the correct submenu.
-                matched = (mask(580, 279, 628, 322) == "f2e2b7f546ac8f851d0d8fb238390bb07aa445977c9e635a342548e537c4beca"
-                           and mask(580, 380, 694, 432) == "d26832e86856e512b4d833dbd5611a422dc2437d6d10b9cb937716b37d9c4742")
-                target = (637, 402 + dy)
-                if action == "查词":
-                    matched = matched and mask(580, 484, 672, 536) == "5bdde01373f3a7877cc95c13b1fac64357b5f4bd3e4662ee4d4fc18811f7bfbc"
-                    target = (623, 510 + dy)
-            else:
-                # Vertical ellipsis next to 写笔记, not another overflow button.
-                matched = (mask(675, 277, 725, 323) == "c8b23709c7f84b5779409d7421c597fda7a8068465f1b8d31fb6557a3946cc3e"
-                           and mask(531, 278, 629, 322) == "8db8bc24fe89f23ba8b2e5f1c0408ffba04c4e574358c31e5c4246d8a0b756d0")
-                target = (700, 300 + dy)
-            if beacon and matched:
-                adb("shell", "input", "tap", *map(str, target))
-                return
-            time.sleep(.15)
-        raise AssertionError(f"Unrecognized {name} toolbar on Beacon; refused coordinate tap")
-
-    tree = wait_for("portrait body", lambda ui: IMPORTED in text(ui) and FIRST in text(ui)
+    tree = wait_for("portrait body", lambda ui: FIRST in text(ui)
                     and "Beacon" in text(ui) and "一束光穿过海雾" in text(ui)
                     and max(bounds(n)[2] for n, _ in ui) <= 840)
     body, = [n for n, _ in tree if "Beacon" in n.get("text", "")]
     left, top, right, _ = bounds(body)
-    x, y = str(left + (right - left) // 11), str(top + 24)
+    x, y = str(left + 134), str(top + 24)
     adb("shell", "input", "swipe", x, y, x, y, "800")
-    if any(n.get("text") == action for n, _ in nodes()):
-        capture("selection")
-        tap(action)
-    else:
-        native_action(False)
-        native_action(True)
+    wait_for("reader selection actions", lambda ui: action in text(ui) and "划线" in text(ui))
+    capture("selection")
+    tap(action)
 
 
 def selection():

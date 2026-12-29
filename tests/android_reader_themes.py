@@ -9,6 +9,8 @@ def run():
             return phone(lab, "themes", **kwargs)["result"]
 
         info = inspect(check=True)
+        assert info["pinch"], info
+        print("PASS two-finger zoom focus, drag limits, reset and orientation change")
         assert info["ok"] and info["placements"] == 2 and info["window"] == 24000, info
         assert info["size"] == 19 and info["indent"] and not info["skip"], info
         print("PASS mixed images, local fonts, notes, indentation, fixed pages and 33,000 paragraphs")

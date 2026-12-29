@@ -201,9 +201,6 @@ def export():
 
 
 def selection(dav):
-    from io import BytesIO
-    from PIL import Image
-
     assert adb("shell", "getprop", "ro.build.version.sdk").strip() == b"35"
     raw = f"{FIRST}\nBeacon\n{OTHER}\n{SECOND}\n{FLAG}\n"
     key = "local://" + sha256(raw.encode()).hexdigest()
@@ -214,33 +211,12 @@ def selection(dav):
     press(IMPORTED)
 
     def reopen(expected):
-        tree = visible(IMPORTED, FIRST, "Beacon", OTHER, "1 / 2")
+        tree = visible(FIRST, "Beacon", OTHER, "1 / 2")
         body, = [n for n, _ in tree if "Beacon" in n.get("text", "")]
         left, top, right, _ = bounds(body)
-        x, y = str(left + (right - left) // 11), str(top + 24)
+        x, y = str(left + 134), str(top + 24)
         adb("shell", "input", "swipe", x, y, x, y, "800")
-        if any(n.get("text") == "写笔记" for n, _ in nodes()):
-            tap("写笔记")
-        else:
-            # Android 15's floating selection toolbar may not be visible to
-            # UiAutomator. Match 写笔记 AND its adjacent ellipsis with the
-            # LegadoLab masks from android_reader_find_ui before any tap.
-            deadline = time.monotonic() + 4
-            while time.monotonic() < deadline:
-                png = adb("exec-out", "screencap", "-p")
-                frame = Image.open(BytesIO(png)).convert("L")
-                assert frame.size == (840, 1640)
-                (OUT / "selection-menu.png").write_bytes(png)
-                def mask(rect):
-                    return sha256(frame.crop(rect).point(lambda v: 255 if v < 105 else 0, "1").tobytes()).hexdigest()
-                cy = top - 69
-                if (mask((531, cy-22, 629, cy+22)) == "8db8bc24fe89f23ba8b2e5f1c0408ffba04c4e574358c31e5c4246d8a0b756d0"
-                        and mask((675, cy-23, 725, cy+23)) == "c8b23709c7f84b5779409d7421c597fda7a8068465f1b8d31fb6557a3946cc3e"):
-                    adb("shell", "input", "tap", "580", str(cy))
-                    break
-                time.sleep(.15)
-            else:
-                raise AssertionError("Unrecognized selection menu, refusing coordinate tap")
+        tap("写笔记")
         if expected is None:
             visible("写笔记", "选中的文字", "Beacon", "保存")
             return
@@ -249,6 +225,7 @@ def selection(dav):
                          for n, _ in ui))
 
     visible(FIRST, "Beacon", "1 / 2")
+    adb("shell", "input", "tap", "420", "820")
     tap("书签与笔记")
     visible("阅读笔记", "知道了", absent=("导出",))
     snap("empty")
@@ -277,11 +254,12 @@ def selection(dav):
     reopen(DRAFT)
     snap("selection-reopened")
     tap("取消")
+    adb("shell", "input", "tap", "420", "820")
     tap("书签与笔记")
     visible("阅读笔记", "1 条", "笔记 · " + FIRST, "Beacon", DRAFT, absent=(NOTE,))
     snap("selection-single")
     tap("关闭")
-    tap("返回")
+    adb("shell", "input", "keyevent", "BACK")
     cards(IMPORTED)
     result = phone(dav, "notes", id=key, action="list")["result"]
     assert result["count"] == 1 and result["rows"][0]["kind"] == "笔记", result["rows"]

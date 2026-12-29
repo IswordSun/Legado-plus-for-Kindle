@@ -27,7 +27,9 @@ from source_replay import BOOK, CHAPTERS, make_sources
 OUT = Path(".build/lifecycle-evidence/android-open-recovery-dav")
 TARGET = "/html/chapter-2"
 MARKER = "船只终于抵达了灯塔。"
-BEFORE = [f"海风🌊越过第{i}座桥。" for i in range(1, 56)]
+# Put the target early on page 3 at 840x1640 so its entire 16:9 landmark
+# fits on the same page. With 55 lines the target was the last visible line.
+BEFORE = [f"海风🌊越过第{i}座桥。" for i in range(1, 46)]
 AFTER = [f"黎明前第{i}盏灯熄灭了。" for i in range(1, 56)]
 TEXT = "\n".join([*BEFORE, MARKER, *AFTER])
 NOTES = {0: PHONE_NOTE}

@@ -105,6 +105,7 @@ def collapsed():
 def browse(site, broken):
     press(SERIAL)
     displayed("1 / 5", body(1))
+    adb("shell", "input", "tap", "420", "820")
     tap("目录")
     collapsed()
     snap("batch-folded")
@@ -121,7 +122,7 @@ def browse(site, broken):
     tap(title(13))
     displayed("4 / 5", body(13))
     snap("batch-reading")
-    tap("返回")
+    adb("shell", "input", "keyevent", "BACK")
     assert "章更新" not in cards(SERIAL)[SERIAL][0]
     assert site.visits == [TOC, CHAPTER + "1", CHAPTER + "13"], site.visits
     assert broken.visits == [FAILED_TOC] and not site.leaks and not broken.leaks

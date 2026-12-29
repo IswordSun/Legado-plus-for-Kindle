@@ -43,7 +43,8 @@ def projection(dav):
 
     initialize()
     phone(dav, "connect", auto=False)
-    raw = TXT + "\n第四章 夜航\n" + "水" * 27000
+    # Two display windows within one 96 KiB TXT chapter, including paragraph gaps.
+    raw = TXT + "\n第四章 夜航\n" + ("水" * 22 + "\n") * 1200
     add(dav, "txt", raw.encode(), 4)
     press("sample")
     before = len(dav.calls)

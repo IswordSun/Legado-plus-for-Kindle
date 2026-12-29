@@ -6,7 +6,7 @@ from PIL import Image
 
 import android_reader_find_ui as find_ui
 from android_groups_replay import adb, initialize, phone, server
-from android_groups_ui import IMPORTED, press, tap
+from android_groups_ui import IMPORTED, cards, press, tap
 from android_reader_find_ui import BOOK, TXT, origin, select_beacon, text, wait_for
 from android_words_replay import words, write
 
@@ -51,7 +51,8 @@ def run():
         find_ui.OUT.mkdir(parents=True, exist_ok=True)
         find_ui.selection()
         origin()
-        tap("返回")
+        adb("shell", "input", "keyevent", "KEYCODE_BACK")
+        cards(IMPORTED)
         final = phone(lab, "words", action="list", id=BOOK)
         assert final["marks"] == original["marks"] == []
         assert final["position"] == original["position"], (original["position"], final["position"])

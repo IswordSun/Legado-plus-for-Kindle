@@ -45,7 +45,7 @@ def verify_emulator():
           'enable airplane mode on the local Android test emulator first')
 
 
-def start_pair(qr):
+def start_pair(qr, *, source=None):
     # Standalone starts cold. Plus routes scans through the exported home
     # activity, including new intents received while the app is open.
     match = re.fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/#'
@@ -55,7 +55,11 @@ def start_pair(qr):
     # Without CLEAR_TOP, Android can just foreground the old task.
     start = 'am start --activity-clear-top --activity-single-top' if PLUS_LAB else 'am start -S'
     # Never pass this one-time value in host process arguments.
-    command = f"{start} -n {PACKAGE}/{ENTRY} --es labPair '{qr}'\n"
+    target = ""
+    if source is not None:
+        check(PLUS_LAB and re.fullmatch(r'[\w ]{1,100}', source), 'invalid lab source')
+        target = f" --es labSource '{source}'"
+    command = f"{start} -n {PACKAGE}/{ENTRY} --es labPair '{qr}'{target}\n"
     adb('shell', '-T', data=command.encode())
 
 
@@ -83,6 +87,22 @@ def reverse(port):
         yield
     finally:
         adb('reverse', '--remove', socket)
+
+
+@contextmanager
+def reader_reverse(port):
+    """Use for a whole disposable reader scenario, never an intermediate port."""
+    check(PACKAGE == "org.legado.plus.lab", "Requires the isolated reader")
+    verify_emulator()
+    with reverse(port):
+        try:
+            yield
+        finally:
+            # Returning to the shelf starts an automatic sync. Stop only this
+            # guest app before closing its forwarding rule. ADB 37 can abort
+            # if a queued connection arrives while reverse --remove is running.
+            adb("shell", "am", "force-stop", PACKAGE)
+            verify_stopped()
 
 
 class Mobile:

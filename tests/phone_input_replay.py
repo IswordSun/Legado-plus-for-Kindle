@@ -40,7 +40,9 @@ def input_once(client, shell, path, job, evidence, generic, review, reject, chal
           'not a loopback input channel')
     port = urlsplit(qr).port
     with forward(client, port), reverse(port):
-        start_pair(qr)
+        scoped = os.getenv('KL_TEST_SCOPED_LOGIN') == '1'
+        check(not scoped or generic, 'scoped login expects the local generic rule')
+        start_pair(qr, source='灯塔书库' if scoped else None)
         control('手机填表' if review else '登录 Kindle 书源')
         if evidence:
             (evidence/'phone-empty.png').write_bytes(adb('exec-out','screencap','-p'))
@@ -56,6 +58,8 @@ def input_once(client, shell, path, job, evidence, generic, review, reject, chal
             control('请在 Kindle 上继续验证')
         else:
             control('请在 Kindle 上确认登录' if review else '未能登录' if reject else 'Kindle 已登录')
+            if scoped:
+                control('返回书源管理')
         if evidence:
             (evidence/'phone-result.png').write_bytes(adb('exec-out','screencap','-p'))
         adb('shell','am','force-stop',PACKAGE)

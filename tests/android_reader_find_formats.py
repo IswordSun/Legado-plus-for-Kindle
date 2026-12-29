@@ -4,7 +4,7 @@ from hashlib import sha256
 from android_groups_replay import initialize
 from android_companion_replay import PACKAGE, adb, reverse
 from android_formats_edges import fixed
-from android_formats_guest import FOOTNOTE, FORMATS, SECTIONS, make_book
+from android_formats_guest import FOOTNOTE, FORMATS, HEADINGS, SECTIONS, make_book
 from android_webdav_guest import QUOTES, server
 from android_webdav_replay import phone
 
@@ -97,6 +97,8 @@ def rich_checks(dav, key, fmt):
                 expected.append((index, "", body, pos, literal))
                 pos = body.find(literal, pos + len(literal))
         hits = find(dav, key, literal, len(docs), expected)
+        if fmt == "mobi":
+            assert [h["heading"] for h in hits] == ([HEADINGS[1]] if literal == QUOTES[1] else list(HEADINGS)), hits
         for hit in hits:
             assert not any(hidden in hit["excerpt"] for hidden in ("[1]", "航线图", FOOTNOTE)), hit
     for hidden in ("[1]", "航线图", FOOTNOTE):

@@ -108,7 +108,7 @@ def projections(dav):
     linked_images(dav)
 
 
-def linked_images(dav, tap=False):
+def linked_book():
     # A link in the right leaf must follow its own directory and viewport offset.
     stream = BytesIO()
     with ZipFile(BytesIO(make_book('mixed'))) as src, ZipFile(stream, 'w') as dest:
@@ -123,7 +123,11 @@ def linked_images(dav, tap=False):
             if name == 'Text/flow.xhtml':
                 data = data.replace(b'</body>', b'<p id="landing"><img src="../Art/p0.svg"/></p></body>')
             dest.writestr(name, data)
-    uid = add(dav, 'mixed', stream.getvalue())
+    return stream.getvalue()
+
+
+def linked_images(dav, tap=False):
+    uid = add(dav, 'mixed', linked_book())
     fixed = phone(dav, 'probe', id=uid, index=1, width=960, height=640)['page']
     (target,) = fixed['hotspots']
     assert target['spine'] == 2 and target['fragment'].lstrip('#') == 'landing', target

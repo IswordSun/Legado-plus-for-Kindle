@@ -79,7 +79,7 @@ def exercise(dav):
     snap("empty")
     tap("书源管理")
     control("还没有书源")
-    tap("返回发现")
+    tap("返回在线搜书")
     control("还没有启用的书源")
     tap("返回发现")
     tap("书架")
@@ -142,14 +142,17 @@ def exercise(dav):
     wait_cloud(dav, edition)
     assert not any("/chapter-" in path for path in dav.visits), dav.visits
     tap(CHAPTERS[1][0])
-    control("读完")
     control(CHAPTERS[1][0])
+    # Paginated reading exposes the final chapter and page in the footer.
+    # The "读完" navigation button belongs to scrolling mode.
+    control("2 / 2 章  ·  1 / 1 页")
     snap("reader")
+    adb("shell", "input", "tap", "420", "820")
     tap("添加书签")
     control("移除书签")
     snap("bookmark")
     assert dav.visits[7:] == ["/html/chapter-2"], dav.visits
-    tap("返回")
+    tap("书架")
     control("继续阅读")
     wait_cloud(dav, edition, read=True)
     tap("返回搜索结果")

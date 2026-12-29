@@ -85,13 +85,14 @@ def margins():
     def changed(tree):
         checks = {n.get("text"): n.get("checked") for n, _ in tree if n.get("checkable") == "true"}
         return (checks.get("首行缩进") == "false" and checks.get("去除空行") == "true"
-                and value(tree, "上边距") == "15" and value(tree, "下边距") == "13")
+                and value(tree, "上边距") == "1" and value(tree, "下边距") == "13")
     wait_for("independent margins and switches", changed)
     snap("margins")
 
 
 def customize():
     before = body("classic")
+    adb("shell", "input", "tap", "420", "820")
     tap("阅读排版")
     panel("经典", 19)
     snap("controls")
@@ -101,16 +102,18 @@ def customize():
     tap("取消")
     assert body("cancelled") == before, "Preview changed the original page"
 
+    adb("shell", "input", "tap", "420", "820")
     tap("阅读排版")
     tap("紧凑")
     panel("紧凑", 16)
     tap("增大字号")
     tap("正文字体")
     tap("衬线")
+    tap("返回排版")
     ui = panel("自选排版", 17, "衬线")
-    assert value(ui, "行距") == "3"
-    tap("行距滑杆")
-    wait_for("slider adjusted line spacing", lambda tree: value(tree, "行距") not in (None, "3"))
+    assert value(ui, "行间距") == "3"
+    tap("行间距滑杆")
+    wait_for("slider adjusted line spacing", lambda tree: value(tree, "行间距") not in (None, "3"))
     check_rotation()
     margins()
     tap("保存与管理")
@@ -121,6 +124,7 @@ def customize():
     assert applied[1] != before[1]
     print("PASS cancelled preview pixel match, font, slider, rotation, margins and applied custom theme", flush=True)
 
+    adb("shell", "input", "tap", "420", "820")
     tap("阅读排版")
     panel(SLOT, 17, "衬线")
     tap("大字")
@@ -152,6 +156,7 @@ def restart():
     press(IMPORTED)
     box, _ = body("profile-applied")
     assert box[0] >= 40, box  # 22 dp on LegadoLab, not the previous compact 14 dp.
+    adb("shell", "input", "tap", "420", "820")
     tap("阅读排版")
     tap("保存与管理")
     tap("删除" + SLOT)
