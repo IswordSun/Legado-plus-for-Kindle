@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <linux/input.h>
 
 #include "evdev.h"
@@ -102,15 +103,100 @@ static void restore_touch_slot_axes(kl_core_input *in, int opening) {
     }
 }
 
+static long long input_mono_ms(void) {
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+}
+
+static int evdev_cache_prefix(char *prefix, size_t cap) {
+    if (getenv("KL_CORE_RELEASE_TEST_FS")) return -1;
+    const char *model = getenv("KL_CORE_DEVICE_MODEL");
+    if (!model || !model[0]) return -1;
+    FILE *bf = fopen("/proc/sys/kernel/random/boot_id", "rb");
+    if (!bf) return -1;
+    char boot[64] = {0};
+    size_t got = fread(boot, 1, sizeof(boot) - 1, bf);
+    fclose(bf);
+    while (got && (boot[got - 1] == '\n' || boot[got - 1] == '\r' || boot[got - 1] == ' ')) boot[--got] = 0;
+    if (!got) return -1;
+    int n = snprintf(prefix, cap, "v1|%s|%s|", boot, model);
+    return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
+static int evdev_cache_load(int want_orient, int *fd_touch, int *protocol, struct input_absinfo *x, struct input_absinfo *y,
+                            int *fd_keys, int *fd_power, int *fd_orient, int idx[4]) {
+    *fd_touch = *fd_keys = *fd_power = *fd_orient = -1;
+    idx[0] = idx[1] = idx[2] = idx[3] = -1;
+    char prefix[160];
+    if (evdev_cache_prefix(prefix, sizeof(prefix))) return -1;
+    FILE *fp = fopen("/var/run/kindle-legado-evdev-cache", "rb");
+    if (!fp) return -1;
+    struct stat st;
+    if (fstat(fileno(fp), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        fclose(fp);
+        return -1;
+    }
+    char line[256] = {0};
+    int ok = fgets(line, sizeof(line), fp) != NULL;
+    fclose(fp);
+    if (!ok) return -1;
+    size_t plen = strlen(prefix);
+    if (strncmp(line, prefix, plen) != 0) return -1;
+    int parsed[4] = {-1, -1, -1, -1};
+    if (sscanf(line + plen, "%d %d %d %d", &parsed[0], &parsed[1], &parsed[2], &parsed[3]) != 4) return -1;
+    if (parsed[0] < 0 || parsed[0] >= 32) return -1;
+    for (int k = 1; k < 4; k++) if (parsed[k] < -1 || parsed[k] >= 32) return -1;
+    if (want_orient && parsed[3] < 0) return -1;
+    int *slots[4] = {fd_touch, fd_keys, fd_power, fd_orient};
+    for (int k = 0; k < 4; k++) {
+        if (k == 3 && !want_orient) continue;
+        if (parsed[k] < 0) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", parsed[k]);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0 || !kl_core_evdev_match_kind(fd, k, k == 0 ? protocol : NULL, k == 0 ? x : NULL, k == 0 ? y : NULL)) {
+            if (fd >= 0) close(fd);
+            for (int j = 0; j < 4; j++) {
+                if (*slots[j] >= 0) { close(*slots[j]); *slots[j] = -1; }
+                idx[j] = -1;
+            }
+            return -1;
+        }
+        *slots[k] = fd;
+        idx[k] = parsed[k];
+    }
+    return 0;
+}
+
+static void evdev_cache_save(const int idx[4]) {
+    char prefix[160], tmp[128];
+    if (evdev_cache_prefix(prefix, sizeof(prefix))) return;
+    int tn = snprintf(tmp, sizeof(tmp), "/var/run/kindle-legado-evdev-cache.tmp.%ld", (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    int ok = fprintf(fp, "%s%d %d %d %d\n", prefix, idx[0], idx[1], idx[2], idx[3]) > 0;
+    if (fclose(fp) != 0) ok = 0;
+    if (!ok || chmod(tmp, 0600) || rename(tmp, "/var/run/kindle-legado-evdev-cache")) unlink(tmp);
+}
+
 int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
+    long long t0 = input_mono_ms();
     kl_core_input_init(in, xres, yres);
     if (!xres || !yres) return -1;
     struct input_absinfo x,y;
-    in->fd_touch=kl_core_evdev_find(0,&in->touch_protocol,&x,&y);
-    in->fd_keys=kl_core_evdev_find(1,NULL,NULL,NULL);
-    in->fd_power=kl_core_evdev_find(2,NULL,NULL,NULL);
     in->orientation_kind=kl_core_input_orientation_kind(getenv("KL_CORE_DEVICE_MODEL"));
-    if(in->orientation_kind&&in->orientation_kind!=3)in->fd_orientation=kl_core_evdev_find(3,NULL,NULL,NULL);
+    int want_orient = in->orientation_kind && in->orientation_kind != 3;
+    int idx[4] = {-1, -1, -1, -1};
+    int cache_hit = !evdev_cache_load(want_orient, &in->fd_touch, &in->touch_protocol, &x, &y,
+                                      &in->fd_keys, &in->fd_power, &in->fd_orientation, idx);
+    if (!cache_hit) {
+        kl_core_evdev_open_all(want_orient, &in->fd_touch, &in->touch_protocol, &x, &y,
+                               &in->fd_keys, &in->fd_power, &in->fd_orientation, idx);
+        if (in->fd_touch >= 0) evdev_cache_save(idx);
+    }
+    long long t_find = input_mono_ms();
     if(in->fd_touch<0){kl_core_input_close(in);return -1;}
 #ifdef KL_CORE_KOBO_SAGE
     char touch_name[128]={0};
@@ -133,6 +219,7 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
         kl_core_input_close(in);
         return -1;
     }
+    long long t_grab = input_mono_ms();
     if (in->touch_protocol == 0) {
         /* Older evdev drivers can drop unchanged axes and lack a slot snapshot. */
         for (unsigned i = 0; i < sizeof(in->slots) / sizeof(in->slots[0]); i++) {
@@ -157,8 +244,11 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
         }
         fprintf(stderr,"input: orientation=%d kind=%d\n",in->fd_orientation,in->orientation_kind);
     }
+    long long t_slots = input_mono_ms();
     fprintf(stderr, "input: touch=%d PagePress=%d power=%d range=%d..%d,%d..%d clock_monotonic=%u\n",
             in->fd_touch, in->fd_keys, in->fd_power, x.minimum, x.maximum, y.minimum, y.maximum, in->clock_monotonic);
+    fprintf(stderr, "input_timing find_ms=%lld grab_ms=%lld slots_ms=%lld cache=%d idx=%d,%d,%d,%d\n",
+            t_find - t0, t_grab - t_find, t_slots - t_grab, cache_hit, idx[0], idx[1], idx[2], idx[3]);
     return 0;
 }
 

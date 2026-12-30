@@ -65,14 +65,18 @@ if [ "${KL_DOCUMENT_LAUNCH:-}" = 1 ]; then
     # Scriptlets stops its host and refreshes stock after the document exits.
     setsid sh -c '
         trap "" HUP
-        remaining=5
+        remaining=50
         while pidof sh_integration_launcher >/dev/null 2>&1; do
-            if [ "$remaining" = 0 ]; then
+            if [ "$remaining" -le 0 ]; then
                 echo "Kindle-Legado: document launcher is still active"
                 exit 1
             fi
-            sleep 1
-            remaining=$((remaining - 1))
+            if usleep 100000 2>/dev/null; then
+                remaining=$((remaining - 1))
+            else
+                sleep 1
+                remaining=$((remaining - 10))
+            fi
         done
         echo "Kindle-Legado: document launcher released the screen"
         export KL_DOCUMENT_LAUNCH=resume
@@ -141,6 +145,133 @@ stage_binary() {
         cp "$source" "$alternate" && chmod 700 "$alternate" && ln -s "$alternate" "$staged"
 }
 
+write_pages_wrapper() {
+    wrapper="$1/kindle-pages"
+    cat > "$wrapper" <<EOF || return 1
+#!/bin/sh
+# Lazily stage the fixed-page decoder on first PDF/fixed-EPUB request.
+# Keep stdout strictly silent so raster/metadata streams stay intact.
+set -eu
+src='$ROOT/bin/$target/kindle-pages'
+runtime='$RUNTIME'
+local_bin='$RUNTIME/bin/$target/.kindle-pages.bin'
+fallback='$KL_STAGED_PAGE_DECODER'
+overflow='$KL_RUNTIME_OVERFLOW'
+lock="\$runtime/.kindle-pages.lock"
+stage_to() {
+    dest=\$1
+    dir=\${dest%/*}
+    mkdir -p "\$dir" >/dev/null 2>&1 || return 1
+    tmp="\$dest.tmp.\$\$"
+    if cp "\$src" "\$tmp" >/dev/null 2>&1 && chmod 700 "\$tmp" >/dev/null 2>&1 && mv "\$tmp" "\$dest" >/dev/null 2>&1; then
+        return 0
+    fi
+    rm -f "\$tmp" >/dev/null 2>&1 || :
+    return 1
+}
+real=
+exec 9>"\$lock"
+flock -x 9
+if [ -x "\$local_bin" ]; then
+    real=\$local_bin
+elif [ -x "\$fallback" ]; then
+    real=\$fallback
+elif [ -x "\$overflow/kindle-pages.bin" ]; then
+    real="\$overflow/kindle-pages.bin"
+else
+    bytes=\$(stat -Lc %s "\$src" 2>/dev/null || echo 0)
+    need_kib=\$(( (bytes + 4095) / 4096 * 4 + 1024 ))
+    free_kib=\$(df -Pk "\$runtime" 2>/dev/null | awk 'NR == 2 { print \$4 }')
+    if [ -n "\$free_kib" ] && [ "\$free_kib" -ge "\$need_kib" ] && stage_to "\$local_bin"; then
+        real=\$local_bin
+    else
+        free_fb=\$(df -Pk "\${fallback%/*}" 2>/dev/null | awk 'NR == 2 { print \$4 }')
+        if [ -n "\$free_fb" ] && [ "\$free_fb" -ge "\$need_kib" ] && stage_to "\$fallback"; then
+            real=\$fallback
+        elif mkdir -m 700 "\$overflow" >/dev/null 2>&1 || [ -d "\$overflow" ]; then
+            probe="\$overflow/.pages-probe.\$\$"
+            free_ov=\$(df -Pk "\$overflow" 2>/dev/null | awk 'NR == 2 { print \$4 }')
+            if [ -n "\$free_ov" ] && [ "\$free_ov" -ge "\$need_kib" ] &&
+                printf '#!/bin/sh\nexit 0\n' > "\$probe" 2>/dev/null &&
+                chmod 700 "\$probe" >/dev/null 2>&1 && "\$probe" >/dev/null 2>&1; then
+                rm -f "\$probe" >/dev/null 2>&1 || :
+                if stage_to "\$overflow/kindle-pages.bin"; then
+                    real="\$overflow/kindle-pages.bin"
+                fi
+            else
+                rm -f "\$probe" >/dev/null 2>&1 || :
+            fi
+        fi
+    fi
+fi
+[ -n "\$real" ] || { echo 'kindle-pages: cannot stage fixed-page decoder' >&2; exit 1; }
+exec 9>&-
+exec "\$real" "\$@"
+EOF
+    chmod 700 "$wrapper"
+}
+
+stage_worker_background() {
+    src="$ROOT/bin/$target/kindle-worker"
+    dest_dir="$RUNTIME/bin/$target"
+    final="$dest_dir/kindle-worker"
+    tmp="$dest_dir/.kindle-worker.tmp"
+    bytes=$(stat -Lc %s "$src") || return 1
+    need_kib=$(( (bytes + 4095) / 4096 * 4 + 1024 ))
+    free_kib=$(df -Pk "$RUNTIME" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    cp_cmd=cp
+    command -v nice >/dev/null 2>&1 && cp_cmd='nice -n 10 cp'
+    if [ -n "$free_kib" ] && [ "$free_kib" -ge "$need_kib" ] &&
+        $cp_cmd "$src" "$tmp" 2>/dev/null && chmod 700 "$tmp" && mv "$tmp" "$final"; then
+        return 0
+    fi
+    rm -f "$tmp" 2>/dev/null || :
+    staged_binaries=$KL_STAGED_BINARIES
+    if mkdir -m 700 "$KL_RUNTIME_OVERFLOW" 2>/dev/null || [ -d "$KL_RUNTIME_OVERFLOW" ]; then
+        probe="$KL_RUNTIME_OVERFLOW/.worker-probe.$$"
+        overflow_kib=$(df -Pk "$KL_RUNTIME_OVERFLOW" 2>/dev/null | awk 'NR == 2 { print $4 }')
+        if [ -n "$overflow_kib" ] && [ "$overflow_kib" -ge "$need_kib" ] &&
+            printf '#!/bin/sh\nexit 0\n' > "$probe" &&
+            chmod 700 "$probe" && "$probe" >/dev/null 2>&1; then
+            staged_binaries=$KL_RUNTIME_OVERFLOW
+        fi
+        rm -f "$probe" 2>/dev/null || :
+    fi
+    mkdir -p "$staged_binaries" &&
+        $cp_cmd "$src" "$staged_binaries/.kindle-worker.tmp" &&
+        chmod 700 "$staged_binaries/.kindle-worker.tmp" &&
+        mv "$staged_binaries/.kindle-worker.tmp" "$staged_binaries/kindle-worker" &&
+        ln -sf "$staged_binaries/kindle-worker" "$final" || return 1
+    for name in kindle-mobi kindle-pages; do
+        [ -x "$dest_dir/$name" ] && [ ! -e "$staged_binaries/$name" ] || continue
+        ln -s "$dest_dir/$name" "$staged_binaries/$name" || return 1
+    done
+    return 0
+}
+
+start_worker_staging() {
+    KL_WORKER_STAGE_LOCK=''
+    [ "$RUNTIME" != "$ROOT" ] || return 0
+    [ "${1:-}" != --recover ] || return 0
+    [ -r "$ROOT/bin/$target/kindle-worker" ] || return 0
+    [ ! -e "$bin/kindle-worker" ] && [ ! -L "$bin/kindle-worker" ] || return 0
+    lock="$RUNTIME/.worker-stage.lock"
+    rm -f "$RUNTIME/.worker-stage.rc" || return 1
+    exec 8>"$lock"
+    flock -x 8
+    (
+        trap '' HUP
+        rc=0
+        stage_worker_background || rc=$?
+        printf '%s\n' "$rc" > "$RUNTIME/.worker-stage.rc" 2>/dev/null || :
+        exit "$rc"
+    ) </dev/null >/dev/null 2>&1 &
+    # Keep fd 9 in the child until publication, even if the launcher dies.
+    exec 8>&-
+    KL_WORKER_STAGE_LOCK="$lock"
+    export KL_WORKER_STAGE_LOCK
+}
+
 stage_runtime() {
     [ "$RUNTIME" != "$ROOT" ] || return 0
     # The runtime lock also serializes cleanup of any unpublished copy.
@@ -155,12 +286,11 @@ stage_runtime() {
         for name in $scripts $power_scripts; do set -- "$@" "$ROOT/bin/$name"; done
         cp "$@" "$temporary/bin/" && chmod 700 "$temporary/bin/"* || exit 1
         cp "$ROOT/preflight.sh" "$ROOT/start.sh" "$temporary/" || exit 1
-        # Most devices can fit the complete native runtime in /var. Copy it
-        # in one pass, while keeping the reserved space for recovery records.
+        # Stage only core executables synchronously (~3.5 MB). kindle-pages is
+        # staged lazily on first fixed-page request, and kindle-worker stages
+        # asynchronously in the background while session/power prep runs.
         binaries=$executables
-        for name in kindle-worker kindle-mobi kindle-pages; do
-            if [ -f "$ROOT/bin/$target/$name" ]; then binaries="$binaries $name"; fi
-        done
+        if [ -f "$ROOT/bin/$target/kindle-mobi" ]; then binaries="$binaries kindle-mobi"; fi
         set --
         for name in $binaries; do set -- "$@" "$ROOT/bin/$target/$name"; done
         target_kib=$(stat -Lc %s "$@" | awk -v count="$#" '
@@ -170,13 +300,15 @@ stage_runtime() {
         if [ -n "$target_kib" ] && [ -n "$free_kib" ] &&
             [ "$free_kib" -ge "$((target_kib + 1024))" ] &&
             cp "$@" "$staged_dir/" 2>/dev/null && chmod 700 "$staged_dir/"*; then
+            if [ -f "$ROOT/bin/$target/kindle-pages" ]; then
+                write_pages_wrapper "$staged_dir" || exit 1
+            fi
             mv "$temporary" "$RUNTIME"
             exit $?
         fi
         rm -f "$staged_dir/"* || exit 1
         staged_binaries=$KL_STAGED_BINARIES
-        staged_decoder=$KL_STAGED_PAGE_DECODER
-        # /var and /var/local can both be too small for the full install.
+        # /var and /var/local can both be too small for the core install.
         # Check that shared memory can execute files before using it as overflow.
         if mkdir -m 700 "$KL_RUNTIME_OVERFLOW" 2>/dev/null; then
             probe="$KL_RUNTIME_OVERFLOW/probe"
@@ -185,12 +317,8 @@ stage_runtime() {
                 printf '#!/bin/sh\nexit 0\n' > "$probe" &&
                 chmod 700 "$probe" && "$probe" >/dev/null 2>&1; then
                 staged_binaries=$KL_RUNTIME_OVERFLOW
-                staged_decoder="$KL_RUNTIME_OVERFLOW/kindle-pages"
             fi
             rm -f "$probe" || exit 1
-        fi
-        if [ -f "$ROOT/bin/$target/kindle-worker" ]; then
-            stage_binary kindle-worker "$staged_binaries/kindle-worker" || exit 1
         fi
         for name in $executables; do
             stage_binary "$name" "$staged_binaries/$name" || exit 1
@@ -199,14 +327,7 @@ stage_runtime() {
             stage_binary kindle-mobi "$staged_binaries/kindle-mobi" || exit 1
         fi
         if [ -f "$ROOT/bin/$target/kindle-pages" ]; then
-            stage_binary kindle-pages "$staged_decoder" || exit 1
-        fi
-        if [ -L "$temporary/bin/$target/kindle-worker" ]; then
-            # Worker helpers are resolved next to the real executable.
-            for name in kindle-mobi kindle-pages; do
-                [ -x "$temporary/bin/$target/$name" ] && [ ! -e "$staged_binaries/$name" ] || continue
-                ln -s "$bin/$name" "$staged_binaries/$name" || exit 1
-            done
+            write_pages_wrapper "$staged_dir" || exit 1
         fi
         mv "$temporary" "$RUNTIME"
     ); then
@@ -414,6 +535,11 @@ runtime_cleanup='
             exit 0
         fi
     fi
+    # The runner and its watchdog may not be parents of the copy process.
+    # Its exclusive descriptor is released on completion or process death.
+    if [ "$RUNTIME" != "$ROOT" ] && [ -f "$RUNTIME/.worker-stage.lock" ]; then
+        ( exec 8<"$RUNTIME/.worker-stage.lock" && flock -s 8 ) || exit 1
+    fi
     if [ -r "$RUNTIME/bin/wifi-upload-firewall.sh" ]; then
         sh "$RUNTIME/bin/wifi-upload-firewall.sh" close || true
     fi
@@ -423,6 +549,8 @@ runtime_cleanup='
     fi
 '
 trap 'sh -c "$runtime_cleanup"' EXIT
+KL_WORKER_STAGE_LOCK=''
+export KL_WORKER_STAGE_LOCK
 
 for executable in $executables; do
     [ -x "$bin/$executable" ] || fail "missing $target/$executable"
@@ -441,10 +569,52 @@ export KL_CORE_PORTABLE_POWER_TOOL="$RUNTIME/bin/portable-power-session.sh"
 export KL_CORE_POWER_ROUTE_ROOT="$PRIVATE/power-routes"
 export KL_CORE_USB_STATE_TOOL="$RUNTIME/bin/usb-state.sh"
 export KL_KOREADER_CHECK="$RUNTIME/start.sh"
-if profile=$("$bin/device-info" --launch-profile); then
+load_launch_profile() {
+    cache="${KL_LAUNCH_PROFILE_CACHE:-/var/run/kindle-legado-launch-profile}"
+    sig=''
+    if [ "$RUNTIME" != "$ROOT" ] && [ -z "${KL_CORE_RELEASE_TEST_FS:-}" ] &&
+       [ -r /proc/sys/kernel/random/boot_id ] && [ -r "$ROOT/bin/$target/device-info" ]; then
+        boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || :)
+        dev_sig=$(stat -Lc %s:%Y "$ROOT/bin/$target/device-info" 2>/dev/null || :)
+        if [ -n "$boot_id" ] && [ -n "$dev_sig" ]; then
+            sig="v2|$boot_id|$target|$dev_sig"
+        fi
+    fi
+    if [ -n "$sig" ] && [ -f "$cache" ] && [ ! -L "$cache" ] &&
+       [ "$(stat -c %u "$cache" 2>/dev/null || echo 1)" = 0 ]; then
+        cached=$(cat "$cache" 2>/dev/null || :)
+        case "$cached" in
+            "$sig|"*)
+                cand=${cached#"$sig|"}
+                set -f
+                set -- $cand
+                set +f
+                if [ "$#" -eq 5 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ -n "$4" ] && [ -n "$5" ]; then
+                    profile=$cand
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    profile=$("$bin/device-info" --launch-profile) || return 1
+    if [ -n "$sig" ]; then
+        tmp_cache="${cache}.tmp.$$"
+        if (umask 077; printf '%s|%s\n' "$sig" "$profile" > "$tmp_cache" 2>/dev/null) &&
+           chmod 600 "$tmp_cache" 2>/dev/null && mv -f "$tmp_cache" "$cache" 2>/dev/null; then
+            :
+        else
+            rm -f "$tmp_cache" 2>/dev/null || :
+        fi
+    fi
+    return 0
+}
+
+PROFILE_VERIFIED=0
+if load_launch_profile; then
     IFS=' ' read -r KL_CORE_DEVICE_MODEL KL_CORE_EINK_DRIVER KL_CORE_REVERSE_PAGE_KEYS fsr KL_CORE_HAS_FRONTLIGHT <<EOF
 $profile
 EOF
+    PROFILE_VERIFIED=1
 elif [ "$recovering" = 1 ]; then
     # A pending journal may still use the previous installation's staged binary.
     KL_CORE_DEVICE_MODEL=$("$bin/device-info" --model) || fail 'unknown Kindle'
@@ -481,7 +651,8 @@ if [ "$recovering" = 1 ]; then
     fi
     stage_runtime || fail 'cannot prepare the current native runtime'
 fi
-sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || fail 'launch preflight failed'
+KL_PREFLIGHT_PROFILE_VERIFIED="$PROFILE_VERIFIED" sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || fail 'launch preflight failed'
+start_worker_staging "${1:-}"
 if [ -e /var/local/system/userpasswdenabled ] || [ -L /var/local/system/userpasswdenabled ]; then
     : # Stock handles authentication after taking the display back.
 elif [ "$KL_CORE_DEVICE_MODEL" = Voyage ]; then
@@ -499,7 +670,9 @@ if [ "$KL_CORE_DEVICE_MODEL" = Touch2011 ] && [ "$KL_CORE_NATIVE_SLEEP" != 1 ]; 
 fi
 if [ "$KL_CORE_NATIVE_SLEEP" = 1 ]; then KL_COVER_STATE=''; fi
 prepare_data >> "$PRIVATE/launch.log" 2>&1 || fail 'cannot prepare USB reading data'
-discard_interrupted_writes >> "$PRIVATE/launch.log" 2>&1 || printf '%s\n' 'Kindle-Legado: interrupted writes could not be discarded' >&2
+if [ "$recovering" != 0 ] || [ ! -f "$PRIVATE/clean-exit" ] || [ -L "$PRIVATE/clean-exit" ]; then
+    discard_interrupted_writes >> "$PRIVATE/launch.log" 2>&1 || printf '%s\n' 'Kindle-Legado: interrupted writes could not be discarded' >&2
+fi
 
 export KL_READER="$bin/kindle-legado"
 export KL_FONT=/mnt/us/fonts/LXGWWenKai-Regular.ttf
@@ -519,8 +692,9 @@ if [ "$RUNTIME" != "$ROOT" ]; then
     export KL_SOURCE_SESSION="$RUNTIME/source-cookies"
     export KL_SOURCE_CACHE="$PRIVATE/script-cache"
     export KL_SOURCE_MEMORY="$RUNTIME/script-cache"
+    export KL_COVER_THUMB_CACHE="$PRIVATE/cover-thumbs"
 else
-    unset KL_SOURCE_AUTH KL_SOURCE_SESSION KL_SOURCE_CACHE KL_SOURCE_MEMORY
+    unset KL_SOURCE_AUTH KL_SOURCE_SESSION KL_SOURCE_CACHE KL_SOURCE_MEMORY KL_COVER_THUMB_CACHE
 fi
 export KL_UPLOAD_FIREWALL="$RUNTIME/bin/wifi-upload-firewall.sh"
 export KL_WORKER_STATE="$ROOT/data/source-state"
@@ -538,15 +712,22 @@ if [ -n "$offset" ]; then
     hours=${offset%??}; hours=${hours#?}; minutes=${offset#???}
     export TZ="UTC$sign$hours:$minutes"
 fi
+worker_available() {
+    if [ -n "${KL_WORKER_STAGE_LOCK:-}" ] && [ -f "$KL_WORKER_STAGE_LOCK" ]; then
+        [ -r "$ROOT/bin/$target/kindle-worker" ]
+    else
+        [ -x "$KL_WORKER" ]
+    fi
+}
 [ -f "$KL_FONT" ] && [ -s "$KL_FONT" ] && [ -r "$KL_FONT" ] ||
     fail 'missing reading font in /mnt/us/fonts'
 if [ -e "$KL_BOOK" ]; then
-    [ -s "$KL_BOOK" ] && [ -r "$KL_BOOK" ] && [ -x "$KL_WORKER" ] || fail 'book or source engine unavailable'
+    [ -s "$KL_BOOK" ] && [ -r "$KL_BOOK" ] && worker_available || fail 'book or source engine unavailable'
     KL_POSITION="$ROOT/data/book-position.json"
 elif [ -e "$KL_CHAPTER" ]; then
     [ -s "$KL_CHAPTER" ] && [ -r "$KL_CHAPTER" ] || fail 'invalid inbox/chapter.txt'
 else
-    [ -x "$KL_WORKER" ] || fail 'source engine unavailable'
+    worker_available || fail 'source engine unavailable'
     mkdir -p "$KL_PROGRESS" "$KL_INBOX/books" || fail 'reading data directory unavailable'
     mkdir -p "$KL_INBOX/wallpapers" 2>/dev/null || :
     mkdir -p "$KL_INBOX/dictionaries" 2>/dev/null || :
@@ -554,6 +735,8 @@ else
 fi
 [ -x "$RUNTIME/bin/open-reader.sh" ] || fail 'missing reader entry'
 koreader_active && fail 'another reading application is active'
+# Clear the clean-exit marker before handing off; only a clean recovery restores it.
+rm -f "$PRIVATE/clean-exit"
 # The watchdog can outlive the runner and must release the staged runtime itself.
 export KL_RUNTIME_CLEANUP="$runtime_cleanup"
 trap - EXIT
@@ -563,6 +746,9 @@ setsid sh -c '
     setsid sh "$RUNTIME/bin/kindle-session.sh" "$RUNTIME/bin/open-reader.sh" "$1"
     result=$?
     sh -c "$2"
+    if [ "$result" = 0 ] && [ ! -f "$KL_CORE_GUARD_DIR/pending" ] && [ ! -d "$KL_CORE_RUN_ROOT/active" ]; then
+        touch "$KL_CORE_PRIVATE_DIR/clean-exit" 2>/dev/null || :
+    fi
     exit "$result"
 ' sh "$limit" "$runtime_cleanup" \
     >> "$PRIVATE/launch.log" 2>&1 </dev/null &

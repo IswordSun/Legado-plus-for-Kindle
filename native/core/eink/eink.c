@@ -394,6 +394,16 @@ int kl_core_eink_buffered(kl_core_eink *e) {
     memcpy(b,a,bytes);
     e->render_buffer=a;e->shown_buffer=b;return 0;
 }
+int kl_core_eink_buffered_blank(kl_core_eink *e) {
+    if(!e||!e->yres||!e->line_length||e->line_length>SIZE_MAX/e->yres)return -1;
+    if(e->render_buffer&&e->shown_buffer)return 0;
+    size_t bytes=(size_t)e->line_length*e->yres;
+    uint8_t *a=malloc(bytes),*b=malloc(bytes);
+    if(!a||!b){free(a);free(b);return -1;}
+    memset(a,255,bytes);
+    memset(b,0,bytes);
+    e->render_buffer=a;e->shown_buffer=b;return 0;
+}
 int kl_core_eink_orientation(kl_core_eink *e,unsigned rotation){
     if(!e||(rotation!=0&&rotation!=2)||(e->rotation!=0&&e->rotation!=2)||
        !e->render_buffer||!e->shown_buffer)return -1;

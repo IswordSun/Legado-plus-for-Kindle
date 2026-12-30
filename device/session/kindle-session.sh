@@ -147,8 +147,10 @@ portable_entry_restore() {
     case "$(cat "$STATE/warm.entry")" in verified|best-effort) ;; *) return 1;; esac
     ENTRY_TARGET=$RETURN_APP
     # Restoring the original stock frame can already expose the library.
+    # On KPP firmware, sending startdefault while KPPMainApp is already
+    # foreground triggers a 5s winmgr liglFlash screenPaused freeze.
     if [ "$ENTRY_TARGET" = com.lab126.booklet.home ] && [ -f "$STATE/restore.screen.done" ] &&
-       { [ -f "$STATE/launch.screen" ] || [ -f "$STATE/warm.screen.partial" ]; }; then
+       [ ! -f "$STATE/restore.screen.live" ]; then
         if ENTRY_NOW=$("$LIPC_GET" com.lab126.appmgrd activeApp 2>/dev/null); then
             case "$ENTRY_NOW" in
                 com.lab126.booklet.home|com.lab126.KPPMainApp)
@@ -169,7 +171,10 @@ portable_entry_restore() {
     ENTRY_ATTEMPTS=0
     while [ "$ENTRY_ATTEMPTS" -lt 3 ]; do
         if ENTRY_NOW=$("$LIPC_GET" com.lab126.appmgrd activeApp 2>/dev/null); then
-            [ "$ENTRY_NOW" != "$ENTRY_TARGET" ] || return 0
+            if [ "$ENTRY_NOW" = "$ENTRY_TARGET" ] ||
+               { [ "$ENTRY_TARGET" = com.lab126.booklet.home ] && [ "$ENTRY_NOW" = com.lab126.KPPMainApp ]; }; then
+                return 0
+            fi
             case "$ENTRY_NOW" in *[![:space:]]*) ;; *) break;; esac
         else break; fi
         ENTRY_ATTEMPTS=$((ENTRY_ATTEMPTS + 1))

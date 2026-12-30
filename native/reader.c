@@ -4150,8 +4150,16 @@ static int lock_maintenance_shared(const char *state) {
                              LOCK_SH | LOCK_NB);
 }
 
-static int run_library(reading *app, kl_core_eink *display, kl_core_input *input, int cover, kl_auto_sync *sync, kl_power *power) {
-    kl_shelf_cache *cache = kl_shelf_cache_create();
+static long long reader_mono_ms(void) {
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+}
+
+static int run_library(reading *app, kl_core_eink *display, kl_core_input *input, int cover, kl_auto_sync *sync, kl_power *power,
+                       kl_shelf_cache *cache) {
+    int own_cache = (cache == NULL);
+    if (own_cache) cache = kl_shelf_cache_create();
     if (!cache) return -1;
     int opening = 1;
     int result = 0;
@@ -4209,13 +4217,14 @@ static int run_library(reading *app, kl_core_eink *display, kl_core_input *input
         sync->returned_to_shelf = 1;
         kl_core_input_discard(input);
     }
-    kl_shelf_cache_close(cache);
+    if (own_cache) kl_shelf_cache_close(cache);
     kl_download_close(&downloads);
     return result;
 }
 
 static int run_reader(reading *app, const char *text, size_t length, const char *output) {
     (void)output;
+    long long init_t0 = reader_mono_ms();
     const char *model = getenv("KL_CORE_DEVICE_MODEL");
     if (!model || !getenv("KL_CORE_EINK_DRIVER")) {
         fputs("the Kindle session must provide its preflight model and display driver\n", stderr);
@@ -4231,42 +4240,56 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     struct sigaction action = {.sa_handler = terminate};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return -1;
+    kl_shelf_cache *cache = app->inbox ? kl_shelf_cache_create() : NULL;
+    if (cache) kl_shelf_cache_prewarm(cache, app->program, app->worker_state);
     kl_core_eink display;
-    if (kl_core_eink_open(&display)) return -1;
+    if (kl_core_eink_open(&display)) {
+        kl_shelf_cache_close(cache);
+        return -1;
+    }
+    long long t_eink = reader_mono_ms();
     // Native swipe waits were slow on PW5 and Basic 2022. Scribe 2025 and
     // Scribe Colorsoft hit pipeline timeouts. Use segmented updates on these panels.
     if (display.driver == KL_CORE_DRIVER_MTK &&
         (!strcmp(model, "Paperwhite5") || !strcmp(model, "Basic2022") ||
          !strcmp(model, "Scribe2025") || !strcmp(model, "ScribeColorsoft")))
         display.native_swipe = 0;
-    int buffered = !kl_core_eink_buffered(&display);
+    int buffered = !(app->inbox ? kl_core_eink_buffered_blank(&display) : kl_core_eink_buffered(&display));
+    long long t_buf = reader_mono_ms();
     if (!buffered && display.bpp == 32) {
         fputs("32-bit display requires grayscale render buffers\n", stderr);
         kl_core_eink_close(&display);
+        kl_shelf_cache_close(cache);
         return -1;
     }
     display.defer_text = buffered && display.driver == KL_CORE_DRIVER_CLASSIC && !strcmp(model, "Paperwhite3");
     kl_core_input input;
     if (kl_core_input_open(&input, display.xres, display.yres)) {
         kl_core_eink_close(&display);
+        kl_shelf_cache_close(cache);
         return -1;
     }
+    long long t_in = reader_mono_ms();
     kl_core_input_orientation(&input, model, display.rotation);
     const char *cover_state = getenv("KL_COVER_STATE");
     int cover = cover_state && *cover_state ? open(cover_state, O_RDONLY | O_CLOEXEC) : -1;
     kl_power power = {0};
     int result = input.orientation_pending ? kl_rotate_portrait(&display, &input, (unsigned)input.orientation_value) : 0;
     if (result >= 0) result = kl_power_open(&power, app->worker_state, getenv("KL_INBOX"));
+    long long t_pwr = reader_mono_ms();
     if (result >= 0 && app->inbox) {
         kl_auto_sync sync = {.program = app->program, .state = app->worker_state,
                              .inbox = app->inbox, .progress = app->position};
-        result = run_library(app, &display, &input, cover, &sync, &power);
+        printf("reader_init_ms=%lld eink_ms=%lld buf_ms=%lld input_ms=%lld power_ms=%lld\n",
+               t_pwr - init_t0, t_eink - init_t0, t_buf - t_eink, t_in - t_buf, t_pwr - t_in);
+        result = run_library(app, &display, &input, cover, &sync, &power, cache);
         kl_worker_close(&sync.worker);
         kl_worker_close(&sync.originals_worker);
     } else if (result >= 0) {
         result = open_reading(app, text, length, display.xres, display.yres);
         if (!result) result = read_pages(app, &display, &input, cover, 0, &power);
     }
+    kl_shelf_cache_close(cache);
     kl_core_power_close(&power.system);
     if (cover >= 0) close(cover);
     kl_core_input_close(&input);

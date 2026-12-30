@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "cover.h"
+#include "cover_thumbnails.h"
 #include "app_settings.h"
 #include "display.h"
 #include "epub.h"
@@ -233,6 +234,8 @@ struct kl_shelf_cache {
     size_t group_count;
     shelf_thumbnail thumbnails[SHELF_THUMBNAILS];
     size_t thumbnail_count, thumbnail_bytes;
+    kl_thumb_budget disk_budget;
+    kl_worker prewarm;
 };
 
 typedef struct {
@@ -377,9 +380,16 @@ kl_shelf_cache *kl_shelf_cache_create(void) {
 
 void kl_shelf_cache_close(kl_shelf_cache *cache) {
     if (!cache) return;
+    kl_worker_close(&cache->prewarm);
     free_list(&cache->rows);
     for (size_t i = 0; i < cache->thumbnail_count; i++) free(cache->thumbnails[i].pixels);
     free(cache);
+}
+
+void kl_shelf_cache_prewarm(kl_shelf_cache *cache, const char *program, const char *state) {
+    if (!cache || !program || !state || cache->prewarm.pid) return;
+    static const char req[] = "{\"op\":\"shelf_view\"}";
+    (void)kl_worker_start(&cache->prewarm, program, state, req, sizeof(req) - 1);
 }
 
 static void remember_shelf_cover(kl_shelf_cache *cache, const list *shelf) {
@@ -697,7 +707,23 @@ static void show(library *ui, screen view) {
         ui->rows = ui->shelf_cache->rows;
         ui->shelf_cache->rows = (list){0};
         clear_shelf_selection(ui);
-        enqueue(ui, GET_SHELF, ui->rows.count ? NULL : "正在读取书架", "{\"op\":\"shelf_view\"}");
+        if (ui->shelf_cache->prewarm.pid != 0) {
+            struct timespec now;
+            cancel(ui);
+            if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
+                ui->worker = ui->shelf_cache->prewarm;
+                ui->shelf_cache->prewarm = (kl_worker){0};
+                ui->pending = GET_SHELF;
+                ui->removing_from_group = 0;
+                ui->deadline = now.tv_sec + 30;
+                ui->notice = ui->rows.count ? NULL : "正在读取书架";
+            } else {
+                kl_worker_close(&ui->shelf_cache->prewarm);
+                enqueue(ui, GET_SHELF, ui->rows.count ? NULL : "正在读取书架", "{\"op\":\"shelf_view\"}");
+            }
+        } else {
+            enqueue(ui, GET_SHELF, ui->rows.count ? NULL : "正在读取书架", "{\"op\":\"shelf_view\"}");
+        }
     }
     if (view == SOURCES) {
         char filter[1200], request[1300];
@@ -4067,6 +4093,8 @@ static int shelf_intro_step(library *ui) {
     return 1;
 }
 
+static unsigned thumb_disk_hits = 0, thumb_disk_misses = 0;
+
 static int same_cover(const struct stat *a, const struct stat *b) {
     return a->st_ino == b->st_ino && a->st_size == b->st_size &&
            a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
@@ -4109,6 +4137,20 @@ static const uint8_t *shelf_cover_pixels(kl_shelf_cache *cache, kl_core_ui_box c
         discard_thumbnail(cache, i);
         break;
     }
+    uint8_t *cached = thumb_cache_load(name, &info, cover.w, cover.h, local);
+    if (cached) {
+        fclose(file);
+        thumb_disk_hits++;
+        size_t bytes = (size_t)cover.w * cover.h;
+        while (cache->thumbnail_count == SHELF_THUMBNAILS || bytes + cache->thumbnail_bytes > SHELF_THUMBNAIL_BYTES)
+            discard_thumbnail(cache, cache->thumbnail_count - 1);
+        memmove(entries + 1, entries, cache->thumbnail_count * sizeof(*entries));
+        entries[0] = (shelf_thumbnail){.file = info, .pixels = cached, .width = cover.w, .height = cover.h, .local = local};
+        strcpy(entries[0].name, name);
+        cache->thumbnail_count++;
+        cache->thumbnail_bytes += bytes;
+        return cached;
+    }
     int w, h, channels;
     size_t pixel_limit = custom ? CUSTOM_COVER_IMAGE_LIMIT : local ? KL_EPUB_IMAGE_PIXELS : COVER_IMAGE_LIMIT;
     unsigned char *image = NULL;
@@ -4139,6 +4181,8 @@ static const uint8_t *shelf_cover_pixels(kl_shelf_cache *cache, kl_core_ui_box c
         }
     }
     stbi_image_free(image);
+    thumb_cache_save(&cache->disk_budget, state, name, &info, cover.w, cover.h, local, pixels);
+    thumb_disk_misses++;
     memmove(entries + 1, entries, cache->thumbnail_count * sizeof(*entries));
     entries[0] = (shelf_thumbnail){.file = info, .pixels = pixels, .width = cover.w, .height = cover.h, .local = local};
     strcpy(entries[0].name, name);
@@ -8882,10 +8926,21 @@ static void finish_library_login(library *ui, int action) {
     }
 }
 
+static long long mono_ms(void) {
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+}
+
 int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font_path, const char *menu_font,
                    const char *program, const char *state, const char *inbox, const char *progress,
                    volatile sig_atomic_t *stop, int cover, int opening, kl_auto_sync *sync, kl_power *power,
                    kl_shelf_cache *cache, kl_downloads *downloads, kl_selection *selection) {
+    long long t0 = mono_ms(), t_font = t0, t_wait = t0;
+    if (opening) {
+        thumb_disk_hits = 0;
+        thumb_disk_misses = 0;
+    }
     library ui = {.program = program, .state = state, .inbox = inbox, .progress = progress,
                   .auto_sync = sync, .shelf_cache = cache, .downloads = downloads, .selection = selection, .dav_field = -1,
                   .native_sleep = power->system.opened};
@@ -8913,16 +8968,50 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
     printf("menu_font=%s\n", font ? (strrchr(menu_font, '/') ? strrchr(menu_font, '/') + 1 : menu_font) : "reading-font");
     if (!font) font = kl_core_font_open(font_path, 38);
     if (!font) return -1;
+    t_font = mono_ms();
     kl_core_text_input_init(&ui.entry, "");
     show(&ui, SHELF);
     int cover_visible = 0;
     if (opening && !*stop && !kl_cover_closed(cover)) {
-        cover_visible = !draw_launch_cover(display, font);
-        puts(cover_visible ? "startup_cover=presented" : "startup_cover=unavailable");
+        int fast_shelf = 0;
+        if (ui.pending == GET_SHELF && ui.worker.pid != 0) {
+            struct timespec now = {0};
+            if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
+                long long deadline = (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL + 300LL;
+                while (!*stop && !kl_cover_closed(cover) && ui.pending == GET_SHELF &&
+                       ui.worker.pid != 0) {
+                    if (clock_gettime(CLOCK_MONOTONIC, &now)) break;
+                    long long cur = (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+                    if (cur >= deadline) break;
+                    if (ui.worker.output >= 0) {
+                        struct pollfd pfd = {.fd = ui.worker.output, .events = POLLIN};
+                        int ready = poll(&pfd, 1, (int)(deadline - cur));
+                        if (ready < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (ready == 0) break;
+                    } else {
+                        struct timespec gap = {0, 5000000};
+                        nanosleep(&gap, NULL);
+                    }
+                    (void)receipt(&ui);
+                }
+                fast_shelf = (ui.pending == IDLE);
+            }
+        }
+        if (fast_shelf) {
+            puts("startup_cover=skipped_fast_shelf");
+        } else {
+            cover_visible = !draw_launch_cover(display, font);
+            puts(cover_visible ? "startup_cover=presented" : "startup_cover=unavailable");
+        }
     }
+    t_wait = mono_ms();
     int redraw = 1, result = 0, touched = 0, x = 0, y = 0;
     int confirm_upgrade = getenv("KL_UPDATE_TRIAL") != NULL;
     int scene = !opening;
+    int logged_startup = !opening;
     screen shown_view = ui.view;
     app_page shown_settings = ui.settings_page;
     int shown_shelf_overlay = 0;
@@ -8965,6 +9054,14 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
             int changed_scene = display->driver == KL_CORE_DRIVER_MTK &&
                                 (scene || ui.view != shown_view || ui.settings_page != shown_settings || overlay != shown_shelf_overlay);
             if (draw(&ui, font, display, g, changed_scene)) { result = -1; break; }
+            if (!logged_startup) {
+                long long t_draw = mono_ms();
+                printf("startup_timing font_ms=%lld wait_ms=%lld draw_ms=%lld total_ms=%lld thumb_hit=%u thumb_miss=%u\n",
+                       t_font - t0, t_wait - t_font, t_draw - t_wait, t_draw - t0,
+                       thumb_disk_hits, thumb_disk_misses);
+                fflush(stdout);
+                logged_startup = 1;
+            }
             kl_shelf_controls_visible(&ui.controls, ui.controls_visible);
             if (confirm_upgrade && ui.shelf_loaded) {
                 kl_confirm_app_update();

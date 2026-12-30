@@ -157,7 +157,7 @@ static int state_query(kl_core_power *p,kl_core_power_event *event) {
     if(fcntl(output[0],F_SETFL,O_NONBLOCK)<0||fcntl(output[0],F_SETFD,FD_CLOEXEC)<0||fcntl(output[1],F_SETFD,FD_CLOEXEC)<0){close(output[0]);close(output[1]);return 0;}
     long maximum=descriptor_limit();pid_t parent=getpid(),child=fork();
     if(child<0){close(output[0]);close(output[1]);return 0;}
-    if(!child){if(child_output(output[1],-1,parent,maximum))_exit(126);execl(KL_CORE_LIPC_GET,KL_CORE_LIPC_GET,"com.lab126.powerd","state",(char *)NULL);_exit(127);}
+    if(!child){if(child_output(output[1],-1,parent,maximum))_exit(126);execl(KL_CORE_LIPC_GET,KL_CORE_LIPC_GET,"-s","com.lab126.powerd","state",(char *)NULL);_exit(127);}
     close(output[1]);p->state_child=child;p->state_fd=output[0];p->state_used=0;p->state_deadline_ms=tick+800;return 0;
 }
 static void listener_close(kl_core_power *p) {
@@ -201,7 +201,7 @@ static int listener_open(kl_core_power *p) {
     if(!executed){listener_close(p);return -1;}
     /* This is only an exec handshake; lipc-wait-event provides no subscription
        acknowledgment. Reconcile state after startup and while polling too. */
-    struct timespec t={0,50000000};nanosleep(&t,NULL);
+    struct timespec t={0,10000000};nanosleep(&t,NULL);
     int status;if(waitpid(child,&status,WNOHANG)==child){listener_close(p);return -1;}
     return 0;
 }
