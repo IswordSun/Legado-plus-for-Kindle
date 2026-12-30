@@ -1435,6 +1435,10 @@ static void backup_failure(kl_annotations *marks, kl_core_reader *reader, int x,
     free(current);
 }
 
+static int recovery_button_x(int w, int h) {
+    return w - kl_core_ui_unit(w < h ? w : h, 294);
+}
+
 static void recover_notebook(kl_core_font *font, int w, int h, const char *position, int commit) {
     kl_core_reader reader = {.width=w, .height=h, .chrome=font};
     kl_core_eink screen = {.line_length=w, .page_count=1, .render_buffer=malloc((size_t)w*h)};
@@ -1453,7 +1457,7 @@ static void recover_notebook(kl_core_font *font, int w, int h, const char *posit
     assert(!kl_annotations_draw(&marks, &reader, &screen, &book));
     if (commit) assert(!kl_annotations_export(&marks, &book, position, 1));
     int unit = w < h ? w : h;
-    int y = kl_core_ui_unit(unit, 38), rx = w - kl_core_ui_unit(unit, 294);
+    int y = kl_core_ui_unit(unit, 38), rx = recovery_button_x(w, h);
     assert(kl_annotations_tap(&marks, &reader, "a", w/2, kl_core_ui_unit(unit, 352), 0) == KL_MARKS_DRAW);
     assert(marks.view == KL_MARKS_ITEM && !kl_annotations_draw(&marks, &reader, &screen, &book));
     assert(kl_annotations_tap(&marks, &reader, "a", w*4/5, h-y, 0) == KL_MARKS_IDLE);
@@ -1642,9 +1646,11 @@ int main(int argc, char **argv) {
         kl_annotations_load(&marks, argv[2]);
         assert(marks.damaged_original && !marks.writable);
         kl_annotations_list(&marks);
-        assert(kl_annotations_tap(&marks, &reader, NULL, 570, 42, 0) == KL_MARKS_DRAW);
+        int rx = recovery_button_x(reader.width, reader.height);
+        int y = kl_core_ui_unit(reader.width, 38);
+        assert(kl_annotations_tap(&marks, &reader, NULL, rx, y, 0) == KL_MARKS_DRAW);
         assert(marks.view == KL_MARKS_RECOVER);
-        assert(kl_annotations_tap(&marks, &reader, NULL, 872, 1394, 0) == KL_MARKS_DRAW);
+        assert(kl_annotations_tap(&marks, &reader, NULL, reader.width*4/5, reader.height-y, 0) == KL_MARKS_DRAW);
         assert(marks.writable && marks.saved_revision == 1);
         kl_annotations_free(&marks);
         return 0;
