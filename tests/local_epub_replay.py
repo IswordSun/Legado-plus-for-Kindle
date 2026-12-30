@@ -478,6 +478,63 @@ def main():
             assert updated["navigation_version"] > 1 and len(updated["navigation"]) == 2
             assert (directory / "book.epub").read_bytes() == original
 
+        partial = inbox / "partial-toc.epub"
+        with ZipFile(partial, "w") as epub2:
+            epub2.writestr("mimetype", "application/epub+zip", compress_type=ZIP_STORED)
+            epub2.writestr("META-INF/container.xml", '''<container
+              xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+              <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+              </container>''')
+            parts = [
+                ("p0", "part0.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>封面图</p></body></html>'),
+                ("p1", "part1.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>正文一</h1></body></html>'),
+                ("p2", "part2.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>第一段正文。</p></body></html>'),
+                ("p3", "part3.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>题外话</h1></body></html>'),
+                ("p4", "part4.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="c1">第一章</h2><p>正文。</p></body></html>'),
+                ("p5", "part5.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="a1">附录</h2><p>注。</p></body></html>'),
+                ("p6", "part6.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="c2">第二章</h2><p>正文。</p></body></html>'),
+                ("p7", "part7.xhtml", '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>正文二</h1></body></html>'),
+            ]
+            manifest = "\n".join(
+                f'<item id="{pid}" href="{href}" media-type="application/xhtml+xml"/>' for pid, href, _ in parts
+            )
+            spine = "\n".join(f'<itemref idref="{pid}"/>' for pid, _, _ in parts)
+            epub2.writestr("content.opf", f'''<package xmlns="http://www.idpf.org/2007/opf"
+              xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0" unique-identifier="id">
+              <metadata><dc:identifier id="id">partial-toc</dc:identifier><dc:title>残缺目录</dc:title>
+              <dc:language>zh</dc:language></metadata><manifest>
+              {manifest}
+              <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+              </manifest><spine toc="ncx">{spine}</spine></package>''')
+            epub2.writestr("toc.ncx", '''<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+              <navMap>
+                <navPoint id="n1" playOrder="1"><navLabel><text>正文一</text></navLabel><content src="part1.xhtml"/></navPoint>
+                <navPoint id="n2" playOrder="2"><navLabel><text>题外话</text></navLabel><content src="part3.xhtml"/></navPoint>
+                <navPoint id="n3" playOrder="3"><navLabel><text>正文二</text></navLabel><content src="part7.xhtml"/></navPoint>
+              </navMap></ncx>''')
+            for _, href, content in parts:
+                epub2.writestr(href, content)
+        partial_hash = sha256(partial.read_bytes()).hexdigest()
+        partial_url = f"local://{partial_hash}"
+        assert require("import_local_books", inbox=str(inbox.parent))["added"] == 1
+        partial_index = state / "books" / partial_hash / "epub.json"
+        partial_toc = require("toc", source="local-book", url=partial_url)
+        assert [(item["name"], item["chapter"]) for item in partial_toc["navigation"]] == [
+            ("正文一", 1), ("题外话", 3), ("第一章", 4), ("附录", 5), ("第二章", 6), ("正文二", 7),
+        ], partial_toc
+        assert [item["name"] for item in partial_toc["chapters"][4:7]] == ["第一章", "附录", "第二章"], partial_toc
+        legacy_partial = json.loads(partial_index.read_text())
+        legacy_partial["navigation_version"] = 7
+        legacy_partial["navigation"] = [n for n in legacy_partial["navigation"] if n["index"] in (1, 3, 7)]
+        for i in (4, 5, 6):
+            legacy_partial["chapters"][i]["title"] = f"第 {i + 1} 节"
+        partial_index.write_text(json.dumps(legacy_partial))
+        assert require("toc", source="local-book", url=partial_url) == partial_toc
+        refreshed_partial = json.loads(partial_index.read_text())
+        assert refreshed_partial["navigation_version"] == 8
+        assert [c["title"] for c in refreshed_partial["chapters"][4:7]] == ["第一章", "附录", "第二章"]
+        partial.unlink()
+
         large = inbox / "large.epub"
         make_large_epub(large)
         with large.open("rb") as archive:
