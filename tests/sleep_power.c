@@ -18,7 +18,10 @@ static void expire(kl_core_power *p, const char *state, kl_core_power_event want
     p->state_check_ms=0;
     kl_core_power_event event;
     assert(kl_core_power_poll(p,&event)==0 && p->state_child>0);
-    for(int i=0;i<250 && p->state_child;++i) {
+    /* The production query has an 800 ms deadline. Give the poller time
+       to reach that deadline and reap the child even on a busy host. */
+    const uint64_t stop=p->state_deadline_ms+500;
+    while(p->state_child && state_time()<stop) {
         nanosleep(&(struct timespec){0,2000000},NULL);
         assert(kl_core_power_poll(p,&event)>=0);
     }

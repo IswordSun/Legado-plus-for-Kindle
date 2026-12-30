@@ -11,6 +11,9 @@
 #include <signal.h>
 #include <time.h>
 
+// Release a waiting document launcher after the first frame or a failed start.
+void kl_fast_start_ready(void);
+
 // Called only after the first successful screen refresh of a trial version.
 void kl_confirm_app_update(void);
 

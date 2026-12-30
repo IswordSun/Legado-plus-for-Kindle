@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#undef NDEBUG
 #include <assert.h>
 #include <sys/statvfs.h>
 #include <sys/stat.h>

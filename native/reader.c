@@ -4228,6 +4228,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     const char *model = getenv("KL_CORE_DEVICE_MODEL");
     if (!model || !getenv("KL_CORE_EINK_DRIVER")) {
         fputs("the Kindle session must provide its preflight model and display driver\n", stderr);
+        kl_fast_start_ready();
         return -1;
     }
     app->ppi = kl_core_device_model_ppi(model);
@@ -4239,12 +4240,16 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     }
     struct sigaction action = {.sa_handler = terminate};
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return -1;
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) {
+        kl_fast_start_ready();
+        return -1;
+    }
     kl_shelf_cache *cache = app->inbox ? kl_shelf_cache_create() : NULL;
     if (cache) kl_shelf_cache_prewarm(cache, app->program, app->worker_state);
     kl_core_eink display;
     if (kl_core_eink_open(&display)) {
         kl_shelf_cache_close(cache);
+        kl_fast_start_ready();
         return -1;
     }
     long long t_eink = reader_mono_ms();
@@ -4260,6 +4265,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
         fputs("32-bit display requires grayscale render buffers\n", stderr);
         kl_core_eink_close(&display);
         kl_shelf_cache_close(cache);
+        kl_fast_start_ready();
         return -1;
     }
     display.defer_text = buffered && display.driver == KL_CORE_DRIVER_CLASSIC && !strcmp(model, "Paperwhite3");
@@ -4267,6 +4273,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     if (kl_core_input_open(&input, display.xres, display.yres)) {
         kl_core_eink_close(&display);
         kl_shelf_cache_close(cache);
+        kl_fast_start_ready();
         return -1;
     }
     long long t_in = reader_mono_ms();
@@ -4286,9 +4293,11 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
         kl_worker_close(&sync.worker);
         kl_worker_close(&sync.originals_worker);
     } else if (result >= 0) {
+        kl_fast_start_ready();
         result = open_reading(app, text, length, display.xres, display.yres);
         if (!result) result = read_pages(app, &display, &input, cover, 0, &power);
     }
+    kl_fast_start_ready();
     kl_shelf_cache_close(cache);
     kl_core_power_close(&power.system);
     if (cover >= 0) close(cover);

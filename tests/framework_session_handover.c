@@ -14,7 +14,7 @@ static int fixture_kill(pid_t,int);
 
 static const char *log_path="session";
 static int stock_pid=105,restarts,attempts,fail_stop,reuse,late_restart;
-static int exit_duplicate;
+static int exit_duplicate,ignore_signal;
 
 static void task(int pid,const char *name,char state,int start) {
     char path[128];
@@ -48,6 +48,7 @@ static int fixture_kill(pid_t pid,int sig) {
     size_t i=0;
     while(i<recorded.count&&!same(&id,&recorded.items[i]))i++;
     assert(i<recorded.count); /* includes the new PID before any STOP */
+    if(sig==ignore_signal)return 0;
     if(pid==101&&sig==SIGSTOP){
         attempts++;
         if(exit_duplicate){
@@ -73,6 +74,42 @@ static void restore(void) {
     assert(!portable_resume(log_path,NULL));
     assert(!unlink(log_path));
     attempts=0;
+}
+
+static void check_light(void) {
+    journal j;
+    light_profile=1;
+    assert(!pause_ui(log_path,0));
+    assert(!read_journal(log_path,&j)&&j.count==1&&!verify(&j,1));
+    restore();
+    add(210,"JunoStatusBarDr");add(211,"statusbar");
+    assert(!pause_ui(log_path,0));
+    assert(!read_journal(log_path,&j)&&j.count==3&&!verify(&j,1));
+    assert(threads_running(101)&&threads_running(102)&&threads_running(104)&&threads_running(105));
+    assert(!threads_running(103)&&!threads_running(210)&&!threads_running(211));
+    light_profile=0;
+    assert(read_journal(log_path,&j)!=0);
+    light_profile=1;
+    ignore_signal=SIGCONT;
+    assert(portable_resume(log_path,NULL)!=0);
+    ignore_signal=0;
+    restore();
+    ignore_signal=SIGSTOP;
+    assert(pause_ui(log_path,0)!=0);
+    ignore_signal=0;
+    restore();
+    assert(!pause_ui(log_path,0));
+    task(103,"awesome",'T',999);
+    assert(portable_resume(log_path,NULL)!=0); /* no CONT to a reused PID */
+    task(103,"awesome",'S',999);
+    restore();
+    task(103,"awesome",'S',103);
+    assert(!rename("103","no-wm"));
+    assert(pause_ui(log_path,0)!=0&&access(log_path,F_OK)!=0);
+    assert(!rename("no-wm","103"));
+    assert(!rename("210","juno")&&!rename("211","bar"));
+    light_profile=0;
+    puts("Fast start display handover checks passed");
 }
 
 static void check_blanket(void) {
@@ -117,6 +154,7 @@ int main(int argc,char **argv) {
     }else add(101,"cvm");
     add(102,"pillowd");add(103,"awesome");add(104,"Xorg");
     add(stock_pid,"KPPMainApp");
+    if(!java_profile)check_light();
     check_blanket();
     restarts=1;
     assert(!pause_ui(log_path,1)&&attempts==2);

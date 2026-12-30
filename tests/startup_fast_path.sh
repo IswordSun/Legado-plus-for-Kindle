@@ -244,7 +244,7 @@ awk '
 printf '%s\n' "$runtime_cleanup" | sh -n
 echo "RUNTIME_CLEANUP_SYNTAX_OK"
 (
-    export KL_CORE_RUN_ROOT="$WORK/runs" KL_CORE_GUARD_DIR="$WORK/guard"
+    export KL_CORE_RUN_ROOT="$WORK/runs" KL_CORE_GUARD_DIR="$WORK/guard" KL_RUNTIME_TMP="$WORK/runtime-tmp"
     export ROOT RUNTIME KL_STAGED_BINARIES KL_RUNTIME_OVERFLOW KL_STAGED_PAGE_DECODER
     rm -f "$bin/kindle-worker"
     stage_worker_background() {

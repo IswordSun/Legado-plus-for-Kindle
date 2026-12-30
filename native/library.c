@@ -22,6 +22,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include "wifi_address.h"
 #include <inttypes.h>
 #include <limits.h>
@@ -29,6 +30,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -4296,7 +4298,8 @@ static int draw_shelf_cover(painter *p, kl_core_ui_box cover, const library *ui,
 
 typedef enum { ICON_SHELF, ICON_SOURCES, ICON_SEARCH, ICON_SETTINGS, ICON_IMPORT, ICON_MANAGE,
                ICON_DONE, ICON_FILTER, ICON_MORE, ICON_WALLPAPER, ICON_STATISTICS, ICON_DAV, ICON_EXIT,
-               ICON_LAYOUT, ICON_DICTIONARY, ICON_BACK, ICON_FORWARD, ICON_REFRESH, ICON_TRASH } library_icon;
+               ICON_LAYOUT, ICON_DICTIONARY, ICON_BACK, ICON_FORWARD, ICON_REFRESH, ICON_TRASH,
+               ICON_FAST_START } library_icon;
 typedef struct { float x0, y0, x1, y1; } icon_segment;
 
 static const icon_segment dictionary_icon[] = {
@@ -4362,6 +4365,10 @@ static const icon_segment dav_icon[] = {
     {4, 5, 20, 5}, {20, 5, 20, 19}, {20, 19, 4, 19}, {4, 19, 4, 5}, {4, 12, 20, 12},
     {7, 9, 8, 9}, {7, 16, 8, 16}, {12, 9, 17, 9}, {12, 16, 17, 16},
 };
+static const icon_segment fast_start_icon[] = {
+    {14, 2, 5, 14}, {5, 14, 11, 14}, {11, 14, 10, 22},
+    {10, 22, 19, 10}, {19, 10, 13, 10}, {13, 10, 14, 2},
+};
 static const icon_segment exit_icon[] = {
     {12, 5, 4, 5}, {4, 5, 4, 19}, {4, 19, 12, 19}, {9, 12, 21, 12}, {17, 8, 21, 12}, {21, 12, 17, 16},
 };
@@ -4388,6 +4395,7 @@ static int icon_ink(library_icon icon, float x, float y) {
         [ICON_IMPORT] = ICON_SEGMENTS(import_icon), [ICON_MANAGE] = ICON_SEGMENTS(manage_icon),
         [ICON_DONE] = ICON_SEGMENTS(done_icon), [ICON_FILTER] = ICON_SEGMENTS(filter_icon),
         [ICON_WALLPAPER] = ICON_SEGMENTS(wallpaper_icon), [ICON_STATISTICS] = ICON_SEGMENTS(statistics_icon),
+        [ICON_FAST_START] = ICON_SEGMENTS(fast_start_icon),
         [ICON_DAV] = ICON_SEGMENTS(dav_icon), [ICON_EXIT] = ICON_SEGMENTS(exit_icon),
         [ICON_LAYOUT] = ICON_SEGMENTS(layout_icon), [ICON_DICTIONARY] = ICON_SEGMENTS(dictionary_icon),
         [ICON_BACK] = ICON_SEGMENTS(back_icon), [ICON_FORWARD] = ICON_SEGMENTS(forward_icon),
@@ -5560,15 +5568,49 @@ static app_geometry arrange_app(geometry g) {
 
 enum { SETTINGS_ROWS = 7 };
 _Static_assert(SETTINGS_ROWS < APP_ROWS, "settings home exceeds panel");
-static void arrange_settings_home(geometry g, app_geometry *panel) {
+// This local preference affects the next process. The launcher supplies a
+// path only on compatible devices. It is never part of the WebDAV settings.
+static const char *fast_start_path(void) {
+    const char *path = getenv("KL_FAST_START_FILE");
+    return path && *path ? path : NULL;
+}
+
+static int fast_start_enabled(const char *path) {
+    struct stat st;
+    return path && !lstat(path, &st) && S_ISREG(st.st_mode);
+}
+
+static const char *toggle_fast_start(const char *path) {
+    if (fast_start_enabled(path))
+        return unlink(path) ? "保存失败" : "下次打开应用时恢复常规启动";
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) return "保存失败";
+    if (close(fd)) {
+        unlink(path);
+        return "保存失败";
+    }
+    return "下次打开应用时使用快速启动";
+}
+
+static kl_core_ui_box arrange_settings_rows(geometry g, app_geometry *panel, int extra) {
     int gap = kl_core_ui_unit(g.width, 17), top = panel->rows[0].y + kl_core_ui_unit(g.width, 10);
     int bottom = kl_core_ui_unit(g.width, 24);
-    int row_height = (g.height - top - bottom - SETTINGS_ROWS * gap) / (SETTINGS_ROWS + 1);
+    int count = SETTINGS_ROWS + 1 + extra;
+    if (extra && g.height < g.width) gap = kl_core_ui_unit(g.width, 6);
+    int row_height = (g.height - top - bottom - (count - 1) * gap) / count;
     int preferred = kl_core_ui_unit(g.width, 122);
     if (row_height > preferred) row_height = preferred;
     kl_core_ui_box row = panel->rows[0];
     for (int i = 0; i <= SETTINGS_ROWS; i++)
         panel->rows[i] = (kl_core_ui_box){row.x, top + i * (row_height + gap), row.w, row_height};
+    if (!extra) return (kl_core_ui_box){0};
+    kl_core_ui_box toggle = panel->rows[SETTINGS_ROWS];
+    panel->rows[SETTINGS_ROWS].y += row_height + gap;
+    return toggle;
+}
+
+static kl_core_ui_box arrange_settings_home(geometry g, app_geometry *panel) {
+    return arrange_settings_rows(g, panel, fast_start_path() != NULL);
 }
 
 static int settings_home_row(painter *p, kl_core_ui_box row, library_icon icon, const char *title, int subpage) {
@@ -6239,8 +6281,15 @@ static kl_core_ui_box resource_refresh(const app_geometry *panel) {
     return box;
 }
 
+static int draw_fast_start(painter *p, kl_core_ui_box box) {
+    if (!box.h) return 0;
+    if (settings_home_row(p, box, ICON_FAST_START, "快速启动（实验性）", 0)) return -1;
+    draw_toggle(p, box, fast_start_enabled(fast_start_path()));
+    return 0;
+}
+
 static int draw_resources(painter *p, geometry g, app_geometry *panel, const resource_browser *list) {
-    arrange_settings_home(g, panel);
+    arrange_settings_rows(g, panel, 0);
     kl_core_ui_box action = resource_refresh(panel), caption = panel->rows[0];
     caption.w -= action.w;
     char summary[80];
@@ -6298,7 +6347,7 @@ static int draw_app_settings(painter *p, geometry g, const library *ui) {
             kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 31))) return -1;
     }
     if (ui->settings_page == APP_SETTINGS) {
-        arrange_settings_home(g, &panel);
+        kl_core_ui_box fast_start = arrange_settings_home(g, &panel);
         return settings_home_row(p, panel.rows[0], ICON_WALLPAPER, "休眠壁纸", 1) ||
                settings_home_row(p, panel.rows[1], ICON_STATISTICS, "阅读统计", 1) ||
                settings_home_row(p, panel.rows[2], ICON_DAV, "云端同步", 1) ||
@@ -6306,6 +6355,7 @@ static int draw_app_settings(painter *p, geometry g, const library *ui) {
                settings_home_row(p, panel.rows[4], ICON_MANAGE, "存储与备份", 1) ||
                settings_home_row(p, panel.rows[5], ICON_DICTIONARY, "词典与生词本", 1) ||
                settings_home_row(p, panel.rows[6], ICON_REFRESH, "在线升级", 1) ||
+               draw_fast_start(p, fast_start) ||
                settings_home_row(p, panel.rows[SETTINGS_ROWS], ICON_EXIT, "退出应用", 0);
     }
     if (ui->settings_page == APP_WALLPAPER || ui->settings_page == APP_WALLPAPER_PICK)
@@ -7194,6 +7244,19 @@ static kl_core_ui_box cancel_cloud_open_box(geometry g) {
 }
 
 #include "library_tools.h"
+
+void kl_fast_start_ready(void) {
+    static int released;
+    if (released) return;
+    released = 1;
+    const char *ready = getenv("KL_LIGHT_ISOLATE_READY");
+    if (ready && *ready) {
+        int fd = open(ready, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) close(fd);
+    }
+    const char *boost = getenv("KL_LIGHT_NICE_BOOST");
+    if (boost && !strcmp(boost, "1")) (void)setpriority(PRIO_PROCESS, 0, 0);
+}
 
 void kl_confirm_app_update(void) {
     if (!getenv("KL_UPDATE_TRIAL")) return;
@@ -8268,7 +8331,12 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
         return 1;
     }
     if (ui->settings_page == APP_SETTINGS) {
-        arrange_settings_home(g, &panel);
+        kl_core_ui_box fast_start = arrange_settings_home(g, &panel);
+        if (fast_start.h && hit(fast_start, x, y)) {
+            ui->settings_notice = toggle_fast_start(fast_start_path());
+            return 1;
+        }
+        ui->settings_notice = NULL;
         if (hit(panel.rows[6], x, y)) {
             if (ui->pending == IDLE || ui->pending == GET_SHELF) upgrade_request(ui, 0);
             return 1;
@@ -8309,7 +8377,7 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
     if (ui->settings_page == APP_WALLPAPER || ui->settings_page == APP_WALLPAPER_PICK)
         tap_wallpaper_settings(ui, &panel, x, y);
     if (ui->settings_page == APP_DAV_RESOURCES) {
-        arrange_settings_home(g, &panel);
+        arrange_settings_rows(g, &panel, 0);
         if (hit(resource_refresh(&panel), x, y)) request_resources(ui, 0);
         size_t start = ui->resources.page * RESOURCE_ROWS;
         for (size_t i = 0; i < RESOURCE_ROWS && start + i < ui->resources.count; i++)
@@ -9061,6 +9129,12 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                        thumb_disk_hits, thumb_disk_misses);
                 fflush(stdout);
                 logged_startup = 1;
+                kl_fast_start_ready();
+                if (getenv("KL_LIGHT_PREFLIGHT_OK") && power->system.opened &&
+                    !power->system.awake_only && !power->system.activity_ms) {
+                    long long now_ms = mono_ms();
+                    if (now_ms > 0) (void)kl_core_power_activity(&power->system, (uint64_t)now_ms);
+                }
             }
             kl_shelf_controls_visible(&ui.controls, ui.controls_visible);
             if (confirm_upgrade && ui.shelf_loaded) {

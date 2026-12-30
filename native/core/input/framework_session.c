@@ -21,9 +21,12 @@
 #define MAX_UI 64
 static const char *proc_root="/proc";
 static const char *names[]={"cvm","pillowd","mesquite","awesome","blanket","Xorg","statusbar","java","KPPMainApp","JunoStatusBarDr","kfxview","webreader","kb"};
-static int usb_profile,cold_profile,java_profile;
-static size_t name_count(void) { return usb_profile?1:(java_profile?sizeof(names)/sizeof(names[0]):cold_profile?7:8); }
-static const char *name_at(size_t i) { return usb_profile?"volumd":!java_profile&&i==7?"KPPMainApp":names[i]; }
+/* The status bar can pan the framebuffer back to page zero on every
+   clock tick, even while awesome is stopped. Keep the other services live. */
+static const char *light_names[]={"awesome","JunoStatusBarDr","statusbar"};
+static int usb_profile,cold_profile,java_profile,light_profile;
+static size_t name_count(void) { return light_profile?sizeof(light_names)/sizeof(light_names[0]):usb_profile?1:(java_profile?sizeof(names)/sizeof(names[0]):cold_profile?7:8); }
+static const char *name_at(size_t i) { return light_profile?light_names[i]:usb_profile?"volumd":!java_profile&&i==7?"KPPMainApp":names[i]; }
 typedef struct { int pid; unsigned long long start; char name[32]; } identity;
 typedef struct { char boot[64]; size_t count; identity items[MAX_UI]; } journal;
 
@@ -132,7 +135,7 @@ static int scan(journal *j,int require_running) {
             char name[32];
             if(!process_name(atoi(de->d_name),name)){
                 if(!usb_profile&&!strcmp(name,"KPPMainAppCrash"))rc=-1;
-                else if(java_profile||(!usb_profile&&!cold_profile&&!strcmp(name,"KPPMainApp")))
+                else if(light_profile||java_profile||(!usb_profile&&!cold_profile&&!strcmp(name,"KPPMainApp")))
                     for(size_t n=0;n<name_count();n++)if(!strcmp(name,name_at(n)))rc=-1;
             }
             if(rc)break;
@@ -146,6 +149,7 @@ static int scan(journal *j,int require_running) {
         if(rc)break;
     }
     closedir(dir);
+    if(light_profile)return rc||!(required&1u)?-1:0;
     if(cold_profile){
         for(size_t i=0;i<j->count;i++)if(!strcmp(j->items[i].name,"cvm")||!strcmp(j->items[i].name,"pillowd"))return -1;
         return rc;
@@ -157,7 +161,7 @@ static int write_journal(const char *path,const journal *j) {
     char temp[1024]; if(snprintf(temp,sizeof(temp),"%s.new",path)>=(int)sizeof(temp))return -1;
     int fd=open(temp,O_WRONLY|O_CREAT|O_EXCL,0600); if(fd<0)return -1;
     FILE *f=fdopen(fd,"w"); if(!f){close(fd);unlink(temp);return -1;}
-    int ok=fprintf(f,"%s %s %zu\n",usb_profile?"WRUSB1":cold_profile?"WRCOLD1":java_profile?"WRUIJ1":"WRUI1",j->boot,j->count)>0;
+    int ok=fprintf(f,"%s %s %zu\n",light_profile?"KLLIGHT1":usb_profile?"WRUSB1":cold_profile?"WRCOLD1":java_profile?"WRUIJ1":"WRUI1",j->boot,j->count)>0;
     for(size_t i=0;i<j->count;i++)if(fprintf(f,"%d %llu %s\n",j->items[i].pid,j->items[i].start,j->items[i].name)<0)ok=0;
     if(fflush(f)||fsync(fd))ok=0;
     if(fclose(f))ok=0;
@@ -169,7 +173,8 @@ static int read_journal(const char *path,journal *j) {
     char magic[16],boot[64],tail[2]; memset(j,0,sizeof(*j));
     int previous_java=java_profile;
     int ok=fscanf(f,"%15s %63s %zu",magic,j->boot,&j->count)==3;
-    if(ok&&!usb_profile&&!cold_profile){java_profile=!strcmp(magic,"WRUIJ1");ok=java_profile||!strcmp(magic,"WRUI1");}
+    if(ok&&light_profile)ok=!strcmp(magic,"KLLIGHT1");
+    else if(ok&&!usb_profile&&!cold_profile){java_profile=!strcmp(magic,"WRUIJ1");ok=java_profile||!strcmp(magic,"WRUI1");}
     else if(ok){java_profile=0;ok=!strcmp(magic,usb_profile?"WRUSB1":"WRCOLD1");}
     ok=ok&&(cold_profile?1:j->count>0)&&j->count<=MAX_UI;
     for(size_t i=0;ok&&i<j->count;i++) {
@@ -178,6 +183,11 @@ static int read_journal(const char *path,journal *j) {
         int known=0; for(size_t n=0;n<name_count();n++)if(!strcmp(id->name,name_at(n)))known=1;
         ok=ok&&known;
         for(size_t k=0;ok&&k<i;k++)if(j->items[k].pid==id->pid)ok=0;
+    }
+    if(ok&&light_profile){
+        int has_wm=0;
+        for(size_t i=0;i<j->count;i++)if(!strcmp(j->items[i].name,"awesome"))has_wm=1;
+        if(!has_wm)ok=0;
     }
     if(ok&&java_profile&&!usb_profile&&!cold_profile){
         unsigned required=0;for(size_t i=0;i<j->count;i++)for(size_t n=0;n<name_count();n++)
@@ -247,7 +257,7 @@ static int pause_recorded(const journal *j) {
    and STOP. Drop only that vanished duplicate, never a replacement identity.
    The original journal must also be recoverable after an interrupted pause. */
 static int drop_exited_blanket(journal *saved) {
-    if(usb_profile || cold_profile)return 0;
+    if(usb_profile || cold_profile || light_profile)return 0;
     size_t blankets=0,lost=SIZE_MAX;
     for(size_t i=0;i<saved->count;i++){
         const identity *id=&saved->items[i];
@@ -600,11 +610,19 @@ int main(int argc,char **argv) {
         puts(name);return 0;
     }
     if(!strncmp(argv[1],"owner-",6))return owner_command(argv[1]+6,argv[2],0);
-    const char *mode=argv[1];java_profile=0;cold_profile=!strncmp(mode,"cold-",5);if(cold_profile)mode+=5;usb_profile=!strncmp(mode,"usb-",4);if(usb_profile)mode+=4;
+    const char *mode=argv[1];java_profile=0;light_profile=!strncmp(mode,"light-",6);if(light_profile)mode+=6;
+    cold_profile=!strncmp(mode,"cold-",5);if(cold_profile)mode+=5;usb_profile=!strncmp(mode,"usb-",4);if(usb_profile)mode+=4;
     char lock[1024]; if(snprintf(lock,sizeof(lock),"%s.lock",argv[2])>=(int)sizeof(lock))return 2;
     int fd=open(lock,O_RDWR|O_CREAT,0600); if(fd<0||flock(fd,LOCK_EX)){if(fd>=0)close(fd);return 1;}
     int rc=-1;
-    if(!strcmp(mode,"portable-prepare")&&!usb_profile&&!cold_profile){
+    if(light_profile){
+        if(!usb_profile&&!cold_profile){
+            if(!strcmp(mode,"prepare"))rc=pause_ui(argv[2],0);
+            else if(!strcmp(mode,"verify")){journal j;if(!read_journal(argv[2],&j))rc=verify(&j,1);}
+            else if(!strcmp(mode,"restore"))rc=portable_resume(argv[2],NULL);
+        }
+    }
+    else if(!strcmp(mode,"portable-prepare")&&!usb_profile&&!cold_profile){
         /* The legacy topology keeps its exact required set whenever CVM exists. */
         DIR *dir=opendir(proc_root);if(!dir){close(fd);return 1;}struct dirent *de;int cvm=0,failed=0;
         while((de=read_proc_entry(dir,&failed)))if(numeric(de->d_name)){

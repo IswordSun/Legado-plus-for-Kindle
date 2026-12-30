@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-printf '%s\n' '#!/bin/sh' 'echo "$MOCK_POWER"' > "$work/get"
+printf '%s\n' '#!/bin/sh' '[ "$*" = "-s com.lab126.powerd state" ] || exit 1' 'echo "$MOCK_POWER"' > "$work/get"
 chmod +x "$work/get"
 "${CC:-cc}" -std=c11 -Inative/core/device "-DKL_CORE_LIPC_GET=\"$work/get\"" tests/sleep_power.c -o "$work/power"
 # Model the device FD limit. Some hosts otherwise issue a million close()

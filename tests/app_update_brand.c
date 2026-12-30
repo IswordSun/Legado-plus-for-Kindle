@@ -25,11 +25,47 @@ static void check_label(painter *p, kl_core_ui_box b, const char *text, int px) 
     assert(width <= b.w && ink(p,b) > 0);
 }
 
+static void check_fast_start(painter *p, geometry g) {
+    geometry view = settings_viewport(g);
+    app_geometry panel = arrange_app(view);
+    unsetenv("KL_FAST_START_FILE");
+    assert(!arrange_settings_home(view, &panel).h);
+    kl_core_ui_box original = panel.rows[SETTINGS_ROWS];
+    char path[] = "/tmp/legado-fast-start.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && !close(fd) && !unlink(path));
+    assert(!setenv("KL_FAST_START_FILE", path, 1));
+    panel = arrange_app(view);
+    kl_core_ui_box toggle = arrange_settings_home(view, &panel);
+    kl_core_ui_box prev = panel.rows[SETTINGS_ROWS - 1], last = panel.rows[SETTINGS_ROWS];
+    assert(toggle.h >= kl_core_ui_unit(g.width, 38));
+    assert(prev.y + prev.h < toggle.y && toggle.y + toggle.h < last.y);
+    assert(last.y + last.h <= view.height && last.x == toggle.x && last.w == toggle.w);
+    assert(!fast_start_enabled(path));
+    memset(p->c, 255, (size_t)p->s * p->h);
+    assert(!draw_fast_start(p, toggle));
+    int off = ink(p, toggle);
+    assert(off && !ink(p, prev) && !ink(p, last));
+    toggle_fast_start(path);
+    assert(fast_start_enabled(path));
+    assert(!draw_fast_start(p, toggle) && ink(p, toggle) > off);
+    toggle_fast_start(path);
+    assert(!fast_start_enabled(path));
+    assert(!symlink("missing", path));
+    assert(!fast_start_enabled(path) && !strcmp(toggle_fast_start(path), "保存失败"));
+    assert(!unlink(path));
+    panel = arrange_app(view);
+    arrange_settings_rows(view, &panel, 0);
+    assert(panel.rows[SETTINGS_ROWS].y == original.y && panel.rows[SETTINGS_ROWS].h == original.h);
+    unsetenv("KL_FAST_START_FILE");
+}
+
 static void check_screen(kl_core_font *font, int width, int height, int missing, const char *out) {
     static library ui;
     geometry g = layout(&(kl_core_eink){.xres=width,.yres=height});
     painter p = {malloc((size_t)(width+1)*g.height),width,g.height,width+1,font};
     assert(p.c);
+    check_fast_start(&p, g);
     upgrade_panel panel = arrange_upgrade(g);
     kl_core_ui_box button = tool_row(g,5);
     assert(panel.action.x == button.x && panel.action.y == button.y &&
