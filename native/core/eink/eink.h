@@ -103,6 +103,7 @@ int kl_core_eink_flush(kl_core_eink *e);
 int kl_core_eink_retain_frame(kl_core_eink *e);
 // Keep pixel drawing/comparison in cached RAM; enable before the first frame.
 int kl_core_eink_buffered(kl_core_eink *e);
+int kl_core_eink_buffered_blank(kl_core_eink *e);
 /* Called after painting each 8-bit color plane; plane zero resets staging. */
 int kl_core_eink_rgb_plane(kl_core_eink *e,unsigned plane);
 /* Load a plane from the displayed frame for a transparent sleep wallpaper. */

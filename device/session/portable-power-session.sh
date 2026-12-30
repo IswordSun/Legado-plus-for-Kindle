@@ -8,27 +8,54 @@ FS=${KL_CORE_RELEASE_TEST_FS:-}
 TARGET=$(select_platform)
 export KL_CORE_FRAMEWORK_TOOL=${KL_CORE_FRAMEWORK_TOOL:-"$ROOT/bin/$TARGET/framework-session"}
 # start.sh already identified the device at launch. Avoid probing hardware
-# again every second. Setup and restore always perform their own probe.
-if [ "${1:-}" = verify ] && [ -n "${KL_CORE_DEVICE_MODEL:-}" ]; then
- MODEL=$KL_CORE_DEVICE_MODEL
-else
- MODEL=$("$ROOT/bin/$TARGET/device-info" --model)
-fi
+# repeatedly during startup checks and watchdog ticks. Restore probes live.
+case "${1:-}" in
+ verify|--check|prepare)
+  if [ -n "${KL_CORE_DEVICE_MODEL:-}" ]; then MODEL=$KL_CORE_DEVICE_MODEL
+  else MODEL=$("$ROOT/bin/$TARGET/device-info" --model); fi ;;
+ *) MODEL=$("$ROOT/bin/$TARGET/device-info" --model) ;;
+esac
 # Match the observed implementation, not a firmware version string. Several
 # Kindle models ship the same powerd/libpowerutil pair; keep unknown code closed.
 case "$MODEL" in
  Touch2011|Paperwhite1|Paperwhite2|Paperwhite3|Paperwhite4|Paperwhite5|Paperwhite6|Paperwhite7|Oasis1|Oasis2|Oasis3|Basic2014|Basic2016|Basic2019|Basic2022|Basic2024|Basic2026|Scribe|Scribe2025|Colorsoft|Colorsoft2|ScribeColorsoft) ;;
  *) echo 'native sleep contract unavailable for this model' >&2; exit 1;;
 esac
-# Startup and prepare verify the firmware before the route can be installed.
-# The watchdog's verify command checks the live mounts and publisher every second.
-if [ "${1:-}" != verify ]; then
-POWER=$(sha256sum "$FS/usr/bin/powerd" | awk '{print $1}')
 LIB_PATH=/usr/lib/libpowerutil.so.1.0
 [ "$MODEL" != Paperwhite1 ] || LIB_PATH=/usr/lib/libpowerutil.so
 if [ "$MODEL" = Touch2011 ]; then
  # This stock powerd has no libpowerutil dependency.
  LIB_PATH=builtin
+fi
+# Cache the read-only system contract verdict per boot in tmpfs to avoid
+# hashing powerd/libpowerutil repeatedly on each launch. Never cache mocked FS.
+CONTRACT_CACHE=/var/run/kindle-legado-power-contract
+CONTRACT_KEY=
+CACHE_HIT=0
+BASE=
+if [ -z "$FS" ] && [ "${1:-}" != verify ] && [ -r /proc/sys/kernel/random/boot_id ]; then
+ BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || BOOT_ID=
+ POWER_META=$(stat -c '%i:%s:%Y' /usr/bin/powerd 2>/dev/null) || POWER_META=
+ if [ "$LIB_PATH" = builtin ]; then LIB_META=builtin
+ else LIB_META=$(stat -c '%i:%s:%Y' "$LIB_PATH" 2>/dev/null) || LIB_META=; fi
+ if [ -n "$BOOT_ID" ] && [ -n "$POWER_META" ] && [ -n "$LIB_META" ]; then
+  CONTRACT_KEY="v1|$BOOT_ID|$TARGET|$MODEL|$POWER_META|$LIB_META"
+  if [ -f "$CONTRACT_CACHE" ] && [ ! -L "$CONTRACT_CACHE" ] &&
+     [ "$(stat -c %u "$CONTRACT_CACHE" 2>/dev/null)" = 0 ]; then
+   IFS='|' read -r c_ver c_boot c_target c_model c_power c_lib c_base < "$CONTRACT_CACHE" || c_ver=
+   if [ "$c_ver|$c_boot|$c_target|$c_model|$c_power|$c_lib" = "$CONTRACT_KEY" ] &&
+      [ -n "${c_base:-}" ] && [ -d "$c_base" ]; then
+    BASE=$c_base
+    CACHE_HIT=1
+   fi
+  fi
+ fi
+fi
+# Startup and prepare verify the firmware before the route can be installed.
+# The watchdog's verify command checks the live mounts and publisher every second.
+if [ "${1:-}" != verify ] && [ "$CACHE_HIT" = 0 ]; then
+POWER=$(sha256sum "$FS/usr/bin/powerd" | awk '{print $1}')
+if [ "$LIB_PATH" = builtin ]; then
  LIB=builtin
 else
  LIB=$(sha256sum "$FS$LIB_PATH" | awk '{print $1}')
@@ -116,6 +143,7 @@ for tool in lipc-get-prop lipc-set-prop initctl mount umount kdb flock setsid; d
  type "$tool" >/dev/null 2>&1 || exit 1
 done
 [ -x "$FS/usr/bin/lua" ]
+if [ "$CACHE_HIT" = 0 ]; then
 BASE=
 families='platform wario rex duet zelda yoshime3'
 [ "$MODEL" != Touch2011 ] || families=yoshi
@@ -130,6 +158,13 @@ for family in $families; do
  fi
 done
 [ -n "$BASE" ]
+if [ -n "$CONTRACT_KEY" ] && [ "${1:-}" != verify ]; then
+ tmp_cache="$CONTRACT_CACHE.new.$$"
+ if printf '%s|%s\n' "$CONTRACT_KEY" "$BASE" > "$tmp_cache" 2>/dev/null; then
+  chmod 600 "$tmp_cache" 2>/dev/null && mv -f "$tmp_cache" "$CONTRACT_CACHE" 2>/dev/null || rm -f "$tmp_cache" 2>/dev/null || :
+ fi
+fi
+fi
 for key in KAF_NAME BLANKET_NAME USB_CONFIGURED_EVENT USB_UNCONFIGURED_EVENT; do
  [ -f "$BASE/$key" ] && [ ! -L "$BASE/$key" ] || exit 1
 done

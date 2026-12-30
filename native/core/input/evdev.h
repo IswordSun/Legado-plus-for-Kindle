@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define KL_CORE_BITS(n) (((n)+8*sizeof(unsigned long))/(8*sizeof(unsigned long)))
 static int kl_core_has_bit(const unsigned long *bits,unsigned n){return !!(bits[n/(8*sizeof(unsigned long))]&(1UL<<(n%(8*sizeof(unsigned long)))));}
@@ -56,28 +57,70 @@ static int kl_core_evdev_touch(int fd,int *protocol,struct input_absinfo *x,stru
  if(ioctl(fd,EVIOCGABS(a),x)<0||ioctl(fd,EVIOCGABS(b),y)<0||x->maximum<=x->minimum||y->maximum<=y->minimum)return -1;
  return 0;
 }
+static int kl_core_evdev_sysfs_has_ev(int index){
+ char path[64],buf[64]={0};
+ snprintf(path,sizeof(path),"/sys/class/input/event%d/device/capabilities/ev",index);
+ int fd=open(path,O_RDONLY|O_CLOEXEC);
+ if(fd<0)return 1;
+ ssize_t n=read(fd,buf,sizeof(buf)-1);
+ close(fd);
+ if(n<=0)return 1;
+ if(strchr(buf,' '))return 1;
+ char *end=NULL;
+ unsigned long v=strtoul(buf,&end,16);
+ if(end==buf||(*end!='\0'&&*end!='\n'&&*end!='\r'))return 1;
+ /* EV_KEY (1) and EV_ABS (3) always reside in word 0. */
+ return (v&((1UL<<EV_KEY)|(1UL<<EV_ABS)))!=0;
+}
+static int kl_core_evdev_match_kind(int fd,int kind,int *protocol,struct input_absinfo *x,struct input_absinfo *y){
+ unsigned long keys[KL_CORE_BITS(KEY_MAX)]={0};
+ if(kind==0)return !kl_core_evdev_touch(fd,protocol,x,y);
+ if(kind==3){
+  unsigned long abs[KL_CORE_BITS(ABS_MAX)]={0};struct input_absinfo pressure;
+  return ioctl(fd,EVIOCGBIT(EV_ABS,sizeof(abs)),abs)>=0&&kl_core_has_bit(abs,ABS_PRESSURE)&&
+     ioctl(fd,EVIOCGBIT(EV_KEY,sizeof(keys)),keys)>=0&&
+     !kl_core_has_bit(keys,BTN_TOUCH)&&!kl_core_has_bit(keys,BTN_TOOL_PEN)&&!kl_core_has_bit(keys,BTN_TOOL_RUBBER)&&
+     ioctl(fd,EVIOCGABS(ABS_PRESSURE),&pressure)>=0&&pressure.minimum==15&&pressure.maximum==22;
+ }
+ if(ioctl(fd,EVIOCGBIT(EV_KEY,sizeof(keys)),keys)>=0){
+#ifdef KL_CORE_KOBO_SAGE
+  return kind==1?(kl_core_has_bit(keys,193)&&kl_core_has_bit(keys,194)):kl_core_has_bit(keys,KEY_POWER);
+#else
+  return kind==1?(kl_core_has_bit(keys,KEY_PAGEUP)&&kl_core_has_bit(keys,KEY_PAGEDOWN)):kl_core_has_bit(keys,KEY_POWER);
+#endif
+ }
+ return 0;
+}
 static int kl_core_evdev_find(int kind,int *protocol,struct input_absinfo *x,struct input_absinfo *y){
  for(int i=0;i<32;i++){
+  if(!kl_core_evdev_sysfs_has_ev(i))continue;
   char path[64];snprintf(path,sizeof(path),"/dev/input/event%d",i);
   int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(fd<0)continue;
-  unsigned long keys[KL_CORE_BITS(KEY_MAX)]={0};int match=0;
-  if(kind==0)match=!kl_core_evdev_touch(fd,protocol,x,y);
-  else if(kind==3){
-   unsigned long abs[KL_CORE_BITS(ABS_MAX)]={0};struct input_absinfo pressure;
-   if(ioctl(fd,EVIOCGBIT(EV_ABS,sizeof(abs)),abs)>=0&&kl_core_has_bit(abs,ABS_PRESSURE)&&
-      ioctl(fd,EVIOCGBIT(EV_KEY,sizeof(keys)),keys)>=0&&
-      !kl_core_has_bit(keys,BTN_TOUCH)&&!kl_core_has_bit(keys,BTN_TOOL_PEN)&&!kl_core_has_bit(keys,BTN_TOOL_RUBBER)&&
-      ioctl(fd,EVIOCGABS(ABS_PRESSURE),&pressure)>=0&&pressure.minimum==15&&pressure.maximum==22)match=1;
-  }else if(ioctl(fd,EVIOCGBIT(EV_KEY,sizeof(keys)),keys)>=0){
-#ifdef KL_CORE_KOBO_SAGE
-   match=kind==1?(kl_core_has_bit(keys,193)&&kl_core_has_bit(keys,194)):kl_core_has_bit(keys,KEY_POWER);
-#else
-   match=kind==1?(kl_core_has_bit(keys,KEY_PAGEUP)&&kl_core_has_bit(keys,KEY_PAGEDOWN)):kl_core_has_bit(keys,KEY_POWER);
-#endif
-  }
-  if(match)return fd;
+  if(kl_core_evdev_match_kind(fd,kind,protocol,x,y))return fd;
   close(fd);
  }
  return -1;
+}
+static void kl_core_evdev_open_all(int want_orient,int *fd_touch,int *protocol,struct input_absinfo *x,struct input_absinfo *y,
+                                   int *fd_keys,int *fd_power,int *fd_orient,int idx[4]){
+ *fd_touch=*fd_keys=*fd_power=*fd_orient=-1;
+ idx[0]=idx[1]=idx[2]=idx[3]=-1;
+ for(int i=0;i<32;i++){
+  if(*fd_touch>=0&&*fd_keys>=0&&*fd_power>=0&&(!want_orient||*fd_orient>=0))break;
+  if(!kl_core_evdev_sysfs_has_ev(i))continue;
+  char path[64];snprintf(path,sizeof(path),"/dev/input/event%d",i);
+  int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(fd<0)continue;
+  int adopted=0;
+  int *slots[4]={fd_touch,fd_keys,fd_power,fd_orient};
+  for(int k=0;k<4;k++){
+   if(k==3&&!want_orient)continue;
+   if(*slots[k]>=0)continue;
+   if(kl_core_evdev_match_kind(fd,k,k==0?protocol:NULL,k==0?x:NULL,k==0?y:NULL)){
+    int target=adopted?open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC):fd;
+    if(target>=0){*slots[k]=target;idx[k]=i;if(!adopted)adopted=1;}
+   }
+  }
+  if(!adopted)close(fd);
+ }
 }
 #endif

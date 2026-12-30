@@ -101,14 +101,18 @@ reload_powerd() {
     DAEMON_START=$(awk '{print $22}' "$PROC/$DAEMON_PID/stat") || return 1
     case "$DAEMON_START" in ''|*[!0-9]*) return 1;; esac
     "$SIGNAL" -HUP "$DAEMON_PID" || return 1
-    # Wait for the signal handler, with the live stock UI still answering LIPC.
-    sleep 1
+    # Wait briefly for the signal handler, then poll LIPC in 100ms steps.
+    usleep 100000 8>&- 9>&- 2>/dev/null || sleep 1
     [ "$(awk '{print $22}' "$PROC/$DAEMON_PID/stat")" = "$DAEMON_START" ] || return 1
     daemon_name_ok "$DAEMON_PID" || return 1
     n=0
     while ! "$SET" -i com.lab126.powerd preventScreenSaver 1; do
-        [ "$n" -lt 5 ] || return 1
-        sleep 1; n=$((n+1))
+        [ "$n" -lt 50 ] || return 1
+        if usleep 100000 8>&- 9>&- 2>/dev/null; then
+            n=$((n+1))
+        else
+            sleep 1; n=$((n+10))
+        fi
     done
     if [ "${KL_CORE_HAS_FRONTLIGHT:-1}" = 1 ]; then
         ACTUAL=$(power_query frontlight-after-reload "$GET" com.lab126.powerd flIntensity) || return 1
@@ -213,6 +217,12 @@ prepare)
     [ -f "$PUBLISHER" ] && [ -x "$LUA" ] || exit 1
     printf 'RG002\n40\n<DATA>\n%s' "$ROUTE" > "$STATE/power-route.kdb"
     touch "$STATE/power-route.request"
+    # Overlap optional screensaver detach with publisher startup, bind mounts,
+    # and powerd reload. Wait before publishing active or pausing the GUI.
+    SS_PID=
+    trap '[ -z "${SS_PID:-}" ] || wait "$SS_PID" 2>/dev/null || :' EXIT
+    ( prepare_stock_screensaver ) 8>&- 9>&- &
+    SS_PID=$!
     if [ ! -e "$USB_IGNORE" ]; then
         printf '%s\n' "$NAME" > "$STATE/usb-ignore.token"
         touch "$STATE/usb-ignore.request"
@@ -263,7 +273,11 @@ prepare)
     # ownership, with the independent runner watchdog already armed.
     touch "$STATE/power-route.reload"
     reload_powerd
-    prepare_stock_screensaver
+    if [ -n "${SS_PID:-}" ]; then
+        wait "$SS_PID" || true
+        SS_PID=
+    fi
+    trap - EXIT
     touch "$STATE/power-route.active"
     echo 'power readiness route active (temporary bind)'
     ;;
@@ -279,7 +293,10 @@ verify)
 restore)
     [ -f "$STATE/power-route.request" ] || exit 0
     # The stock GUI has resumed. Recover the module and power route independently.
-    restore_stock_screensaver || echo 'stock screensaver restoration pending' >&2
+    SS_PID=
+    trap '[ -z "${SS_PID:-}" ] || wait "$SS_PID" 2>/dev/null || :' EXIT
+    ( restore_stock_screensaver || echo 'stock screensaver restoration pending' >&2 ) 8>&- 9>&- &
+    SS_PID=$!
     for KEY in $KEYS; do
         key_config "$KEY"
         if mounted "$TARGET"; then
@@ -302,6 +319,11 @@ restore)
     if owned; then kill -TERM "$PID"; fi
     rm -f "$SOURCE" "$SOURCE.usb-in" "$SOURCE.usb-out"
     rm -f "$STATE/power-route.active"
+    if [ -n "${SS_PID:-}" ]; then
+        wait "$SS_PID" || true
+        SS_PID=
+    fi
+    trap - EXIT
     [ ! -f "$STATE/stock-screensaver.restore" ] || exit 1
     echo 'power readiness route restored'
     ;;

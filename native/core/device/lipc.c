@@ -50,6 +50,7 @@ static int command(const char *program,kl_core_lipc_service service,const char *
         if(setpgid(0,0))_exit(126);
         close(output[0]);if(dup2(output[1],STDOUT_FILENO)<0)_exit(126);close(output[1]);
         if(value)execl(program,program,type,destination,property,value,(char *)NULL);
+        else if(type)execl(program,program,type,destination,property,(char *)NULL);
         else execl(program,program,destination,property,(char *)NULL);
         _exit(127);
     }
@@ -92,7 +93,8 @@ int kl_core_lipc_service_set_string(kl_core_lipc_service service,const char *pro
     return command(KL_CORE_LIPC_SET,service,property,"-s",value,NULL,0);
 }
 int kl_core_lipc_get_string(const char *property,char *out,size_t capacity) {
-    return kl_core_lipc_service_get_string(KL_CORE_LIPC_POWERD,property,out,capacity);
+    if(!out||!capacity)return -1;
+    return command(KL_CORE_LIPC_GET,KL_CORE_LIPC_POWERD,property,"-s",NULL,out,capacity);
 }
 int kl_core_lipc_get_int(const char *property,int *number) {
     return kl_core_lipc_service_get_int(KL_CORE_LIPC_POWERD,property,number);

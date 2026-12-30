@@ -50,7 +50,10 @@ done
 if [ "$waits" -gt 0 ]; then
     printf 'kindle-legado preflight: %s after %s retries\n' "$GUI_SETUP_REASON" "$waits"
 fi
-if report=$("$probe" --check); then
+if [ "${KL_PREFLIGHT_PROFILE_VERIFIED:-0}" = 1 ] && [ -n "${KL_CORE_DEVICE_MODEL:-}" ] && [ -n "${KL_CORE_EINK_DRIVER:-}" ]; then
+    printf 'WR-COMPAT-1\nmodel=%s\nbackend=%s\nhardware_preflight=pass (reused)\ntarget=%s\n' \
+        "$KL_CORE_DEVICE_MODEL" "$KL_CORE_EINK_DRIVER" "$target"
+elif report=$("$probe" --check); then
     printf '%s\ntarget=%s\n' "$report" "$target"
 else
     printf '%s\n' "$report"
