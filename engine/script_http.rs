@@ -4,6 +4,79 @@ use reqwest::{header::HeaderMap, StatusCode};
 use rquickjs::{Ctx, Object, Value};
 use std::time::{Duration, Instant};
 
+/// One parser invocation may call several HTTP helpers, including ajaxAll.
+/// Persist a terminal failure even when a field parser catches a JS exception
+/// or returns an empty fallback. A new parse starts with an empty budget.
+#[derive(Default)]
+pub(super) struct RequestChain {
+    calls: usize,
+    received: usize,
+    transport_ms: u64,
+    disconnected: bool,
+    pub failure: Option<anyhow::Error>,
+}
+
+impl RequestChain {
+    pub fn begin(&mut self) -> anyhow::Result<()> {
+        if self.disconnected {
+            self.failure.get_or_insert_with(|| crate::service::book_service::BookScriptNetworkError.into());
+        }
+        if self.calls >= 8 {
+            self.failure.get_or_insert_with(|| anyhow::anyhow!("JS Exception: request limit"));
+        }
+        anyhow::ensure!(self.failure.is_none(), "JS Exception: stopped request chain");
+        self.calls += 1;
+        Ok(())
+    }
+
+    pub fn observe(&mut self, result: &anyhow::Result<Reply>) {
+        use crate::crawler::fetcher::{SourceHttpBodyTooLarge, SourceHttpIncomplete};
+        use crate::service::book_service::BookPageHttpStatus;
+        // 401 responses can be inspected by an explicit loginCheckJs/retry.
+        // A failed transport or a server error cannot supply dependent URLs.
+        let failure = match result {
+            Ok(r) if r.code == 408 || r.code >= 500 => BookPageHttpStatus(r.code).into(),
+            Ok(r) => {
+                self.received += r.body.len();
+                if self.received <= 8 * 1024 * 1024 {
+                    // A successful transfer is time spent off the JS thread.
+                    // Credit only the HTTP pool's own timer, never rate-limit
+                    // sleeps, script-provided timings or a failed request.
+                    // All fields in one parse share this allowance. Each
+                    // individual request still has its original deadline.
+                    if (200..300).contains(&r.code) {
+                        const MAX_TRANSPORT_MS: u64 = 3_000;
+                        let credit = r.elapsed_ms.min(MAX_TRANSPORT_MS - self.transport_ms);
+                        self.transport_ms += credit;
+                        super::JS_EVAL_DEADLINE.with(|cell| {
+                            if let Some(end) = cell.get() {
+                                cell.set(Some(end + Duration::from_millis(credit)));
+                            }
+                        });
+                    }
+                    return;
+                }
+                SourceHttpBodyTooLarge(200).into()
+            }
+            Err(error) => {
+                if let Some(size) = error.downcast_ref::<SourceHttpBodyTooLarge>() {
+                    SourceHttpBodyTooLarge(size.0).into()
+                } else if error.is::<SourceHttpIncomplete>() {
+                    SourceHttpIncomplete.into()
+                } else {
+                    // A search URL can explicitly inspect a failed optional
+                    // probe (code 0) and use a local fallback. Refuse further
+                    // network I/O. The page cache still rejects partial data
+                    // via take_js_http_failure, even without another request.
+                    self.disconnected = true;
+                    return;
+                }
+            }
+        };
+        self.failure.get_or_insert(failure);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BodyFormat {
     pub charset: Option<String>,
@@ -108,5 +181,7 @@ pub(super) fn request<'js>(
 }
 
 pub(super) fn loader(ctx: Ctx<'_>) -> rquickjs::Result<rquickjs::Function<'_>> {
-    ctx.eval(include_str!("kindle_script_http.js"))
+    use super::script_value::Builtin;
+    static HTTP: Builtin = Builtin::new(include_str!("kindle_script_http.js"));
+    HTTP.eval(&ctx)
 }

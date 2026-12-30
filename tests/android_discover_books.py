@@ -17,6 +17,7 @@ OUT = Path(".build/lifecycle-evidence/android-discovery")
 
 def snap(name):
     time.sleep(.35)
+    OUT.mkdir(parents=True, exist_ok=True)
     (OUT / (name+".png")).write_bytes(adb("exec-out", "screencap", "-p"))
 
 

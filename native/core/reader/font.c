@@ -14,18 +14,23 @@
 #define CACHE_COUNT 768
 #define CACHE_HINT_COUNT (CACHE_COUNT * 4)
 #define ADVANCE_COUNT 8192
-#define FALLBACK_COUNT 4u
-static const char *default_names[]={"NotoSansCJKsc-Regular.otf","NotoSans.ttf","NotoSansSymbols2-Regular.ttf","NotoEmoji.ttf"};
+#define DEFAULT_COUNT 4u
+static const char *default_names[]={"NotoSansCJKsc-Regular.otf","NotoSans.ttf","NotoSansSymbols2-Regular.ttf","NotoEmoji.ttf",
+                                    "CJK-Fallback.ttf","HanaMinB.ttf"};
+#define SHARED_COUNT (sizeof(default_names)/sizeof(default_names[0]))
+#define FALLBACK_COUNT (SHARED_COUNT+1)
+static const char bundled_han[]=KL_CORE_APP_ROOT "/assets/LegadoRareHan.ttf";
+static int has_bundled_han;
 static pthread_once_t default_once=PTHREAD_ONCE_INIT;
 static char default_directory[1024];static unsigned default_mask;
 static char default_identity[2048]="fallback-meta-v1:none";
-static void discover_defaults(void){
+static void discover_shared(void){
     const char *dir=getenv("KL_CORE_FONT_FALLBACK_DIR");if(!dir||!*dir)dir=KL_CORE_SHARED_FONT_ROOT "/noto";
     size_t n=strnlen(dir,sizeof(default_directory));if(!n||n>sizeof(default_directory)-64)return;
     struct stat st;if(lstat(dir,&st)||!S_ISDIR(st.st_mode))return;
     memcpy(default_directory,dir,n+1);while(n>1&&default_directory[n-1]=='/')default_directory[--n]=0;
-    struct stat files[FALLBACK_COUNT];
-    for(unsigned i=0;i<FALLBACK_COUNT;i++){
+    struct stat files[SHARED_COUNT];
+    for(unsigned i=0;i<SHARED_COUNT;i++){
         char path[1100];snprintf(path,sizeof(path),"%s/%s",default_directory,default_names[i]);
         if(!lstat(path,&st)&&S_ISREG(st.st_mode)&&st.st_size>0){default_mask|=1u<<i;files[i]=st;}
     }
@@ -33,17 +38,34 @@ static void discover_defaults(void){
     int written=snprintf(default_identity,sizeof(default_identity),"fallback-meta-v1:%s:%u",default_directory,default_mask);
     if(written<0||(size_t)written>=sizeof(default_identity)){default_identity[0]=0;return;}
     size_t at=(size_t)written;
-    for(unsigned i=0;i<FALLBACK_COUNT;i++)if(default_mask&(1u<<i)){
+    for(unsigned i=0;i<SHARED_COUNT;i++)if(default_mask&(1u<<i)){
         written=snprintf(default_identity+at,sizeof(default_identity)-at,":%u:%ju:%ju:%jd:%jd:%jd",i,
             (uintmax_t)files[i].st_dev,(uintmax_t)files[i].st_ino,(intmax_t)files[i].st_size,
             (intmax_t)files[i].st_mtime,(intmax_t)files[i].st_ctime);
         if(written<0||(size_t)written>=sizeof(default_identity)-at){default_identity[0]=0;return;}at+=(size_t)written;
     }
 }
+static void discover_defaults(void){
+    discover_shared();
+    /* The app asset also works on devices with no shared fonts/noto directory. */
+    struct stat st;
+    if(lstat(bundled_han,&st)||!S_ISREG(st.st_mode)||st.st_size<=0)return;
+    has_bundled_han=1;
+    if(!default_identity[0])return;
+    size_t at=strlen(default_identity);
+    int written=snprintf(default_identity+at,sizeof(default_identity)-at,":han:%ju:%ju:%jd:%jd:%jd",
+        (uintmax_t)st.st_dev,(uintmax_t)st.st_ino,(intmax_t)st.st_size,
+        (intmax_t)st.st_mtime,(intmax_t)st.st_ctime);
+    if(written<0||(size_t)written>=sizeof(default_identity)-at)default_identity[0]=0;
+}
 const char *kl_core_font_fallback_directory(void){pthread_once(&default_once,discover_defaults);return default_directory[0]?default_directory:NULL;}
-int kl_core_font_fallback_complete(void){pthread_once(&default_once,discover_defaults);return default_mask==(1u<<FALLBACK_COUNT)-1;}
+int kl_core_font_fallback_complete(void){
+    pthread_once(&default_once,discover_defaults);
+    unsigned required=(1u<<DEFAULT_COUNT)-1;
+    return (default_mask&required)==required;
+}
 const char *kl_core_font_fallback_identity(void){pthread_once(&default_once,discover_defaults);return default_identity[0]?default_identity:NULL;}
-typedef struct {char *path;FT_Face face;unsigned px;int attempted;} fallback_face;
+typedef struct {char *path;FT_Face face;unsigned px;int attempted,supplement;} fallback_face;
 typedef struct {uint32_t cp;int advance;unsigned style;} advance_entry;
 #define CACHE_LIMIT (2u * 1024u * 1024u)
 typedef struct {
@@ -104,9 +126,15 @@ kl_core_font *kl_core_font_open_plain(const char *path, unsigned px) {
 kl_core_font *kl_core_font_open(const char *path,unsigned px){
     kl_core_font *f=kl_core_font_open_plain(path,px);if(!f)return NULL;
     const char *dir=kl_core_font_fallback_directory();
-    for(unsigned i=0;dir&&i<FALLBACK_COUNT;i++)if(default_mask&(1u<<i)){
+    for(unsigned i=0;dir&&i<SHARED_COUNT;i++)if(default_mask&(1u<<i)){
         char fallback[1100];snprintf(fallback,sizeof(fallback),"%s/%s",dir,default_names[i]);
-        if(strcmp(path,fallback)&&kl_core_font_add_fallback(f,fallback)){kl_core_font_close(f);return NULL;}
+        if(!strcmp(path,fallback))continue;
+        if(kl_core_font_add_fallback(f,fallback)){kl_core_font_close(f);return NULL;}
+        f->fallbacks[f->fallback_count-1].supplement=i>=DEFAULT_COUNT;
+    }
+    if(has_bundled_han&&strcmp(path,bundled_han)){
+        if(kl_core_font_add_fallback(f,bundled_han)){kl_core_font_close(f);return NULL;}
+        f->fallbacks[f->fallback_count-1].supplement=1;
     }
     return f;
 }
@@ -117,10 +145,12 @@ int kl_core_font_add_fallback(kl_core_font *f,const char *path){
     char *copy=malloc(n+1);if(!copy)return -1;memcpy(copy,path,n+1);
     f->fallbacks[f->fallback_count++].path=copy;clear(f);return 0;
 }
-static FT_Face character_face(kl_core_font *f,uint32_t cp,FT_UInt *index){
+static FT_Face lookup_face(kl_core_font *f,uint32_t cp,FT_UInt *index){
     *index=FT_Get_Char_Index(f->face,cp);if(*index)return f->face;
     for(unsigned i=0;i<f->fallback_count;i++){
         fallback_face *b=&f->fallbacks[i];
+        // A missing icon or punctuation mark should not load a large Han font.
+        if(b->supplement&&(cp<0x20000||cp>0x323af))continue;
         if(!b->attempted){
             b->attempted=1;
             if(FT_New_Face(f->library,b->path,0,&b->face))b->face=NULL;
@@ -130,6 +160,15 @@ static FT_Face character_face(kl_core_font *f,uint32_t cp,FT_UInt *index){
         if(b->px!=f->px){if(FT_Set_Pixel_Sizes(b->face,0,f->px))continue;b->px=f->px;}
         *index=FT_Get_Char_Index(b->face,cp);if(*index)return b->face;
     }
+    return NULL;
+}
+int kl_core_font_has_glyph(kl_core_font *f,uint32_t cp){
+    FT_UInt index;
+    return f&&lookup_face(f,kl_visible_codepoint(cp),&index)!=NULL;
+}
+static FT_Face character_face(kl_core_font *f,uint32_t cp,FT_UInt *index){
+    FT_Face face=lookup_face(f,cp,index);
+    if(face)return face;
     *index=FT_Get_Char_Index(f->face,'?');return f->face;
 }
 static int variation_selector(const kl_core_font *f,uint32_t cp){
@@ -234,6 +273,27 @@ int kl_core_font_height(const kl_core_font *f) { return f ? f->height : 0; }
 size_t kl_core_font_cache_bytes(const kl_core_font *f) { return f ? f->bytes : 0; }
 int kl_core_font_draw(kl_core_font *f, uint32_t cp, uint8_t *canvas, int w, int h, int stride, int x, int baseline) {
     return kl_core_font_draw_gray(f,cp,canvas,w,h,stride,x,baseline,0);
+}
+int kl_core_font_draw_sideways(kl_core_font *f,uint32_t cp,uint8_t *canvas,int w,int h,
+                               int stride,int baseline_x,int y,uint8_t gray) {
+    if(!canvas||w<=0||h<=0||stride<w)return -1;
+    if(invisible_glyph(f,cp))return 0;
+    glyph *g=get(f,cp);if(!g)return -1;
+    /* Read the existing mask by column. Keep rotation out of the font
+       cache so adjacent upright text can reuse the very same glyph. */
+    int64_t right=(int64_t)baseline_x+g->top,top=(int64_t)y+g->left;
+    int64_t left=right-g->height,bottom=top+g->width;
+    if(right<=0||bottom<=0||left>=w||top>=h||!g->width||!g->height)return g->advance;
+    int x0=left<0?0:(int)left,x1=right>w?w:(int)right;
+    int y0=top<0?0:(int)top,y1=bottom>h?h:(int)bottom;
+    for(int row=y0;row<y1;row++){
+        uint8_t *dest=canvas+(size_t)row*stride;
+        for(int x=x0;x<x1;x++){
+            unsigned a=g->alpha[(size_t)(right-1-x)*g->width+(size_t)(row-top)];
+            dest[x]=(uint8_t)((dest[x]*(255u-a)+gray*a+127u)/255u);
+        }
+    }
+    return g->advance;
 }
 int kl_core_font_draw_gray(kl_core_font *f,uint32_t cp,uint8_t *canvas,int w,int h,int stride,int x,int baseline,uint8_t gray) {
     if (!canvas || w <= 0 || h <= 0 || stride < w) return -1;

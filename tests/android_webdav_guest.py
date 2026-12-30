@@ -84,7 +84,7 @@ class Dav(BaseHTTPRequestHandler):
             length = int(self.headers.get('Content-Length', '0'))
         except ValueError:
             return self.reply(400)
-        if not 0 <= length <= 1024 * 1024:
+        if not 0 <= length <= getattr(self.server, 'body_limit', 1024 * 1024):
             return self.reply(413)
         body = self.rfile.read(length)
         if len(body) != length:
@@ -212,9 +212,12 @@ class Kindle:
     def write(self, path, data):
         self.run(f'cat > {path}', json.dumps(data, ensure_ascii=False).encode())
 
-    def require(self, op, **fields):
+    def reply(self, op, **fields):
         request = json.dumps(dict(op=op, **fields), ensure_ascii=False).encode()
-        result = json.loads(self.run(f'{self.root}/worker {self.root}/state', request))
+        return json.loads(self.run(f'{self.root}/worker {self.root}/state', request))
+
+    def require(self, op, **fields):
+        result = self.reply(op, **fields)
         check(result['ok'], (op, result.get('error')))
         return result['result']
 

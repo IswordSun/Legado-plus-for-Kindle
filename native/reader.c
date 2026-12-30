@@ -85,6 +85,7 @@ typedef struct {
     local_preload *pending;
     size_t *offsets;
     size_t measured, chapters, revision, download_checkpoint;
+    size_t first, entry, skip;
     uint64_t toc_hash, cache_key;
     int narrow, wide, landscape;
     int cached, waiting_for_cache;
@@ -160,9 +161,11 @@ typedef struct {
     char *link_fragment;
     struct { size_t chapter, anchor; kl_fixed_view fixed; } link_history[EPUB_LINK_HISTORY];
     size_t link_depth;
+    size_t endnote_target;
     int link_return;
     local_preload *local;
-    whole_pagination whole;
+    whole_pagination whole, section;
+    kl_chapter_span span;
     size_t layout_revision;
     int page_direction;
     const char *shelf_id;
@@ -286,22 +289,7 @@ static void resolve_navigation(reading *app) {
 }
 
 static size_t toc_selected(const reading *app, size_t chapter) {
-    const kl_book *book = app->book;
-    if (!book->navigation_count || chapter >= book->count) return chapter;
-    size_t selected = SIZE_MAX, previous = SIZE_MAX;
-    for (size_t i = 0; i < book->navigation_count; i++) {
-        const kl_toc_entry *entry = &book->navigation[i];
-        if (entry->chapter < chapter) {
-            if (previous == SIZE_MAX || book->navigation[previous].chapter <= entry->chapter) previous = i;
-        } else if (entry->chapter == chapter) {
-            if (chapter != app->current) return i;
-            if (entry->offset == SIZE_MAX || entry->offset > app->reader.anchor) continue;
-            if (selected == SIZE_MAX || entry->offset > book->navigation[selected].offset ||
-                (entry->offset == book->navigation[selected].offset && entry->chapter_number &&
-                 !book->navigation[selected].chapter_number)) selected = i;
-        }
-    }
-    return selected != SIZE_MAX ? selected : previous;
+    return kl_book_toc_at(app->book, chapter, chapter == app->current ? app->reader.anchor : SIZE_MAX);
 }
 
 #ifdef KL_DEVICE
@@ -314,7 +302,23 @@ static int reading_match(const reading *app) {
 }
 #endif
 
-static kl_reader_chrome reading_chrome(const reading *app, int from_shelf, int menu) {
+static size_t section_skip(const kl_toc_entry *entry, const kl_core_reader *reader, const kl_epub *epub) {
+    size_t original;
+    if (!entry->fragment || kl_core_document_find_anchor(&epub->document, entry->fragment, &original)) return 0;
+    return kl_core_layout_page_at(&reader->layout, kl_text_to_display(reader, original, KL_TEXT_START));
+}
+
+static kl_page_progress section_progress(reading *app, kl_chapter_span span);
+
+static int viewport_image(const reading *app) {
+    return app->epub.document.viewport_svg && app->reader.image_count == 1 &&
+           (app->reader.images[0].flags & KL_CORE_IMAGE_FULL_PAGE);
+}
+
+static kl_reader_chrome reading_chrome(reading *app, int from_shelf, int menu) {
+#ifdef KL_DEVICE
+    app->span = (kl_chapter_span){0};
+#endif
     int chapter_open = app->book && app->current < app->book->count;
     kl_reader_chrome chrome = {
         .chapter = chapter_open ? kl_chapter_label(&app->book->chapters[app->current]) : NULL,
@@ -325,6 +329,7 @@ static kl_reader_chrome reading_chrome(const reading *app, int from_shelf, int m
         .from_shelf = from_shelf,
         .menu = menu,
         .position_unsaved = app->position_unsaved && !app->request_failed,
+        .image_only = viewport_image(app),
     };
     if (chapter_open && app->book->navigation_count && !app->book->grouped_volumes) {
         size_t row = toc_selected(app, app->current);
@@ -336,6 +341,17 @@ static kl_reader_chrome reading_chrome(const reading *app, int from_shelf, int m
         if (entry) chrome.chapter = kl_toc_label(entry);
         chrome.chapter_number = entry ? entry->chapter_number : 0;
         chrome.chapter_count = app->book->navigation_chapter_count;
+        if (entry && entry->chapter_number && !chrome.supplemental && app->content && !kl_reader_whole_progress()) {
+            const kl_core_reader *reader = &app->reader;
+            kl_chapter_span span = kl_book_span(app->book, app->current, row, reader->anchor, reader->length);
+            if (span.limit > span.first + 1) chrome.section = section_progress(app, span);
+            else {
+                size_t first = kl_core_layout_page_at(&reader->layout, span.start);
+                size_t limit = span.end < reader->length && span.end ?
+                    kl_core_layout_page_at(&reader->layout, span.end - 1) + 1 : reader->layout.page_count;
+                chrome.section = kl_reader_section_pages(0, reader->page, limit, first);
+            }
+        }
     }
     if (chapter_open && app->source_title[0]) chrome.chapter = app->source_title;
 #ifdef KL_DEVICE
@@ -343,7 +359,7 @@ static kl_reader_chrome reading_chrome(const reading *app, int from_shelf, int m
     if (reading_match(app)) {
         chrome.match_index = app->find.scan.current;
         chrome.match_count = app->find.count;
-        chrome.match_pending = app->find.scan.scanned < app->book->linear_count && !app->find.notice;
+        chrome.match_pending = app->find.scan.scanned < app->find.scan.limit && !app->find.notice;
     }
     chrome.offline = reader_offline_state(app);
 #endif
@@ -683,7 +699,22 @@ static void record_position_save(reading *app, int result) {
     app->position_unsaved = unsaved;
 }
 
+#ifdef KL_DEVICE
+/* The initial note jump is a preview. A page turn or another navigation
+   commits the newly chosen location, even if the user later revisits it. */
+static int viewing_endnote(reading *app) {
+    if (!app->endnote_target) return 0;
+    if (app->link_depth && app->current == app->link_history[app->link_depth - 1].chapter &&
+        kl_reader_original_anchor(&app->reader) == app->endnote_target) return 1;
+    app->endnote_target = 0;
+    return 0;
+}
+#endif
+
 static int mark_book_finished(reading *app) {
+#ifdef KL_DEVICE
+    if (viewing_endnote(app)) return 0;
+#endif
     const kl_book *book = app->book;
     const kl_core_reader *reader = &app->reader;
     if (!book || !app->content || app->request_failed || (app->hold_position && !reader->anchor) ||
@@ -954,6 +985,9 @@ static int adopt_chapter(reading *app, prepared_chapter *chapter, prepared_chapt
     app->notes = chapter->notes;
     memcpy(app->source_title, chapter->source_title, sizeof(app->source_title));
     app->current = app->requested;
+#ifdef KL_DEVICE
+    app->endnote_target = 0;
+#endif
     if (app->book->chapters[app->current].new_chapter) {
         app->book->chapters[app->current].new_chapter = 0;
         app->book->new_count--;
@@ -1025,6 +1059,8 @@ static int finish_request(reading *app) {
 #ifdef KL_DEVICE
         if (cached && app->whole.waiting_for_cache && app->whole.measured == app->cache_index)
             app->whole.waiting_for_cache = 0;
+        if (cached && app->section.first + app->section.measured == app->cache_index)
+            app->section.waiting_for_cache = 0;
 #endif
         if (job == DOWNLOAD_CHAPTER) record_download(app, cached, code);
         else printf("prefetch=%s chapter=%zu\n", cached ? "ready" : "failed", app->cache_index + 1);
@@ -1167,6 +1203,7 @@ static void close_reading(reading *app) {
     close_local_preload(app);
     save_whole_pagination(app);
     close_whole_pagination(&app->whole);
+    close_whole_pagination(&app->section);
 #endif
     release_chapter(app);
 }
@@ -1182,6 +1219,40 @@ static kl_fixed_book fixed_book(reading *app) {
 }
 
 #ifndef KL_DEVICE
+// Headless previews run without an event loop. Measure only this section,
+// releasing each neighbouring layout before opening the next one.
+static kl_page_progress section_progress(reading *app, kl_chapter_span span) {
+    size_t total = 0, before = 0, skip = 0;
+    for (size_t i = span.first; i < span.limit; ++i) {
+        if (i == app->current) {
+            if (i == span.first) skip = kl_core_layout_page_at(&app->reader.layout, span.start);
+            before = total;
+            total += app->reader.layout.page_count;
+        } else if (kl_book_is_fixed(app->book, i)) total++;
+        else {
+            kl_worker worker = {0};
+            prepared_chapter chapter = {0};
+            int status = kl_book_request(app->book, i, KL_CONTENT_CACHED_READ, &worker,
+                                         app->program, app->worker_state, 1) ? -1 : 0;
+            for (int retry = 0; !status && retry < CHAPTER_TIMEOUT_SECONDS * 100; ++retry) {
+                status = kl_worker_poll(&worker);
+                if (!status) nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+            }
+            int ready = status == 1 && !prepare_chapter(&chapter, &worker, &app->reader.style,
+                app->reader.width, app->reader.height, app->menu_font, app->font,
+                app->book->chapters[i].name, !strcmp(app->book->source, KL_LOCAL_SOURCE));
+            if (ready) {
+                if (i == span.first) skip = section_skip(&app->book->navigation[span.entry], &chapter.reader, &chapter.epub);
+                total += chapter.reader.layout.page_count;
+            }
+            release_prepared(&chapter);
+            kl_worker_close(&worker);
+            if (!ready) return (kl_page_progress){.notice = "暂无法计算章内页码"};
+        }
+    }
+    return kl_reader_section_pages(before, app->reader.page, total, skip);
+}
+
 static int run_reader(reading *app, const char *text, size_t length, const char *output) {
     enum { WIDTH = 1072, HEIGHT = 1448 };
     if (open_reading(app, text, length, WIDTH, HEIGHT)) return -1;
@@ -1413,26 +1484,54 @@ static void close_whole_pagination(whole_pagination *pages) {
     *pages = (whole_pagination){0};
 }
 
+static void pause_pagination(whole_pagination *pages) {
+    local_preload *pending = pages->pending;
+    if (pending && (!pending->threaded || atomic_load(&pending->done))) {
+        close_layout_job(pending);
+        pages->pending = NULL;
+    }
+}
+
 static void suspend_layout_workers(reading *app) {
     kl_worker_close(&app->cached.worker);
     if (app->local && !app->local->opening && app->local->worker.pid) {
         close_local_preload(app);
         app->prefetch_attempted = 0;
     }
-    local_preload *pending = app->whole.pending;
-    if (pending && pending->worker.pid) {
-        close_layout_job(pending);
-        app->whole.pending = NULL;
-    }
+    pause_pagination(&app->whole);
+    pause_pagination(&app->section);
 }
 
-static int whole_layout_matches(const reading *app, int width, int height) {
-    const whole_pagination *pages = &app->whole;
-    return pages->offsets && pages->chapters == app->book->linear_count &&
+static int pagination_matches(const reading *app, const whole_pagination *pages, int width, int height) {
+    if (pages == &app->section) {
+        if (pages->entry != app->span.entry || pages->first != app->span.first ||
+            pages->chapters != app->span.limit - app->span.first) return 0;
+    } else if (pages->chapters != app->book->linear_count) return 0;
+    return pages->offsets &&
            pages->toc_hash == app->book->toc_hash && pages->revision == app->layout_revision &&
            pages->narrow == (width < height ? width : height) &&
            pages->wide == (width < height ? height : width) &&
            pages->landscape == (int)(app->preferred_rotation % 2);
+}
+
+static int whole_layout_matches(const reading *app, int width, int height) {
+    return pagination_matches(app, &app->whole, width, height);
+}
+
+static kl_page_progress section_progress(reading *app, kl_chapter_span span) {
+    app->span = span;
+    const whole_pagination *pages = &app->section;
+    const kl_core_reader *reader = &app->reader;
+    if (pagination_matches(app, pages, reader->width, reader->height)) {
+        size_t i = app->current - span.first;
+        if (pages->measured == pages->chapters &&
+            pages->offsets[i + 1] - pages->offsets[i] == reader->layout.page_count) {
+            return kl_reader_section_pages(pages->offsets[i], reader->page,
+                                           pages->offsets[pages->chapters], pages->skip);
+        }
+        if (pages->notice) return (kl_page_progress){.notice = "暂无法计算章内页码"};
+    }
+    return (kl_page_progress){.notice = "计算页码…"};
 }
 
 static int whole_cache_path(const reading *app, char path[1024]) {
@@ -1447,8 +1546,8 @@ static uint64_t whole_cache_key(const reading *app) {
     struct stat font = {0};
     if (stat(style->font, &font)) return 0;
     const char *fallback = kl_core_font_fallback_identity();
-    /* EPUB note layout may change the page count. */
-    uint64_t version = app->epub.document.text || app->book->fixed_epub ? 2 : 1;
+    /* Recompute EPUB totals when consecutive glosses move to a fresh column. */
+    uint64_t version = app->epub.document.text || app->book->fixed_epub ? 16 : 1;
     const uint64_t fields[] = {
         version, app->book->toc_hash,
         kl_core_reader_text_hash(app->book->toc_url, strlen(app->book->toc_url)),
@@ -1560,47 +1659,65 @@ static size_t pagination_download_count(const reading *app) {
     return app->download_next == SIZE_MAX ? 0 : app->download_next;
 }
 
-static int pagination_cache_ready(const reading *app) {
-    const whole_pagination *pages = &app->whole;
-    if (!pages->waiting_for_cache || (app->current == pages->measured && app->content)) return 1;
+static int pagination_cache_ready(const reading *app, const whole_pagination *pages) {
+    size_t index = pages->first + pages->measured;
+    if (!pages->waiting_for_cache || (app->current == index && app->content)) return 1;
     size_t downloaded = pagination_download_count(app);
-    return downloaded > pages->download_checkpoint && downloaded > pages->measured;
+    return downloaded > pages->download_checkpoint && downloaded > index;
+}
+
+static whole_pagination *active_pagination(reading *app) {
+    if (kl_reader_whole_progress()) return &app->whole;
+    return app->book && app->span.entry < app->book->navigation_count &&
+           app->span.limit <= app->book->linear_count && app->span.limit > app->span.first + 1 &&
+           app->current >= app->span.first &&
+           app->current < app->span.limit ? &app->section : NULL;
 }
 
 /* Count only with the regular chapter layout so the numerator and denominator
    agree with the pages reachable by turning, including fixed EPUB sections. */
 static int poll_whole_pagination(reading *app, int width, int height) {
-    if (!kl_reader_whole_progress() || !app->book || !app->book->linear_count || app->book->fixed_layout) return 0;
-    whole_pagination *pages = &app->whole;
+    if (!app->book || !app->book->linear_count || app->book->fixed_layout) return 0;
+    whole_pagination *pages = active_pagination(app);
+    if (pages != &app->section) pause_pagination(&app->section);
+    if (pages != &app->whole) pause_pagination(&app->whole);
+    if (!pages) return 0;
+    int section = pages == &app->section;
     local_preload *job = pages->pending;
     int redraw = 0;
-    size_t current = app->current;
+    size_t current = app->current >= pages->first ? app->current - pages->first : SIZE_MAX;
     int live = app->content && current < pages->measured;
-    if (!whole_layout_matches(app, width, height) ||
+    if (!pagination_matches(app, pages, width, height) ||
         (live && pages->offsets[current + 1] - pages->offsets[current] != app->reader.layout.page_count)) {
         if (job && job->threaded && !atomic_load(&job->done)) return 0;
         close_whole_pagination(pages);
         job = NULL;
-        pages->offsets = calloc(app->book->linear_count + 1, sizeof(*pages->offsets));
+        pages->first = section ? app->span.first : 0;
+        pages->entry = section ? app->span.entry : 0;
+        pages->chapters = section ? app->span.limit - pages->first : app->book->linear_count;
+        pages->offsets = calloc(pages->chapters + 1, sizeof(*pages->offsets));
         if (!pages->offsets) return 0;
-        pages->chapters = app->book->linear_count;
         pages->toc_hash = app->book->toc_hash;
         pages->revision = app->layout_revision;
         pages->narrow = width < height ? width : height;
         pages->wide = width < height ? height : width;
         pages->landscape = app->preferred_rotation % 2;
-        if (restore_whole_pagination(app)) return 1;
+        if (!section && restore_whole_pagination(app)) return 1;
         redraw = 1;
     }
-    if (pages->measured == pages->chapters || !pagination_cache_ready(app)) return redraw;
+    if (pages->measured == pages->chapters || !pagination_cache_ready(app, pages)) return redraw;
     pages->waiting_for_cache = 0;
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec < pages->retry_at) return redraw;
-    size_t index = pages->measured, count = 0;
+    size_t index = pages->first + pages->measured, count = 0;
+    const kl_toc_entry *start = section && !pages->measured ? &app->book->navigation[pages->entry] : NULL;
     if (job) {
         if (job->threaded) {
             if (!atomic_load(&job->done)) return redraw;
-            if (job->ready) count = job->chapter.reader.layout.page_count;
+            if (job->ready) {
+                count = job->chapter.reader.layout.page_count;
+                if (start) pages->skip = section_skip(start, &job->chapter.reader, &job->chapter.epub);
+            }
         } else {
             int status = kl_worker_poll(&job->worker), missing = 0;
             if (!status && now.tv_sec < job->deadline) return redraw;
@@ -1638,9 +1755,13 @@ static int poll_whole_pagination(reading *app, int width, int height) {
         int chapter_width = landscape ? pages->wide : pages->narrow;
         int chapter_height = landscape ? pages->narrow : pages->wide;
         if (app->reader.width == chapter_width && app->reader.height == chapter_height) {
-            if (index == app->current && app->content) count = app->reader.layout.page_count;
-            else if (local_preload_matches(app, index) && !app->local->threaded && app->local->ready)
+            if (index == app->current && app->content) {
+                count = app->reader.layout.page_count;
+                if (start) pages->skip = kl_core_layout_page_at(&app->reader.layout, app->span.start);
+            } else if (local_preload_matches(app, index) && !app->local->threaded && app->local->ready) {
                 count = app->local->chapter.reader.layout.page_count;
+                if (start) pages->skip = section_skip(start, &app->local->chapter.reader, &app->local->chapter.epub);
+            }
         }
         if (!count) {
             job = calloc(1, sizeof(*job));
@@ -1667,10 +1788,11 @@ static int poll_whole_pagination(reading *app, int width, int height) {
             return redraw;
         }
     }
-    pages->offsets[index + 1] = pages->offsets[index] + count;
+    pages->offsets[pages->measured + 1] = pages->offsets[pages->measured] + count;
     pages->measured++;
     pages->notice = NULL;
     if (pages->measured == pages->chapters) {
+        if (section) return 1;
         save_whole_pagination(app);
         printf("whole_pages=ready total=%zu\n", pages->offsets[pages->chapters]);
         return 1;
@@ -1945,6 +2067,7 @@ static int paint(reading *app, kl_core_eink *display, int from_shelf, reader_vie
     if (body && (app->device_status.battery >= 0 || app->device_status.wifi >= 0))
         chrome.status = &app->device_status;
     if (refresh == PAINT_CHROME) {
+        if (chrome.image_only && !chrome.link_back && !chrome.position_unsaved && !chrome.match_index) return 0;
         if (!app->position_unsaved && display->have_dirty && display->render_buffer && display->shown_buffer &&
             !display->rgb_shown.width) {
             int bands = kl_reader_refresh_chrome(reader, kl_core_eink_draw_page(display), kl_core_eink_show_page(display),
@@ -2467,7 +2590,9 @@ static int save_position(reading *app) {
     if (app->book && app->current == SIZE_MAX) return 0;
     if (app->hold_position && !app->reader.anchor) return 0;
     app->hold_position = 0;
-    int result = app->book ? kl_book_save(app->book, app->current, &app->reader, app->position,
+    size_t anchor = viewing_endnote(app) ? app->link_history[app->link_depth - 1].anchor :
+                                          kl_reader_original_anchor(&app->reader);
+    int result = app->book ? kl_book_save_at(app->book, app->current, &app->reader, anchor, app->position,
                                         app->resume.finished_chapter, &app->relocated) :
                              kl_plain_save(&app->reader, app->position);
     record_position_save(app, result);
@@ -2659,6 +2784,7 @@ static int open_note(reading *app, int x, int y, int released_x, int released_y)
 }
 
 static void remember_link(reading *app, size_t chapter, size_t anchor, kl_fixed_view fixed) {
+    app->endnote_target = 0;
     if (app->link_depth == EPUB_LINK_HISTORY) {
         memmove(app->link_history, app->link_history + 1,
                 (EPUB_LINK_HISTORY - 1) * sizeof(*app->link_history));
@@ -2707,8 +2833,8 @@ static int open_directory_entry(reading *app, size_t raw, int from_find) {
 static void open_text_match(reading *app, size_t hit) {
     kl_core_reader *reader = &app->reader;
     kl_find *find = &app->find;
-    int whole = find->text == KL_FIND_BOOK;
-    if (whole && (!app->book || find->scan.toc_hash != app->book->toc_hash ||
+    int scanned = find->scan.limit != 0;
+    if (scanned && (!app->book || find->scan.toc_hash != app->book->toc_hash ||
                   find->selected.chapter >= app->book->linear_count ||
                   (find->selected.chapter == app->current && find->selected.hash != reader->document_hash))) {
         kl_find_clear_scan(find);
@@ -2718,11 +2844,11 @@ static void open_text_match(reading *app, size_t hit) {
     }
     // The entire sequence of results shares one return point, even across chapters.
     size_t origin = kl_reader_original_anchor(reader);
-    if (origin != SIZE_MAX && (whole ? !find->scan.origin_saved : reader->anchor != hit)) {
+    if (origin != SIZE_MAX && (scanned ? !find->scan.origin_saved : reader->anchor != hit)) {
         remember_link(app, app->current, origin, (kl_fixed_view){0});
-        if (whole) find->scan.origin_saved = 1;
+        if (scanned) find->scan.origin_saved = 1;
     }
-    if (whole && find->selected.chapter != app->current) {
+    if (scanned && find->selected.chapter != app->current) {
         app->highlight_end = 0;
         if (!begin_chapter(app, find->selected.chapter, 0)) app->search_jump = find->selected;
         return;
@@ -2735,10 +2861,35 @@ static void open_text_match(reading *app, size_t hit) {
     printf("reader find=opened page=%zu offset=%zu\n", reader->page + 1, hit);
 }
 
+static const kl_epub_endnote *endnote_at(reading *app, int x, int y) {
+    size_t from, to;
+    if (kl_core_selection_hit(&app->reader, x, y, &from, &to)) return NULL;
+    size_t raw = kl_text_to_original(&app->reader, from, KL_TEXT_START);
+    for (size_t i = 0; i < app->epub.endnote_count; i++) {
+        const kl_epub_endnote *ref = &app->epub.endnotes[i];
+        if (raw >= ref->start && raw < ref->end) return ref;
+    }
+    return NULL;
+}
+
 static int open_epub_link(reading *app, int x, int y, int released_x, int released_y) {
     if (!app->book || app->current >= app->book->count) return 0;
     kl_core_reader *reader = &app->reader;
     const kl_epub_link *link = kl_epub_link_at(&app->epub, reader, x, y);
+    if (!link && app->epub.endnote_count) {
+        const kl_epub_endnote *ref = endnote_at(app, x, y);
+        if (!ref || ref != endnote_at(app, released_x, released_y)) return 0;
+        if (seek_original(reader, ref->target)) return 0;
+        stay_in_chapter(app);
+        remember_link(app, app->current, ref->start, (kl_fixed_view){0});
+        app->endnote_target = ref->target;
+        app->highlight_start = reader->anchor;
+        size_t end = kl_text_to_display(reader, ref->target_end, KL_TEXT_END);
+        app->highlight_end = end != SIZE_MAX && end > reader->anchor ? end : 0;
+        (void)save_position(app);
+        printf("epub endnote=opened chapter=%zu offset=%zu\n", app->current + 1, reader->anchor);
+        return 1;
+    }
     if (!link || link != kl_epub_link_at(&app->epub, reader, released_x, released_y)) return 0;
     char url[KL_URL_CAP];
     int length = snprintf(url, sizeof(url), "%s/%zu", app->book->toc_url, link->spine);
@@ -2770,6 +2921,7 @@ static int open_epub_link(reading *app, int x, int y, int released_x, int releas
 }
 
 static void return_epub_link(reading *app) {
+    app->endnote_target = 0;
     app->highlight_end = 0;
     kl_find_clear_scan(&app->find);
     size_t last = app->link_depth - 1;
@@ -3047,14 +3199,14 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
         }
         kl_core_event event;
         int background_layout = 0;
+        const whole_pagination *pagination = active_pagination(app);
         if (!power->sleeping && !touched && !app->request_failed && view == READER_TEXT && app->book &&
             app->content && app->current < app->book->linear_count && !app->book->fixed_layout &&
-            kl_reader_whole_progress() &&
-            (!whole_layout_matches(app, reader->width, reader->height) ||
-             (app->whole.measured < app->book->linear_count && pagination_cache_ready(app)))) {
+            pagination && (!pagination_matches(app, pagination, reader->width, reader->height) ||
+             (pagination->measured < pagination->chapters && pagination_cache_ready(app, pagination)))) {
             struct timespec now;
-            background_layout = !app->whole.retry_at || (!clock_gettime(CLOCK_MONOTONIC, &now) &&
-                                now.tv_sec >= app->whole.retry_at);
+            background_layout = !pagination->retry_at || (!clock_gettime(CLOCK_MONOTONIC, &now) &&
+                                now.tv_sec >= pagination->retry_at);
         }
         int active_work = app->worker.pid || app->cached.worker.pid || app->title_photo_worker.pid || app->shelf_open_worker.pid || app->status_task.pid ||
                           app->review_marks.worker.pid || app->comments.list.worker.pid || app->comments.thread.worker.pid ||
@@ -3135,7 +3287,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             reading_checkpoint(app);
             suspend_layout_workers(app);
             if (view == READER_FIND && app->find.scan.running) {
-                kl_find_open(&app->find, KL_FIND_BOOK);
+                kl_find_open(&app->find, app->find.text);
                 app->find.notice = "休眠已暂停查找，按「查找」重新开始";
             }
             sync_sleep(app, power);
@@ -3492,7 +3644,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             kl_match_action up = kl_reader_match_hit(reader->width, reader->height, (int)event.x, (int)event.y);
             if (choice != up && (choice || up)) continue;
             if (choice == KL_MATCH_LIST || (choice == KL_MATCH_NEXT && app->find.scan.current == app->find.count &&
-                !app->find.notice && app->find.scan.scanned < app->book->linear_count)) {
+                !app->find.notice && app->find.scan.scanned < app->find.scan.limit)) {
                 if (!kl_find_resume(&app->find, app->book, reader)) continue;
                 find_parent = READER_TEXT;
                 view = READER_FIND;
@@ -3627,6 +3779,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
         if (view == READER_FIND) {
             if (!back && !tapped && !direction) continue;
             size_t target;
+            app->find.document = app->book && app->current < app->book->linear_count ? app->current + 1 : 0;
             kl_find_action action = kl_find_event(&app->find, app->book, find_body(app),
                 reader->width, reader->height, tapped ? (int)x : -1, tapped ? (int)y : -1, direction, back, &target);
             if (action == KL_FIND_IDLE) continue;
@@ -3892,7 +4045,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
             }
             if (tapped && y >= (uint32_t)reader->top && event.y >= (uint32_t)reader->top) {
                 uint32_t footer = (uint32_t)(reader->height - reader->bottom);
-                if (y >= footer || event.y >= footer) {
+                if ((y >= footer || event.y >= footer) && (!viewport_image(app) || app->request_failed)) {
                     if (app->request_failed && y >= footer && event.y >= footer) {
                         if (failed_read_waiting(app, app->requested)) continue;
                         retry_reading(app);
@@ -3903,6 +4056,8 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                         kl_reader_toggle_progress();
                         app->whole.retry_at = 0;
                         app->whole.waiting_for_cache = 0;
+                        app->section.retry_at = 0;
+                        app->section.waiting_for_cache = 0;
                         if (paint(app, display, from_shelf, view, PAINT_PANEL)) return -1;
                     }
                     continue;

@@ -14,6 +14,7 @@ static int fixture_kill(pid_t,int);
 
 static const char *log_path="session";
 static int stock_pid=105,restarts,attempts,fail_stop,reuse,late_restart;
+static int exit_duplicate;
 
 static void task(int pid,const char *name,char state,int start) {
     char path[128];
@@ -49,6 +50,10 @@ static int fixture_kill(pid_t pid,int sig) {
     assert(i<recorded.count); /* includes the new PID before any STOP */
     if(pid==101&&sig==SIGSTOP){
         attempts++;
+        if(exit_duplicate){
+            assert(!rename("202","gone"));
+            exit_duplicate=0;
+        }
         if(fail_stop)return -1;
         if(reuse)task(stock_pid,"KPPMainApp",'S',stock_pid+500);
     }
@@ -70,6 +75,33 @@ static void restore(void) {
     attempts=0;
 }
 
+static void check_blanket(void) {
+    journal j;
+    add(201,"blanket");
+    assert(!scan(&j,1));
+    assert(!rename("201","gone-only"));
+    assert(!drop_exited_blanket(&j));
+    assert(!rename("gone-only","201"));
+    add(202,"blanket");
+    assert(!scan(&j,1));
+    task(202,"blanket",'S',999);
+    assert(!drop_exited_blanket(&j)); /* same PID, different start */
+    task(202,"blanket",'S',202);
+    assert(!rename("202","gone"));
+    task(103,"awesome",'S',999);
+    assert(!drop_exited_blanket(&j)); /* a second change */
+    task(103,"awesome",'S',103);
+    assert(!write_journal(log_path,&j));
+    assert(!resume_ui(log_path)); /* old journal still contains 202 */
+    assert(!unlink(log_path));
+    assert(!rename("gone","202"));
+    exit_duplicate=1;
+    assert(!pause_ui(log_path,java_profile) && attempts==2);
+    assert(!read_journal(log_path,&j) && !verify(&j,1));
+    for(size_t i=0;i<j.count;i++)assert(j.items[i].pid!=202);
+    restore();
+}
+
 int main(int argc,char **argv) {
     java_profile=argc==2&&!strcmp(argv[1],"java");
     proc_root=".";
@@ -85,6 +117,7 @@ int main(int argc,char **argv) {
     }else add(101,"cvm");
     add(102,"pillowd");add(103,"awesome");add(104,"Xorg");
     add(stock_pid,"KPPMainApp");
+    check_blanket();
     restarts=1;
     assert(!pause_ui(log_path,1)&&attempts==2);
     restore();

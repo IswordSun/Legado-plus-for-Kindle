@@ -215,6 +215,20 @@ static int load_image(const char *json, size_t length, void *context) {
             .spacing = resource->spacing, .flags = resource->flags, .sizing = resource->sizing,
             .float_side = resource->float_side, .float_gap = resource->float_gap
         };
+        if (doc->viewport_svg && !epub->opening_title[0]) {
+            kl_core_layout_image *im = &epub->images[epub->image_count - 1];
+            im->flags |= KL_CORE_IMAGE_FULL_PAGE | KL_CORE_IMAGE_BLEED_BOTTOM;
+            im->align = KL_CORE_ALIGN_CENTER;
+        } else if (kl_core_vertical_at(doc->vertical_rl, doc->flow_breaks, doc->flow_count, resource->start) && !epub->opening_title[0]) {
+            /* Layout uses inline and block units. The decoded bitmap stays upright. */
+            kl_core_layout_image *im = &epub->images[epub->image_count - 1];
+            int w = im->width;
+            im->width = im->height;
+            im->height = w;
+            kl_core_image_sizing s = im->sizing;
+            im->sizing = (kl_core_image_sizing){s.height, s.width, s.max_height, s.max_width,
+                ((s.percent & 5u) << 1) | ((s.percent & 10u) >> 1)};
+        }
     }
     return 0;
 }
@@ -300,6 +314,7 @@ static int load_document(kl_epub *epub, const kl_worker *worker, const char *htm
         return 0;
     }
     if (mark_soft_wraps(epub, html, length)) return -1;
+    epub->endnote_count = kl_epub_endnotes(doc, &epub->endnotes);
     if (doc->resource_count && kl_core_json_has(worker->reply, worker->length, "result.epubLinks")) {
         link_context batch = {.epub = epub};
         if (!kl_core_json_array_view(worker->reply, worker->length, "result.epubLinks", load_link, &batch) && epub->link_count) {
@@ -339,6 +354,13 @@ static int load_document(kl_epub *epub, const kl_worker *worker, const char *htm
                        block->end - first == title_length && !memcmp(doc->text + first, title, title_length)) {
                 style = kl_core_chapter_opening_style;
             }
+            if (block->kind == KL_CORE_BLOCK_HEADING && kl_core_vertical_at(doc->vertical_rl, doc->flow_breaks, doc->flow_count, block->start)) {
+                style = block->style;
+                style.before = style.after = 0;
+                style.spacing = 3;
+                style.rule = 0;
+                style.align = KL_CORE_ALIGN_LEFT;
+            }
             if (!style.level) continue;
             epub->headings[count] = style;
             epub->headings[count].start = block->start;
@@ -374,6 +396,11 @@ int kl_epub_scan(kl_epub *epub, const kl_worker *worker, const char *html, size_
 
 int kl_epub_project(kl_epub *epub, kl_book_notes *notes, const kl_core_reader *view) {
     kl_core_document *doc = &epub->document;
+    for (size_t i = 0; i < doc->flow_count; i++) {
+        size_t cut = kl_text_to_display(view, doc->flow_breaks[i], KL_TEXT_START);
+        if (cut == SIZE_MAX || !cut || (i && cut <= doc->flow_breaks[i-1])) return -1;
+        doc->flow_breaks[i] = cut;
+    }
     for (size_t i = 0; i < epub->image_count; i++) {
         const kl_core_layout_image *image = &epub->images[i];
         size_t start = kl_text_to_display(view, image->start, KL_TEXT_START);
@@ -461,6 +488,12 @@ int kl_epub_open(kl_epub *epub, const kl_book_notes *notes, kl_core_reader *read
     if (kl_core_reader_prepare(reader, text, length, style, width, height)) return -1;
     reader->projection = epub->projection;
     reader->epub_word_spacing = 1;
+    int viewport = doc->viewport_svg && epub->image_count == 1;
+    reader->vertical_rl = doc->vertical_rl && !epub->opening_title[0] && !viewport;
+    if (!epub->opening_title[0] && !viewport) {
+        reader->flow_breaks = doc->flow_breaks;
+        reader->flow_count = doc->flow_count;
+    }
     reader->epub_soft_wraps = epub->soft_wraps;
     reader->epub_anchors = doc->epub_anchors;
     reader->epub_anchor_count = doc->epub_anchor_count;
@@ -479,6 +512,7 @@ int kl_epub_open(kl_epub *epub, const kl_book_notes *notes, kl_core_reader *read
 
 void kl_epub_close(kl_epub *epub) {
     clear_links(epub);
+    free(epub->endnotes);
     for (size_t i = 0; i < epub->image_plane_count; i++) stbi_image_free(epub->image_planes[i]);
     free(epub->images);
     free(epub->headings);

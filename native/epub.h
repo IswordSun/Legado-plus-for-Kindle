@@ -2,6 +2,7 @@
 #define KINDLE_LEGADO_EPUB_H
 
 #include "book.h"
+#include "epub_document.h"
 
 enum { KL_EPUB_IMAGE_PIXELS = 8 * 1024 * 1024 };
 
@@ -20,6 +21,8 @@ typedef struct {
     size_t heading_count, image_count, image_plane_count;
     kl_epub_link *links;
     size_t link_count;
+    kl_epub_endnote *endnotes;
+    size_t endnote_count;
     const char *display;
     size_t display_length;
     struct kl_text_projection *projection;

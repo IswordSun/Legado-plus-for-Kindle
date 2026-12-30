@@ -1,5 +1,7 @@
 //! HTTPS form login, with an isolated browser for script-rendered pages.
 //! The source script never sees the website's input fields.
+#[path = "kindle_source_web_auth.rs"]
+pub(super) mod authorization;
 #[path = "kindle_source_browser.rs"]
 mod browser;
 use super::{session, side_channel};
@@ -1066,6 +1068,10 @@ fn widget_data(
 }
 
 fn parse_form(page: &Url, form: ElementRef<'_>) -> Option<Form> {
+    parse_form_inner(page, form, false)
+}
+
+fn parse_form_inner(page: &Url, form: ElementRef<'_>, consent: bool) -> Option<Form> {
     // Do not turn an inline handler into a POST to a placeholder action.
     // Only the isolated renderer can reduce a handler to a native form.
     if form.attr("onsubmit").is_some()
@@ -1204,7 +1210,9 @@ fn parse_form(page: &Url, form: ElementRef<'_>) -> Option<Form> {
         if items.iter().any(|i| i.kind == "submit") {
             return None;
         }
-    } else if !items.iter().any(|i| i.target.is_none()) {
+    } else if !items.iter().any(|i| i.target.is_none())
+        && !(consent && items.iter().any(|i| i.kind == "submit"))
+    {
         return None;
     }
     let explicit_range = items.len() == 2 && items[0].range.is_some() && items[1].kind == "submit";

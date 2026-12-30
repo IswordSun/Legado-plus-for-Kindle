@@ -14,6 +14,7 @@ if [[ $(uname) == Darwin ]]; then flags+=(-Wl,-dead_strip); else flags+=(-Wl,--g
     native/core/vendor/liblinebreak/{linebreak,linebreakdata,linebreakdef}.c -lm -pthread -o "$work/image-fit"
 "$work/image-fit"
 "${CC:-cc}" -O1 -Inative -Inative/core -Inative/core/eink -Inative/core/ui "${flags[@]}" \
+    "-DKL_CORE_APP_ROOT=\"$work\"" \
     tests/reader_find.c tests/text_keyboard.c tests/reader_themes.c native/reader_find.c native/reader_chrome.c native/reader_script.c \
     native/book.c native/worker.c native/epub.c native/epub_document.c native/image.c native/core/eink/draw.c native/annotations.c native/text_projection.c \
     native/core/ui/{text_input,text_keyboard,clipboard}.c \
@@ -24,6 +25,26 @@ if [[ $(uname) == Darwin ]]; then flags+=(-Wl,-dead_strip); else flags+=(-Wl,--g
 "${CC:-cc}" -O1 -Inative -Inative/core -Inative/core/eink -Inative/core/ui "${flags[@]}" \
     tests/review_layout.c native/image.c native/core/protocol/json_util.c "${freetype[@]}" -lm -o "$work/review-layout"
 "$work/review-layout"
+if [[ "${KL_TEST_VERTICAL_FORMS:-0}" == 1 ]]; then
+    export KL_TEST_HORIZONTAL_FACE="$work/no-vertical.ttf"
+    python3 - "${1:-.build/native-deps/LXGWWenKai-Regular.ttf}" "$KL_TEST_HORIZONTAL_FACE" <<'PY'
+from fontTools.ttLib import TTFont
+import sys
+with TTFont(sys.argv[1]) as face:
+    for table in face['cmap'].tables:
+        if table.isUnicode():
+            for cp in range(0xfe10,0xfe49):
+                table.cmap.pop(cp,None)
+    face.save(sys.argv[2])
+PY
+fi
+mkdir "$work/assets"
+cp device/data/LegadoRareHan.ttf "$work/assets/"
+export KL_CORE_FONT_FALLBACK_DIR="$work/extra"
+if [[ -n "${KL_TEST_HAN_FONT:-}" ]]; then
+    mkdir "$KL_CORE_FONT_FALLBACK_DIR"
+    cp "$KL_TEST_HAN_FONT" "$work/extra/HanaMinB.ttf"
+fi
 "$work/reader-find" "${1:-.build/native-deps/LXGWWenKai-Regular.ttf}" "$work/position"
 python3 - "$work/exports" <<'PY'
 import json

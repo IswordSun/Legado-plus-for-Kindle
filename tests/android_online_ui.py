@@ -87,6 +87,10 @@ def exercise(dav):
     base = f"http://127.0.0.1:{dav.server_port}"
     html, api = make_sources(base)
     html["bookSourceName"] = "海风书屋"
+    # Exercise scripts through the reader UI as well as the loopback RPC lab.
+    html["jsLib"] = "function cleanName(s){return s.trim()}"
+    html["ruleSearch"]["name"] += "@js:cleanName(result)"
+    html["ruleContent"]["content"] += "@js:result.trim()"
     html["ruleBookInfo"]["intro"] = "@css:.intro@text"
     api["bookSourceName"] = "远山文库"
     disabled = dict(html, bookSourceUrl=base + "/disabled", bookSourceName="停用书源",

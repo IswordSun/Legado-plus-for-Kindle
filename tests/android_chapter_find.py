@@ -5,6 +5,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import android_formats_guest as formats
+from continued_epub import continued_epub
 from android_companion_replay import reverse
 from android_find_resume import open_find
 from android_reader_find_formats import add
@@ -143,6 +144,46 @@ def shared_spine(fmt="mobi"):
         print("PASS", fmt, "one spine, three TOC headers, one match, original chapter restored")
 
 
+def continued():
+    initialize()
+    with server() as dav, reverse(dav.server_port):
+        phone(dav, "connect", auto=False)
+        key = add(dav, "epub", continued_epub(), 4)
+        for index, offset in ((0, 0), (0, 18), (1, 0), (2, 0), (3, 0)):
+            result = phone(dav, "find", id=key, query=QUERY, section=index, offset=offset)["result"]
+            expected = [index] if index == 3 or index == offset == 0 else [0, 1, 2]
+            assert [h["chapter"] for h in result["hits"]] == expected, result
+            assert result["scanned"] == result["total"] == len(expected) and not result["skipped"], result
+        phone(dav, "edit", id=key, index=1, quote="续页")
+        calls = len(dav.calls)
+        dav.offline = True
+        press("潮汐与灯塔")
+        wait_for("continuation", lambda t: "续页" in text(t) and "2 / 3 章" in text(t))
+        open_find()
+        tap("本章查找")
+        enter("输入要查找的内容", QUERY)
+        tap("查找")
+        rows = scope(2, 3)
+        assert "前章" not in text(rows) and "后章" not in text(rows)
+        assert text(rows).index("开头") < text(rows).index("续页") < text(rows).index("末段")
+        snap("chapter-continuation")
+        choose(rows, "末段")
+        wait_for("last file", lambda t: "末段" in text(t) and "返回原处" in text(t))
+        tap("查找结果")
+        choose(scope(2, 3), "开头")
+        wait_for("shared file", lambda t: "开头" in text(t) and "返回原处" in text(t))
+        tap("查找结果")
+        scope(2, 3)
+        tap("全书查找")
+        assert "已查 3 / 3 章" in text(scope(None, 5))
+        tap("本章查找")
+        choose(scope(2, 3), "末段")
+        tap("返回原处")
+        wait_for("original continuation", lambda t: "续页" in text(t) and "返回原处" not in text(t))
+        assert len(dav.calls) == calls
+        print("PASS vertical EPUB local search follows TOC across three files and returns to the original")
+
+
 def resume_shared():
     initialize()
     title = formats.NAMES["epub"]
@@ -178,4 +219,5 @@ if __name__ == "__main__":
     long_chapter()
     shared_spine()
     shared_spine("epub")
+    continued()
     resume_shared()

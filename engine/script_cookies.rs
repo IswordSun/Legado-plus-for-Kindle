@@ -68,6 +68,7 @@ impl Scope {
         let url = address(site)?;
         let mut fields = BTreeMap::new();
         for jar in self.jars()? {
+            if matches!(**jar, SessionJar::Web(..)) { continue; }
             let store = jar.read().ok()?;
             for cookie in request_cookies(&store, &url) {
                 if cookie.http_only() == Some(true) { continue; }
@@ -95,6 +96,7 @@ impl Scope {
         let (Some(url), Some([page, script])) = (address(site), self.jars()) else { return false };
         // Always lock page first. Concurrent scripts must apply their edits
         // in the same order to both jars. Validate both before publishing.
+        if matches!(**page, SessionJar::Web(..)) || matches!(**script, SessionJar::Web(..)) { return false; }
         page.update(|store| {
             let changed = change.apply(store, &url)?;
             if changed { SessionJar::encode(store)?; }

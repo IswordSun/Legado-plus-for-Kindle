@@ -3,6 +3,11 @@
 
 #include "chapter/document.h"
 
+/* Source byte positions only. An inferred link must never replace the
+   typeset superscript or remove a paragraph from the book. */
+typedef struct { uint32_t start, end, target, target_end; } kl_epub_endnote;
+size_t kl_epub_endnotes(const kl_core_document *doc, kl_epub_endnote **out);
+
 enum {
     KL_EPUB_LAYOUT_CSS_LIMIT = 192 * 1024,
     KL_EPUB_PUBLISHER_CSS_LIMIT = 96 * 1024,

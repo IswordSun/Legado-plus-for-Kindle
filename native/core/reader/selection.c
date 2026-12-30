@@ -4,7 +4,7 @@
 #include <string.h>
 #include <limits.h>
 
-typedef struct {size_t from,to,line;int x,y,w,h;uint32_t cp;} glyph;
+typedef struct {size_t from,to,line;int x,y,w,h;uint32_t cp;kl_core_column_band band;} glyph;
 typedef int (*glyph_fn)(const glyph *,void *);
 static int white(uint32_t cp) {
     return cp==' '||cp=='\t'||cp=='\n'||cp=='\r'||cp=='\f'||cp==11||cp==0xa0||cp==0x1680||
@@ -42,11 +42,12 @@ static int visit_line(kl_core_reader *r,size_t i,glyph_fn fn,void *context) {
             at=m->end;continue;
         }
         size_t start=at;uint32_t cp;if(kl_core_utf8_next(r->text,line->end,&at,&cp))return -1;
-        int width=kl_core_reader_glyph_advance(r,face,start,cp);
+        kl_core_column_band band={0};
+        int width=kl_core_reader_measure_glyph(r,face,start,cp,kl_core_reader_vertical(r)?&band:NULL);
         if(width<0||(!width&&cp!=0xad)||x>INT_MAX-width)return -1;
         int visible=width+(at==line->end?line->hyphen_width:0);
         if(visible){
-            glyph g={start,at,i,x,y,visible,height,cp};
+            glyph g={start,at,i,x,y,visible,height,cp,band};
             int rc=fn(&g,context);if(rc)return rc;
         }
         x+=width;x+=kl_core_line_pad(&r->layout,line,step++);
@@ -74,7 +75,9 @@ static int hit_glyph(const glyph *g,void *context) {
     return 0;
 }
 int kl_core_selection_hit(kl_core_reader *r,int x,int y,size_t *from,size_t *to) {
-    if(!from||!to||!page_valid(r))return -1;hit_context c={.x=x,.y=y};
+    if(!from||!to||!page_valid(r))return -1;
+    kl_core_reader_layout_point(r,&x,&y);
+    hit_context c={.x=x,.y=y};
     const kl_core_text_page *page=&r->layout.pages[r->page];
     for(size_t i=page->first_line;i<page->first_line+page->line_count;i++) {
         const kl_core_text_line *line=&r->layout.lines[i];if(line->image)continue;
@@ -163,6 +166,7 @@ static int nearest_glyph(const glyph *g,void *context) {
 int kl_core_selection_drag_update(kl_core_reader *r,kl_core_selection *s,int start_handle,int x,int y) {
     if(!range_valid(r,s))return -1;
     if(x<0)x=0;if(x>r->width)x=r->width;if(y<0)y=0;if(y>r->height)y=r->height;
+    kl_core_reader_layout_point(r,&x,&y);
     const kl_core_text_page *page=&r->layout.pages[r->page];unsigned nearest=UINT_MAX;
     /* Resolve the nearest selectable line without measuring every glyph on the
        page. Preserve equal-distance ties for the original horizontal ranking. */
@@ -194,6 +198,25 @@ int kl_core_selection_drag(kl_core_reader *r,kl_core_selection *s,int start_hand
     return kl_core_selection_drag_update(r,s,start_handle,x,y)<0?-1:0;
 }
 typedef struct {const kl_core_selection *selection;kl_core_selection_box *boxes;size_t capacity,count,last_line;kl_core_selection_box start,end,first,last;int began,ended;} geometry_context;
+/* Match paint_column's shifted axis, but leave hit areas and drag handles
+   at full line height. Mixed sizes share one continuous rule per column. */
+static void extend_ink(kl_core_selection_box *box,const glyph *g,int first){
+    int top=g->y,bottom=g->y+g->h;
+    if(g->band.width){
+        int axis=g->y+g->h/2+g->band.shift;
+        int edge=axis+g->band.width/2;
+        if(edge<bottom)bottom=edge;
+        if(edge-g->band.width>top)top=edge-g->band.width;
+        if(top>=bottom){top=g->y;bottom=top+g->h;}
+    }
+    if(first)box->x=g->x;
+    else{
+        if(box->y<top)top=box->y;
+        if(box->y+box->h>bottom)bottom=box->y+box->h;
+    }
+    box->w=g->x+g->w-box->x;
+    box->y=top;box->h=bottom-top;
+}
 static int geometry_glyph(const glyph *g,void *context) {
     geometry_context *c=context;const kl_core_selection *s=c->selection;if(g->from<s->start||g->to>s->end)return 0;
     if(!c->count)c->first=(kl_core_selection_box){g->x,g->y,g->w,g->h};
@@ -201,10 +224,10 @@ static int geometry_glyph(const glyph *g,void *context) {
     if(g->from==s->start){c->start=(kl_core_selection_box){g->x,g->y,g->w,g->h};c->began=1;}
     if(g->to==s->end){c->end=(kl_core_selection_box){g->x+g->w,g->y,0,g->h};c->ended=1;}
     if(!c->count||g->line!=c->last_line){
-        if(c->count<c->capacity)c->boxes[c->count]=(kl_core_selection_box){g->x,g->y,g->w,g->h};
+        if(c->count<c->capacity)extend_ink(&c->boxes[c->count],g,1);
         c->count++;c->last_line=g->line;
     } else if(c->count<=c->capacity) {
-        kl_core_selection_box *box=&c->boxes[c->count-1];box->w=g->x+g->w-box->x;if(g->h>box->h)box->h=g->h;
+        extend_ink(&c->boxes[c->count-1],g,0);
     }
     return 0;
 }
@@ -215,6 +238,11 @@ static int handle_diameter(const kl_core_reader *r) {
 static kl_core_selection_box handle(kl_core_reader *r,kl_core_selection_box endpoint,int start) {
     int diameter=handle_diameter(r),left=start?endpoint.x-diameter:endpoint.x;
     int top=endpoint.y+endpoint.h+2,right=left+diameter,bottom=top+diameter;
+    if(kl_core_reader_vertical(r)){
+        int height=diameter;
+        kl_core_reader_screen_box(r,&left,&top,&diameter,&height);
+        right=left+diameter;bottom=top+diameter;
+    }
     if(left<0)left=0;if(right>r->width)right=r->width;
     if(top<0)top=0;if(bottom>r->height)bottom=r->height;
     return (kl_core_selection_box){left,top,right-left,bottom-top};
@@ -233,9 +261,13 @@ int kl_core_selection_geometry(kl_core_reader *r,const kl_core_selection *s,kl_c
     /* A selected endpoint inside the current page must still be a real glyph
        boundary. Only an endpoint outside this page may be clipped. */
     if((!c.began&&s->start>=page->start)||(!c.ended&&s->end<=page->next))return -1;
+    for(size_t i=0;i<c.count&&i<capacity;i++)
+        kl_core_reader_screen_box(r,&boxes[i].x,&boxes[i].y,&boxes[i].w,&boxes[i].h);
     *count=c.count;
     *start_handle=c.began?handle(r,c.start,1):(kl_core_selection_box){c.first.x,c.first.y,0,0};
     *end_handle=c.ended?handle(r,c.end,0):(kl_core_selection_box){c.last.x,c.last.y,0,0};
+    if(!c.began)kl_core_reader_screen_box(r,&start_handle->x,&start_handle->y,&start_handle->w,&start_handle->h);
+    if(!c.ended)kl_core_reader_screen_box(r,&end_handle->x,&end_handle->y,&end_handle->w,&end_handle->h);
     return capacity&&c.count>capacity?-1:0;
 }
 typedef struct {size_t first,first_end,last_start,last;int found;} edge_context;
@@ -286,15 +318,17 @@ int kl_core_selection_draw(kl_core_reader *r,const kl_core_selection *s,uint8_t 
     kl_core_selection_box *boxes=calloc(lines,sizeof(*boxes));if(!boxes)return -1;
     size_t count=0;kl_core_selection_box first,last;int rc=kl_core_selection_geometry(r,s,boxes,lines,&count,&first,&last);
     if(!rc){int thickness=r->width*6/1404;if(thickness<2)thickness=2;
-        for(size_t i=0;i<count;i++)fill(r,canvas,stride,boxes[i].x,boxes[i].y+boxes[i].h+1,boxes[i].w,thickness);
+        for(size_t i=0;i<count;i++){
+            if(kl_core_reader_vertical(r))fill(r,canvas,stride,boxes[i].x-thickness,boxes[i].y,thickness,boxes[i].h);
+            else fill(r,canvas,stride,boxes[i].x,boxes[i].y+boxes[i].h+1,boxes[i].w,thickness);
+        }
         draw_handle(r,canvas,stride,first,1);draw_handle(r,canvas,stride,last,0);}
     free(boxes);return rc;
 }
-typedef struct {size_t from,to;int x,y,right,height,found;} shade_context;
+typedef struct {size_t from,to;kl_core_selection_box box;} shade_context;
 static int shade_glyph(const glyph *g,void *context){
     shade_context *c=context;if(g->from<c->from||g->to>c->to)return 0;
-    if(!c->found){c->x=g->x;c->y=g->y;c->height=g->h;c->found=1;}
-    c->right=g->x+g->w;if(g->h>c->height)c->height=g->h;return 0;
+    extend_ink(&c->box,g,!c->box.w);return 0;
 }
 int kl_core_reader_shade_range(kl_core_reader *r,size_t from,size_t to,uint8_t *canvas,int stride,unsigned alpha){
     if(!page_valid(r)||!canvas||stride<r->width||from>=to||to>r->length||alpha>255||
@@ -302,8 +336,10 @@ int kl_core_reader_shade_range(kl_core_reader *r,size_t from,size_t to,uint8_t *
     const kl_core_text_page *page=&r->layout.pages[r->page];
     for(size_t i=page->first_line;i<page->first_line+page->line_count;i++){
         const kl_core_text_line *line=&r->layout.lines[i];if(line->end<=from||line->start>=to)continue;
-        shade_context c={.from=from,.to=to};if(visit_line(r,i,shade_glyph,&c)<0)return -1;if(!c.found)continue;
-        int left=c.x<0?0:c.x,right=c.right>r->width?r->width:c.right,top=c.y<0?0:c.y,bottom=c.y+c.height;
+        shade_context c={.from=from,.to=to};if(visit_line(r,i,shade_glyph,&c)<0)return -1;if(!c.box.w)continue;
+        kl_core_selection_box b=c.box;
+        kl_core_reader_screen_box(r,&b.x,&b.y,&b.w,&b.h);
+        int left=b.x<0?0:b.x,right=b.x+b.w>r->width?r->width:b.x+b.w,top=b.y<0?0:b.y,bottom=b.y+b.h;
         if(bottom>r->height)bottom=r->height;
         for(int y=top;y<bottom;y++)for(int x=left;x<right;x++){size_t at=(size_t)y*stride+x;canvas[at]=(uint8_t)(((unsigned)canvas[at]*(255-alpha)+127)/255);}
     }return 0;

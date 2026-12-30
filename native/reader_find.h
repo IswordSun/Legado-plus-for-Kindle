@@ -17,6 +17,8 @@ typedef struct {
     kl_worker worker;
     kl_find_hit *hits;
     size_t capacity, scanned, skipped, total, batch_start, batch_end;
+    size_t first, limit, entry; // [first, limit) in the spine. Zero limit means in-memory lookup.
+    size_t start_byte, end_byte;
     size_t current; // One-based index while reading a match.
     uint64_t redraw_at, toc_hash;
     int running, confirmed, origin_saved;
@@ -26,6 +28,7 @@ typedef struct {
     int active, text, keyboard, submitted;
     const char *notice;
     size_t page, count, rows, bytes, ordinal;
+    size_t document; // Current one-based spine position, zero for standalone text.
     kl_find_scan scan;
     kl_find_hit selected;
     // Directory and current chapter only retain the visible page.

@@ -374,19 +374,53 @@ fn candidates(root: &Path) -> Result<Vec<(String,String,PathBuf)>> {
     Ok(all)
 }
 
-pub(super) fn run(state: &Path, action: &str, id: Option<String>) -> Result<Value> {
-    if !state.ends_with("data/source-state") { return Err("expected Kindle state".into()); }
-    let root = state.parent().unwrap().parent().unwrap();
+fn catalog(state: &Path) -> Result<(File, PathBuf, Catalog)> {
     directory(state)?;
     let _guard = state_lock(state, "dictionaries.lock")?;
     let dir = state.join("dictionaries");
     directory(&dir)?;
     let settings = dir.join("index.json");
-    let mut catalog: Catalog = sync::load(&settings, 65536)?.unwrap_or_default();
+    let catalog: Catalog = sync::load(&settings, 65536)?.unwrap_or_default();
     if catalog.installed.len() > 16 || catalog.installed.iter().any(|d|
         d.file.len()!=32 || !d.file.bytes().all(|b| b.is_ascii_hexdigit())) {
         return Err("invalid catalog".into());
     }
+    Ok((_guard, dir, catalog))
+}
+
+/// Only indexed user dictionaries. The vocabulary DB, preference order and
+/// enabled flags are device-local. Files are immutable across replacements.
+pub(super) fn installed(state: &Path) -> Result<Vec<(PathBuf, String)>> {
+    let (_guard, dir, catalog) = catalog(state)?;
+    Ok(catalog.installed.into_iter().map(|item| (dir.join(item.file), item.name)).collect())
+}
+
+pub(super) fn install_cloud(state: &Path, id: &str, name: &str, count: usize,
+                            file: tempfile::NamedTempFile) -> Result<()> {
+    let (_guard, dir, mut catalog) = catalog(state)?;
+    if catalog.installed.iter().any(|d| d.id == id) { return Ok(()); }
+    if catalog.installed.len() >= 16 { return Err("dictionary limit".into()); }
+    let title = if catalog.installed.iter().any(|d| d.name == name) {
+        format!("{} · {}",clip(name,100),&id[..8])
+    } else { name.to_owned() };
+    let generation = uuid::Uuid::new_v4().simple().to_string();
+    let target = dir.join(&generation);
+    file.persist(&target)?;
+    catalog.installed.push(Dictionary {
+        id: id.to_owned(), file: generation, name: title, count, enabled: true,
+    });
+    if let Err(e) = sync::save(&dir.join("index.json"), &catalog) {
+        let _ = fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn run(state: &Path, action: &str, id: Option<String>) -> Result<Value> {
+    if !state.ends_with("data/source-state") { return Err("expected Kindle state".into()); }
+    let root = state.parent().unwrap().parent().unwrap();
+    let (_guard, dir, mut catalog) = catalog(state)?;
+    let settings = dir.join("index.json");
     let mut skipped = 0;
     let id = id.unwrap_or_default();
     let mut retired = None;

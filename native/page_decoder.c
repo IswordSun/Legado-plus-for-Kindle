@@ -109,6 +109,96 @@ static fz_rect crop_bounds(fz_context *ctx, fz_page *page, fz_display_list *list
     return bounds;
 }
 
+#ifdef KL_ANDROID_PAGES
+// A search owns its own read-only document. Requests and replies use big-endian
+// words. No page text, query or user data is stored in the raster cache.
+#include <arpa/inet.h>
+enum { TEXT_LIMIT = 1024 * 1024, HIT_LIMIT = 128 };
+
+static int page_text(fz_context *ctx, fz_document *doc, unsigned page_no,
+                     unsigned start, unsigned end, int crop) {
+    fz_page *page = NULL;
+    fz_stext_page *text = NULL;
+    fz_buffer *buf = NULL;
+    uint32_t rows[HIT_LIMIT * 4];
+    unsigned n = 0, at = 0;
+    int failed = 0;
+    fz_var(page);
+    fz_var(text);
+    fz_var(buf);
+    fz_var(failed);
+    fz_try(ctx) {
+        page = fz_load_page(ctx, doc, page_no);
+        fz_rect bounds = fz_bound_page(ctx, page);
+        float w = bounds.x1 - bounds.x0, h = bounds.y1 - bounds.y0;
+        if (!(w > 0 && h > 0 && w <= 100000 && h <= 100000))
+            fz_throw(ctx, FZ_ERROR_FORMAT, "invalid page size");
+        if (crop && end > start) bounds = crop_bounds(ctx, page, NULL, bounds);
+        text = fz_new_stext_page_from_page(ctx, page, NULL);
+        buf = fz_new_buffer(ctx, 4096);
+        for (fz_stext_block *block = text->first_block; block; block = block->next) {
+            if (block->type != FZ_STEXT_BLOCK_TEXT) continue;
+            for (fz_stext_line *line = block->u.t.first_line; line; line = line->next) {
+                if (!line->first_char) continue;
+                if (at) {
+                    fz_append_byte(ctx, buf, '\n');
+                    at++;
+                }
+                fz_rect box = fz_empty_rect;
+                for (fz_stext_char *ch = line->first_char; ch; ch = ch->next) {
+                    int c = ch->c;
+                    if (c <= 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) c = 0xfffd;
+                    if (at >= start && at < end)
+                        box = fz_union_rect(box, fz_rect_from_quad(ch->quad));
+                    at += c > 0xffff ? 2 : 1; // Java UTF-16 positions
+                    fz_append_rune(ctx, buf, c);
+                    if (fz_buffer_storage(ctx, buf, NULL) > TEXT_LIMIT)
+                        fz_throw(ctx, FZ_ERROR_LIMIT, "oversize text layer");
+                }
+                box = fz_intersect_rect(box, bounds);
+                if (n < HIT_LIMIT && !fz_is_empty_rect(box) && fz_is_valid_rect(box)) {
+                    float sx = 1000000 / (bounds.x1 - bounds.x0), sy = 1000000 / (bounds.y1 - bounds.y0);
+                    float xy[] = {(box.x0-bounds.x0)*sx, (box.y0-bounds.y0)*sy,
+                                  (box.x1-bounds.x0)*sx, (box.y1-bounds.y0)*sy};
+                    int ok = 1;
+                    for (int i = 0; i < 4; i++) {
+                        if (!isfinite(xy[i])) { ok = 0; break; }
+                        rows[n*4+i] = htonl((unsigned)fminf(1000000, fmaxf(xy[i], 0)));
+                    }
+                    if (ok) n++;
+                }
+            }
+        }
+        unsigned char *data;
+        size_t len = fz_buffer_storage(ctx, buf, &data);
+        uint32_t header[] = {htonl(4 + 16*n + len), htonl(n)};
+        failed = fwrite(header, sizeof(header), 1, stdout) != 1 ||
+                 fwrite(rows, 16, n, stdout) != n || (len && fwrite(data, 1, len, stdout) != len);
+    }
+    fz_always(ctx) {
+        fz_drop_buffer(ctx, buf);
+        fz_drop_stext_page(ctx, text);
+        fz_drop_page(ctx, page);
+    }
+    fz_catch(ctx) {
+        // A failed page is distinct from a scanned page with no text layer.
+        uint32_t zero = 0;
+        failed = fwrite(&zero, sizeof(zero), 1, stdout) != 1;
+    }
+    return failed;
+}
+
+static int search_pages(fz_context *ctx, fz_document *doc, unsigned pages) {
+    uint32_t request[4];
+    while (fread(request, sizeof(request), 1, stdin) == 1) {
+        unsigned index = ntohl(request[0]), start = ntohl(request[1]), end = ntohl(request[2]);
+        if (index >= pages || start > end || end > TEXT_LIMIT || end-start > HIT_LIMIT ||
+            page_text(ctx, doc, index, start, end, request[3] != 0) || fflush(stdout)) return 1;
+    }
+    return ferror(stdin);
+}
+#endif
+
 static int write_link(unsigned slot, fz_rect rect, const char *href, const kl_epub_area *area, size_t *remaining) {
     if (!fz_is_valid_rect(rect) || fz_is_empty_rect(rect) || strpbrk(href, "\t\r\n")) return 0;
     fz_irect box = fz_round_rect(rect);
@@ -193,7 +283,10 @@ static int render(fz_context *ctx, fz_document *doc, fz_display_list *list, view
 #ifdef KL_ANDROID_PAGES
         // Android displays the complete viewport as a single bitmap. Keep
         // the white gutters in that bitmap so links use the same coordinates.
-        if (links) {
+        if (links || (doc && !cover)) {
+            // The Android fit-width gesture needs the page bounds before padding.
+            if (doc && (printf("%d %d\n", scaled_w, scaled_h) < 0 || fflush(stdout)))
+                fz_throw(ctx, FZ_ERROR_SYSTEM, "page bounds output failed");
             pixmap = fz_new_pixmap(ctx, fz_device_rgb(ctx), v.width, v.height, NULL, 0);
             cover = 1;
         } else
@@ -249,6 +342,11 @@ static int render(fz_context *ctx, fz_document *doc, fz_display_list *list, view
 
 int main(int argc, char *argv[]) {
     int info = argc == 3 && !strcmp(argv[1], "info");
+#ifdef KL_ANDROID_PAGES
+    int text = argc == 3 && !strcmp(argv[1], "pdf-text");
+#else
+    int text = 0;
+#endif
     int cover = argc == 3 && !strcmp(argv[1], "cover");
     int outline = argc == 3 && !strcmp(argv[1], "outline");
     int epub_cover = argc > 3 && !strcmp(argv[1], "epub-cover");
@@ -259,7 +357,7 @@ int main(int argc, char *argv[]) {
     if (epub && ((spread && (argc != 18 || epub_cover)) || (!spread && (argc != 14 || strcmp(argv[3], "single")))))
         return 1;
     view v = {.width = 224, .height = 336};
-    if (!info && !cover && !outline && ((!epub && (argc != 10 || strcmp(argv[1], "render") ||
+    if (!info && !cover && !outline && !text && ((!epub && (argc != 10 || strcmp(argv[1], "render") ||
         number(argv[3], PAGE_COUNT - 1, &v.page))) || number(argv[4], 4096, &v.width) ||
         number(argv[5], 4096, &v.height) || number(argv[6], 300, &v.scale) ||
         number(argv[7], 1, &v.crop) || number(argv[8], 100000, &v.x) ||
@@ -303,6 +401,12 @@ int main(int argc, char *argv[]) {
             int pages = fz_count_pages(ctx, doc);
             if (pages <= 0 || pages > PAGE_COUNT || (!info && v.page >= pages))
                 fz_throw(ctx, FZ_ERROR_LIMIT, "invalid page count or index");
+#ifdef KL_ANDROID_PAGES
+            if (text) {
+                if (strcmp(extension, ".pdf")) fz_throw(ctx, FZ_ERROR_FORMAT, "expected PDF");
+                failed = search_pages(ctx, doc, pages);
+            } else
+#endif
             if (info) {
                 printf("%d\n", pages);
                 metadata(ctx, doc, FZ_META_INFO_TITLE);

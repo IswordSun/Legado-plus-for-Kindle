@@ -1,5 +1,5 @@
 // Selectors and parsed documents belong to a single QuickJS evaluation.
-use crate::parser::{html, jsonpath, rule_analyzer, rule_engine};
+use super::super::{html, jsonpath, rule_analyzer, rule_engine};
 use rquickjs::{function::Opt, Ctx, Exception, Function};
 use scraper::ElementRef;
 use serde_json::{json, Value};
@@ -46,8 +46,8 @@ pub(super) fn query(
         super::JS_REQUIRES_WEBVIEW.with(|flag| flag.set(true));
         return Err(Exception::throw_message(&ctx, "the book source requires a WebView"));
     }
-    let (selector, replace) = rule.split_at(rule.find("##").unwrap_or(rule.len()));
-    let selector = selector.trim();
+    let (selector, replace) = rule_analyzer::split_field_replacement(rule);
+    let replace = replace.unwrap_or_default();
     let elements = matches!(kind.as_str(), "element" | "elements");
     let json = input.starts_with(['{', '[']).then(|| serde_json::from_str::<Value>(input).ok()).flatten();
     let mut values = if let Some(path) = html::explicit_xpath(selector)
@@ -372,7 +372,9 @@ fn open_dom(ctx: Ctx<'_>, page: RowDocument, used: Rc<Cell<usize>>, row: Option<
 
 pub(super) fn loader(ctx: Ctx<'_>, row: Option<(RowDocument, RowSelection)>,
                      saved: Option<SavedRows>) -> rquickjs::Result<Function<'_>> {
-    let factory: Function = ctx.eval(include_str!("kindle_script_selectors.js"))?;
+    use super::script_value::Builtin;
+    static SELECTORS: Builtin = Builtin::new(include_str!("script_selectors.js"));
+    let factory: Function = SELECTORS.eval(&ctx)?;
     let used = Rc::new(Cell::new(0));
     let open = Function::new(ctx, move |ctx, input: Option<String>| {
         if let Some(input) = input {

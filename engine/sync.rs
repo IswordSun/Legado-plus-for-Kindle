@@ -19,6 +19,8 @@ const SHELF_DOMAIN: &str = "shelf_data_v1";
 const ORDER_DOMAIN: &str = "shelf_order_v1";
 #[path = "kindle_sync_editions.rs"]
 mod editions;
+#[path = "kindle_reading_resources.rs"]
+pub(super) mod resources;
 pub(super) use editions::{all_bindings, choose_edition};
 const COVERS_DOMAIN: &str = "shelf_covers_v1";
 const COVER_BATCH: usize = 16;
@@ -54,11 +56,13 @@ struct SyncContent {
     library: bool,
     shelf_data: bool,
     annotations: bool,
+    fonts: bool,
+    dictionaries: bool,
 }
 
 impl Default for SyncContent {
     fn default() -> Self {
-        Self { library: true, shelf_data: true, annotations: true }
+        Self { library: true, shelf_data: true, annotations: true, fonts: false, dictionaries: false }
     }
 }
 
@@ -822,12 +826,17 @@ impl Connection {
         self.android_progress.as_ref().map_or("legado", |options| options.directory.as_str())
     }
 
-    pub(super) fn open(self) -> Result<(WebDavClient, String)> {
-        let config = self;
-        let url = Url::parse(&config.url).map_err(|_| "invalid WebDAV URL")?;
+    fn destination(&self) -> Result<(Url, String)> {
+        let url = Url::parse(&self.url).map_err(|_| "invalid WebDAV URL")?;
         if url.host().is_none() || !url.username().is_empty() || url.password().is_some() ||
             url.query().is_some() || url.fragment().is_some() { return Err("invalid WebDAV URL".into()); }
-        let account = digest(&serde_json::to_vec(&(url.as_str().trim_end_matches('/'), &config.username))?);
+        let account = digest(&serde_json::to_vec(&(url.as_str().trim_end_matches('/'), &self.username))?);
+        Ok((url, account))
+    }
+
+    pub(super) fn open(self) -> Result<(WebDavClient, String)> {
+        let config = self;
+        let (url, account) = config.destination()?;
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8)).build()?;
         let dav = WebDavClient::new(client, WebDavConfig {
@@ -835,7 +844,8 @@ impl Connection {
             root_dir: "kindle-legado".into(), allow_http: config.allow_http,
             enabled_domains: vec![DOMAIN.into(), SHELF_DOMAIN.into(), ORDER_DOMAIN.into(), COVERS_DOMAIN.into(), editions::DOMAIN.into(),
                                   sync_annotations::DOMAIN.into(), reading_stats::DOMAIN.into(), sync_edits::BOOKS.into(),
-                                  sync_edits::SOURCES.into(), sync_edits::COVERS.into()],
+                                  sync_edits::SOURCES.into(), sync_edits::COVERS.into(),
+                                  resources::FONTS.into(), resources::DICTIONARIES.into()],
             deferred_domains: Vec::new(),
         }, config.password)?;
         Ok((dav, account))
@@ -845,17 +855,18 @@ impl Connection {
 pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progress: &Path,
                          background: bool, shelf_data: bool, checkpoint: bool) -> Result<Value> {
     let content = SyncContent::load(config)?;
-    let Some(config) = Connection::load(config)? else {
+    let Some(connection) = Connection::load(config)? else {
         return Ok(json!({"status": "unconfigured"}));
     };
-    if background && !config.auto_sync { return Ok(json!({"status": "disabled"})); }
+    if background && !connection.auto_sync { return Ok(json!({"status": "disabled"})); }
     let shelf_pass = shelf_data;
     let shelf_data = content.shelf_data && shelf_data && !checkpoint;
-    if !content.library && !content.annotations && !shelf_data {
+    let assets = !checkpoint && (shelf_pass || !background) && (content.fonts || content.dictionaries);
+    if !content.library && !content.annotations && !shelf_data && !assets {
         return Ok(json!({"status": "no_content"}));
     }
     if !progress.is_absolute() { return Err("invalid bookmark directory".into()); }
-    let (dav, account) = config.open()?;
+    let (dav, account) = connection.open()?;
     let library = async {
         if content.library {
             sync_connected(state, progress, &dav, account.clone(), background, checkpoint).await
@@ -927,6 +938,11 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
             eprintln!("WebDAV reading statistics: {error}");
             json!({"status":"failed"})
         });
+    }
+    if assets {
+        // Large uploads run only in the idle publisher, or on explicit sync.
+        if background { result["resourcesPending"] = true.into(); }
+        else { result["resources"] = resources::sync_selected(state, &dav, &content, config, &account, false).await; }
     }
     Ok(result)
 }
@@ -1629,9 +1645,16 @@ async fn receive_file(state: &Path, response: reqwest::Response, filename: &str)
 }
 
 pub(super) async fn receive_file_with_progress(
-    state: &Path, mut response: reqwest::Response, filename: &str, mut progress: impl FnMut(u64, Option<u64>),
+    state: &Path, response: reqwest::Response, filename: &str, progress: impl FnMut(u64, Option<u64>),
 ) -> Result<ReceivedBook> {
     let limit = local_books::file_limit(Path::new(filename)).ok_or("unsupported format")?;
+    receive_stream(state, response, Some(filename), limit, progress).await
+}
+
+async fn receive_stream(
+    state: &Path, mut response: reqwest::Response, book: Option<&str>, limit: u64,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<ReceivedBook> {
     let expected = response.content_length();
     if expected.is_some_and(|length| length == 0 || length > limit) {
         return Err("invalid WebDAV book size".into());
@@ -1646,7 +1669,10 @@ pub(super) async fn receive_file_with_progress(
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error.into()),
     }
-    let budget = |written| local_books::transfer_budget(&library, Path::new(filename), written);
+    let budget = |written| match book {
+        Some(name) => local_books::transfer_budget(&library, Path::new(name), written),
+        None => local_books::transfer_space(&library, written, 1),
+    };
     const CHECK_INTERVAL: u64 = 1024 * 1024;
     let available = budget(0)?;
     let mut checked_until = available.min(CHECK_INTERVAL);
@@ -1713,11 +1739,17 @@ async fn publish_book_filename(dav: &WebDavClient, hash: &str, filename: &str) -
 
 pub(super) async fn publish_originals(state: &Path, config: &Path) -> Result<Value> {
     let content = SyncContent::load(config)?;
-    let Some(config) = Connection::load(config)? else { return Ok(json!({"status":"unconfigured"})); };
-    if !config.auto_sync || !content.library { return Ok(json!({"status":"disabled"})); }
-    let directory = config.android_directory().to_owned();
-    let (dav, account) = config.open()?;
+    let Some(connection) = Connection::load(config)? else { return Ok(json!({"status":"unconfigured"})); };
+    if !connection.auto_sync || !(content.library || content.fonts || content.dictionaries) {
+        return Ok(json!({"status":"disabled"}));
+    }
+    let directory = connection.android_directory().to_owned();
+    let (dav, account) = connection.open()?;
     let _lock = state_lock(state, "kindle-webdav-originals.lock")?;
+    let resources = if content.fonts || content.dictionaries {
+        Some(resources::sync_selected(state, &dav, &content, config, &account, true).await)
+    } else { None };
+    if !content.library { return Ok(json!({"status":"synced","uploaded":0,"resources":resources})); }
     let path = state.join("kindle-webdav-originals.json");
     let profile = digest(&serde_json::to_vec(&(account, &directory))?);
     let (stored, mut published): (String, BTreeSet<String>) = load(&path, MAX_RESPONSE)?.unwrap_or_default();
@@ -1746,7 +1778,9 @@ pub(super) async fn publish_originals(state: &Path, config: &Path) -> Result<Val
         published.insert(hash.into());
         save(&path, &(&profile, &published))?;
     }
-    Ok(json!({"status":"synced", "uploaded":uploaded}))
+    let mut result = json!({"status":"synced", "uploaded":uploaded});
+    if let Some(resources) = resources { result["resources"] = resources; }
+    Ok(result)
 }
 
 async fn shared_book(state: &Path, dav: &WebDavClient, directory: &str, filename: &str)

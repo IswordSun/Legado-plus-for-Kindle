@@ -26,7 +26,9 @@ typedef struct {
     int width, height, margin, top, bottom;
     int normalize_txt_indent; /* Draw imported TXT paragraph indents from the reader style. */
     int balance_prose; /* Reader chapters with a pinned header and footer. */
-    int epub_word_spacing;
+    int epub_word_spacing,vertical_rl;
+    const size_t *flow_breaks;
+    size_t flow_count;
     const uint8_t *epub_soft_wraps; // borrowed chapter byte mask
     int use_body_for_translation; /* Imported EPUB translation follows the selected body font. */
     const kl_core_epub_anchor_span *epub_anchors; size_t epub_anchor_count;
@@ -65,6 +67,21 @@ int kl_core_reader_open_epub(kl_core_reader *r,const char *text,size_t len,const
    paginating. Close the prepared reader if any step fails. */
 int kl_core_reader_prepare(kl_core_reader *r,const char *text,size_t len,const kl_core_reader_style *style,int w,int h);
 int kl_core_reader_initial_layout(kl_core_reader *r);
+static inline int kl_core_reader_vertical(const kl_core_reader *r){
+    if(!r->flow_count||!r->layout.pages||r->page>=r->layout.page_count)return r->vertical_rl;
+    return kl_core_vertical_at(r->vertical_rl,r->flow_breaks,r->flow_count,r->layout.pages[r->page].start);
+}
+/* Layout measures inline and block offsets. Chrome stays in screen coordinates. */
+static inline void kl_core_reader_screen_box(const kl_core_reader *r,int *x,int *y,int *w,int *h) {
+    if(!kl_core_reader_vertical(r))return;
+    int left=r->width-r->margin-(*y-r->top)-*h,top=r->top+*x-r->margin,width=*h;
+    *x=left;*y=top;*h=*w;*w=width;
+}
+static inline void kl_core_reader_layout_point(const kl_core_reader *r,int *x,int *y) {
+    if(!kl_core_reader_vertical(r))return;
+    int left=r->margin+*y-r->top;
+    *y=r->top+r->width-r->margin-1-*x;*x=left;
+}
 extern const kl_core_heading_style kl_core_chapter_opening_style;
 void kl_core_reader_prefer_heading_font(kl_core_reader *r,const char *menu_font);
 int kl_core_reader_chapter_opening_visible(const kl_core_reader *r);
@@ -77,6 +94,8 @@ int kl_core_reader_set_glyph_styles(kl_core_reader *r,const kl_core_glyph_style_
 /* Font-file metadata for the background EPUB page estimate cache. */
 uint64_t kl_core_reader_publisher_font_identity(void);
 int kl_core_reader_glyph_advance(kl_core_reader *r,kl_core_font *face,size_t byte,uint32_t cp);
+typedef struct { int shift,width; } kl_core_column_band;
+int kl_core_reader_measure_glyph(kl_core_reader *r,kl_core_font *face,size_t byte,uint32_t cp,kl_core_column_band *band);
 int kl_core_reader_set_images(kl_core_reader *r,kl_core_layout_image *images,size_t count);
 /* 1-based body image at a point, using the actual painted rectangle. */
 size_t kl_core_reader_picture_at(const kl_core_reader *r,int x,int y,int *width,int *height);

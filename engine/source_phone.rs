@@ -1,8 +1,11 @@
 //! Browser actions are installed only during interactive source login.
+#[path = "kindle_script_library_fetch.rs"]
+pub(crate) mod library_fetch;
 #[path = "kindle_source_grant.rs"]
 mod grant;
 #[path = "kindle_source_web.rs"]
 mod web;
+pub(super) use web::authorization::recheck;
 use super::{session, side_channel};
 use base64::Engine;
 use reqwest::Url;
@@ -280,6 +283,13 @@ fn prompt(raw: &str, mode: &str) -> anyhow::Result<String> {
                         || answer.starts_with(b"cookie "))))
     );
     Ok(String::from_utf8(answer)?)
+}
+
+pub(super) fn authorize(plan: super::web_auth::Plan) -> Result<cookie_store::CookieStore, &'static str> {
+    let result = std::thread::Builder::new()
+        .spawn(move || web::authorization::run(plan)).map_err(|_| "webAuthFailed")?
+        .join().map_err(|_| "webAuthFailed")?;
+    result.map_err(|e| if e.is::<web::Unsupported>() { "webUnsupported" } else { "webAuthFailed" })
 }
 
 pub(super) fn link(raw: &str) -> &'static str {

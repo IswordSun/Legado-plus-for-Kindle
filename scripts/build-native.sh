@@ -117,6 +117,7 @@ if [ "$target" != host ]; then
     cp "$root/device/assets/"*.png "$staging/assets/"
     gzip -dc "$root/device/data/cedict.tsv.gz" > "$staging/assets/cedict.tsv"
     cp "$root/device/data/cedict-NOTICE.txt" "$root/native/data/opencc-LICENSE.txt" "$staging/assets/"
+    cp "$root/device/data/LegadoRareHan.ttf" "$root/device/data/LegadoRareHan-NOTICE.txt" "$staging/assets/"
     cp "$root/device/mesquito/"{manifest.json,index.html,start-store.sh} "$root/.build/device/apps/tech.isword.legado/"
     cp "$root/device/assets/launch-icon.png" "$root/.build/device/apps/tech.isword.legado/icon.png"
     cp "$assets/LXGWWenKai-Regular.ttf" "$fonts/"

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{Read, Write},
     os::fd::FromRawFd,
     os::unix::net::UnixStream,
@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "kindle_web_auth.rs"]
+mod web_auth;
 #[path = "kindle_source_phone.rs"]
 pub(crate) mod phone;
 
@@ -117,17 +119,15 @@ pub(super) fn verification<'js>(
         .unwrap_or_default();
     prompt(&site).map_err(|_| Exception::throw_message(&ctx, "verification unavailable"))
 }
-fn code(s: &str) -> &str {
-    let s = s.trim();
-    s.strip_prefix("@js:")
-        .or_else(|| s.strip_prefix("<js>")?.strip_suffix("</js>"))
-        .unwrap_or(s)
-}
+#[path = "kindle_login_form.rs"]
+mod login_form;
+use login_form::{code, collect_input, is_v2, rejected, render, Action, MAX_FRAME, MAX_STEPS};
+
 pub fn kind(ui: Option<&str>, url: Option<&str>, check: Option<&str>) -> Option<&'static str> {
     let url = url.unwrap_or_default().trim();
     if ui.is_some_and(|v| !v.trim().is_empty()) {
         Some("loginForm")
-    } else if url.starts_with("https://") || url.starts_with("http://") {
+    } else if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/") && !url.starts_with("//") || url.starts_with("./") {
         Some("loginWeb")
     } else if !url.is_empty() {
         Some("loginForm")
@@ -297,150 +297,6 @@ fn evaluate(
     value?
 }
 
-fn is_v2(ui: &str) -> bool {
-    ui.starts_with('{')
-        && serde_json::from_str::<Value>(ui)
-            .ok()
-            .is_some_and(|v| v["version"] == 2)
-}
-
-fn controls(
-    source: &BookSource,
-    path: &Path,
-    state: &Value,
-    v2: bool,
-) -> anyhow::Result<Vec<Value>> {
-    let ui = source.login_ui.as_deref().unwrap_or_default().trim();
-    let mut rows = if ui.is_empty() {
-        vec![
-            json!({"name":"账号","type":"text"}),
-            json!({"name":"密码","type":"password"}),
-        ]
-    } else if let Ok(items) = serde_json::from_str::<Vec<Value>>(ui) {
-        items
-    } else {
-        let body = if ui.starts_with('[') {
-            format!("({})", ui.trim_end_matches(';'))
-        } else if v2 {
-            "loginUi(__loginState)".to_owned()
-        } else {
-            code(ui).to_owned()
-        };
-        let raw = evaluate(
-            source,
-            path,
-            &format!("eval(String(source.loginUrl));\n{body}"),
-            &json!({}),
-            state,
-        )?;
-        anyhow::ensure!(raw.len() <= MAX_FRAME);
-        let mut value: Value = serde_json::from_str(&raw)?;
-        if value.is_object() {
-            value = if value["rows"].is_array() {
-                value["rows"].take()
-            } else {
-                value["items"].take()
-            };
-        }
-        serde_json::from_value(value)?
-    };
-    anyhow::ensure!(rows.len() <= 95);
-    if v2 {
-        validate_rows(&rows)?;
-    } else if !rows.iter().any(|i| i["type"] == "button") {
-        rows.push(json!({"type":"button","name":"登录","action":"login()"}));
-    }
-    Ok(rows)
-}
-
-// Display names identify native inputs, while keys identify the same
-// inputs in loginAction. Neither mapping may be ambiguous.
-fn validate_rows(rows: &[Value]) -> anyhow::Result<()> {
-    let (mut keys, mut actions, mut names) = (HashSet::new(), HashSet::new(), HashSet::new());
-    for item in rows {
-        let ty = item["type"].as_str().unwrap_or_default();
-        match ty {
-            "label" => continue,
-            "button" => (),
-            "text" | "password" | "select" | "toggle" => {
-                let key = item["key"].as_str().unwrap_or_default();
-                anyhow::ensure!(!key.trim().is_empty() && key.len() <= 180 && keys.insert(key));
-                anyhow::ensure!(names.insert(item["name"].as_str()));
-                if ty == "select" {
-                    anyhow::ensure!(item["options"].as_array().is_some_and(|opts| {
-                        (1..=24).contains(&opts.len())
-                            && opts
-                                .iter()
-                                .all(|v| v.as_str().is_some_and(|s| s.len() <= 96))
-                    }));
-                }
-            }
-            _ => anyhow::bail!("unknown login control"),
-        }
-        if ty == "button" || (matches!(ty, "toggle" | "select") && !item["action"].is_null()) {
-            let action = item["action"].as_str().unwrap_or_default();
-            anyhow::ensure!(!action.trim().is_empty() && actions.insert(action));
-        }
-    }
-    anyhow::ensure!(!actions.is_empty());
-    Ok(())
-}
-
-fn render(items: &[Value], v2: bool) -> anyhow::Result<Vec<Value>> {
-    items
-        .iter()
-        .map(|item| {
-            let name = item["name"].as_str().unwrap_or_default();
-            anyhow::ensure!(
-                !name.trim().is_empty() && name.len() <= 180 && !name.chars().any(char::is_control)
-            );
-            let options: Vec<_> = item["options"]
-                .as_array()
-                .or_else(|| item["chars"].as_array())
-                .into_iter()
-                .flatten()
-                .take(24)
-                .filter_map(Value::as_str)
-                .filter(|v| v.len() <= 96)
-                .collect();
-            let field = match item["type"].as_str().unwrap_or("text") {
-                "toggle" if !v2 && !options.is_empty() => "select",
-                "button" => "button",
-                "password" => "password",
-                "toggle" | "switch" => "toggle",
-                "label" | "textView" => "label",
-                "select" => "select",
-                _ if name.contains("密码") || name.to_ascii_lowercase().contains("token") => {
-                    "password"
-                }
-                _ => "text",
-            };
-            let default = if field == "password" {
-                ""
-            } else {
-                item["default"]
-                    .as_str()
-                    .or_else(|| item["value"].as_str())
-                    .or_else(|| options.first().copied())
-                    .unwrap_or(if field == "toggle" { "false" } else { "" })
-            };
-            let trigger = v2 && matches!(field, "select" | "toggle") && item["action"].is_string();
-            // The phone is only a keyboard. Never let it choose a script,
-            // register a new account, or answer a later verification step.
-            let account_login = !v2 && field == "button" && matches!(
-                code(item["action"].as_str().unwrap_or("login()")).trim().trim_end_matches(';').trim(),
-                "login()" | "login(true)"
-            );
-            Ok(
-                json!({"name":name,"type":field,"options":options, "trigger":trigger,"accountLogin":account_login,
-            "value": if default.len() <= 512 { default } else { "" }}),
-            )
-        })
-        .collect()
-}
-
-const MAX_FRAME: usize = 192 * 1024;
-const MAX_STEPS: usize = 16;
 
 // The UI only sees display fields and a layout id. Keep state, scripts,
 // provisional cookies and authentication headers in this single worker.
@@ -470,43 +326,6 @@ fn ask_form(form: Value, revision: &str, layout: &str) -> anyhow::Result<(usize,
     Ok((index as usize, response["form"].take()))
 }
 
-fn collect_input(
-    items: &[Value],
-    safe: &[Value],
-    form: &Value,
-    v2: bool,
-    plain: bool,
-) -> anyhow::Result<Value> {
-    let mut fields = serde_json::Map::new();
-    for (item, original) in safe.iter().zip(items) {
-        if item["type"] == "button" || item["type"] == "label" {
-            continue;
-        }
-        let name = item["name"].as_str().unwrap();
-        let value = form.get(name).and_then(Value::as_str).unwrap_or_default();
-        anyhow::ensure!(value.len() <= 1024);
-        if v2 && item["type"] == "toggle" {
-            anyhow::ensure!(matches!(value, "true" | "false"));
-        }
-        if v2 && item["type"] == "select" {
-            anyhow::ensure!(item["options"]
-                .as_array()
-                .is_some_and(|opts| opts.iter().any(|opt| opt == value)));
-        }
-        let key = if v2 {
-            original["key"].as_str().unwrap_or(name)
-        } else {
-            name
-        };
-        fields.insert(key.to_owned(), json!(value));
-    }
-    if plain {
-        fields.insert("username".into(), fields["账号"].clone());
-        fields.insert("password".into(), fields["密码"].clone());
-    }
-    Ok(Value::Object(fields))
-}
-
 fn perform(
     source: &BookSource,
     path: &Path,
@@ -514,29 +333,40 @@ fn perform(
     fields: &Value,
     state: &Value,
 ) -> anyhow::Result<String> {
-    let script = format!(
-        r#"
-        source.removeLoginInfo();
-        source.putLoginInfo(__loginFields);
-        var result = source.getLoginInfoMap();
-        result.put = function(k,v) {{ source.putLoginInfo(String(k),String(v)); }};
-        result.containsKey = function(k) {{ return result.get(k) != null; }};
-        eval(String(source.loginUrl));
-        source.login = function() {{ return login(); }};
-        {command}
-    "#
-    );
+    let script = login_form::submit_script(command);
     SUBMITTING.with(|flag| flag.set(true));
     let result = evaluate(source, path, &script, fields, state);
     SUBMITTING.with(|flag| flag.set(false));
     result
 }
 
-fn rejected(value: &Value) -> bool {
-    value == false
-        || !value["error"].is_null()
-        || value["success"] == false
-        || value["login"] == false
+#[derive(Debug, thiserror::Error)]
+#[error("source login status unavailable")]
+pub struct StatusUnavailable;
+
+pub(crate) async fn recover_read(
+    source: &BookSource, read: session::LoginRead, landed: String, backoff: std::path::PathBuf,
+) -> anyhow::Result<bool> {
+    let site = source.book_source_url.clone();
+    let entry = source.login_url.clone().unwrap_or_default();
+    let config = source.login_web_auth.clone();
+    tokio::task::spawn_blocking(move || {
+        read.recover(&landed, |requested, jar| {
+            let Some(config) = config else { return Ok(None) };
+            let Ok(plan) = web_auth::Plan::new(&site, entry.trim(), &config, false) else { return Ok(None) };
+            if [&plan.check, &plan.start, &plan.callback].iter().any(|u| u.path() == requested.path()) {
+                return Ok(None);
+            }
+            phone::recheck(&plan, jar)
+        })
+    }).await?.map_err(|error| {
+        if let Some(limit) = error.downcast_ref::<crate::crawler::fetcher::SourceHttpRateLimited>() {
+            limit.store(&backoff);
+            error
+        } else {
+            StatusUnavailable.into()
+        }
+    })
 }
 
 pub fn run(
@@ -554,15 +384,30 @@ pub fn run(
         source.login_url.as_deref(),
         source.login_check_js.as_deref(),
     );
-    let reply = |outcome: &str| json!({"kind":mode, "status":status(key), "outcome":outcome});
+    let web = mode == Some("loginWeb") && source.login_web_auth.is_some();
+    let reply = |outcome: &str| json!({"kind":mode, "status":status(key), "outcome":outcome, "webAuth":web});
     if action == "logout" {
         session::forget(key);
         return Ok(reply("logout"));
     }
     if mode == Some("loginWeb") && action == "open" {
-        return Ok(reply(phone::link(
-            source.login_url.as_deref().unwrap_or_default().trim(),
-        )));
+        let entry = source.login_url.as_deref().unwrap_or_default().trim();
+        if let Some(config) = &source.login_web_auth {
+            let Ok(plan) = web_auth::Plan::new(key, entry, config, false) else {
+                return Ok(reply("invalidAuth"));
+            };
+            if source.enabled_cookie_jar == Some(false) { return Ok(reply("invalidAuth")); }
+            let attempt = session::LoginAttempt::begin(key)?;
+            match phone::authorize(plan) {
+                Ok(store) => {
+                    attempt.commit_web(&store)?;
+                    return Ok(reply("success"));
+                }
+                Err(outcome) => return Ok(reply(outcome)),
+            }
+        }
+        let target = url::Url::parse(key).and_then(|base| base.join(entry));
+        return Ok(reply(phone::link(target.as_ref().map(|u| u.as_str()).unwrap_or(entry))));
     }
     if mode != Some("loginForm") || action == "status" {
         return Ok(reply("info"));
@@ -575,7 +420,10 @@ pub fn run(
     let attempt = session::LoginAttempt::begin(key)?;
     let mut state = json!({});
     let mut retry = false;
-    let mut items = controls(source, path, &state, v2)?;
+    let controls = |state: &Value| {
+        login_form::controls(ui, v2, |script| evaluate(source, path, script, &json!({}), state))
+    };
+    let mut items = controls(&state)?;
     for step in 0..MAX_STEPS {
         let hash = super::md5_hex(&serde_json::to_string(&(step, &items))?);
         let safe = render(&items, v2)?;
@@ -596,22 +444,11 @@ pub fn run(
                 form.clone(),
             )
         };
-        let button = items
-            .get(index)
-            .filter(|b| b["type"] == "button" || safe[index]["trigger"] == true)
-            .ok_or_else(|| anyhow::anyhow!("unknown button"))?;
-        let name = button["action"].as_str().unwrap_or("login()");
-        if name.starts_with("https://") || name.starts_with("http://") {
-            return Ok(reply(phone::link(name)));
-        }
-        let command = if v2 {
-            format!(
-                "loginAction({}, __loginState, __loginFields)",
-                serde_json::to_string(name)?
-            )
-        } else {
-            code(name).to_owned()
+        let command = match login_form::action(&items, &safe, index, v2)? {
+            Action::Link(name) => return Ok(reply(phone::link(name))),
+            Action::Script(command) => command,
         };
+        let button = &items[index];
         let fields = collect_input(&items, &safe, &input, v2, ui.is_empty())?;
         let prior = attempt.snapshot();
         phone::take();
@@ -624,18 +461,7 @@ pub fn run(
             return Ok(reply(outcome));
         }
         let value = output?;
-        anyhow::ensure!(value.len() <= MAX_FRAME);
-        let mut result = serde_json::from_str::<Value>(&value).unwrap_or_default();
-        if v2 {
-            anyhow::ensure!(result.is_boolean() || result.is_object() || value.trim().is_empty());
-            anyhow::ensure!(result["state"].is_null() || result["state"].is_object());
-            anyhow::ensure!(result["close"].is_null() || result["close"].is_boolean());
-            anyhow::ensure!(
-                result["login"].is_null()
-                    || result["login"].is_object()
-                    || result["login"].is_boolean()
-            );
-        }
+        let mut result = login_form::parse_result(&value, v2)?;
         if rejected(&result) {
             if phone::used() {
                 return Ok(reply(phone::take().unverified()));
@@ -686,11 +512,11 @@ pub fn run(
                 return Ok(reply("interactiveRequired"));
             }
             state = result["state"].take();
-            items = controls(source, path, &state, true)?;
+            items = controls(&state)?;
             retry = false;
             continue;
         }
-        let confirmed = result == true || result["success"] == true || result["login"] == true;
+        let confirmed = login_form::confirmed(&result);
         let outcome = match phone::take() {
             phone::Handoff::None => attempt.commit(confirmed, &prior, !v2)?,
             phone::Handoff::Opened => "opened",

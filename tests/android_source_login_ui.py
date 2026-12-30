@@ -10,6 +10,22 @@ def labels():
     return [s for n, _ in nodes() for s in (n.get("text"), n.get("content-desc")) if s]
 
 
+def check_form():
+    # The login window deliberately blocks screenshots. Check visible controls,
+    # including the first action's position relative to the next account.
+    rows = {}
+    for node, (_, y) in nodes():
+        if node.get("class") == "android.widget.EditText":
+            name = node.get("content-desc")
+            if name == "密码":
+                assert node.get("password") == "true"
+            rows[name] = int(y)
+        elif node.get("text") in ("登录", "备用登录") and node.get("clickable") == "true":
+            rows[node.get("text")] = int(y)
+    assert rows["账号"] < rows["密码"] < rows["登录"] < rows["备用账号"] < rows["备用登录"]
+    print("PASS masked password and separate actions directly under each account")
+
+
 def edit(dav, field, old, value, **expected):
     before = manifest(dav)["sources"][SECOND]
     tap("分项编辑")
@@ -34,7 +50,10 @@ def run(dav):
                 detailListRule="$.rows[*]", detailContentRule="$.content")
     rules = [
         dict(bookSourceUrl=FIRST, bookSourceName="Atlas", loginUrl="function login(){}",
-             loginUi=[dict(name="账号", type="text"), dict(name="密码", type="password")],
+             loginUi=[dict(name="账号", type="text"), dict(name="密码", type="password"),
+                      dict(name="登录", type="button", action="login()"),
+                      dict(name="备用账号", type="text"),
+                      dict(name="备用登录", type="button", action="login()")],
              ruleReview=both),
         dict(bookSourceUrl=SECOND, bookSourceName="Beacon", loginUrl=SECOND+"/account",
              ruleSearch=dict(vendor="保留原值", name="book", bookList="article"),
@@ -59,10 +78,12 @@ def run(dav):
     assert not any(x.startswith("登录 ") for x in labels())
     tap("取消")
     tap("登录 Atlas")
-    control("此书源暂不支持本机登录")
+    control("请输入账号")
+    control("请输入密码")
+    control("登录")
     assert "扫描配对码" not in labels()
-    snap("source-login-form")
-    tap("知道了")
+    check_form()
+    tap("取消")
     tap("Beacon")
     control("章评")
     assert "段评" not in labels()

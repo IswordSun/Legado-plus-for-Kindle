@@ -1461,36 +1461,6 @@
  }
 
  fn normalize_list_rule(rule: &str) -> (&str, bool) {
---- a/crates/reader-core/src/parser/rule_analyzer.rs
-+++ b/crates/reader-core/src/parser/rule_analyzer.rs
-@@ -130,6 +130,27 @@
-     None
- }
-
-+pub(crate) fn requires_webview(rule: &str) -> bool {
-+    const WEB: &str = "@webjs:";
-+    if !rule.as_bytes().windows(WEB.len()).any(|part| part.eq_ignore_ascii_case(WEB.as_bytes())) {
-+        return false;
-+    }
-+    let lower = rule.to_ascii_lowercase();
-+    let mut remaining = lower.as_str();
-+    while let Some((at, tag)) = find_next_delimiter(remaining, &[WEB, "@js:", "<js>"], 0) {
-+        let tail = &remaining[at + tag.len()..];
-+        match tag {
-+            WEB => return tail.chars().take(5).count() == 5,
-+            "@js:" => return false,
-+            _ => {
-+                let Some((_, after)) = tail.split_once("</js>") else { return false; };
-+                remaining = after;
-+            }
-+        }
-+    }
-+    false
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
 --- a/crates/reader-core/src/parser/js.rs
 +++ b/crates/reader-core/src/parser/js.rs
 @@ -1,4 +1,5 @@
@@ -3180,26 +3150,6 @@
      apply_legado_regex_with_footnotes(text, regex_part, None)
  }
 
---- a/crates/reader-core/src/parser/rule_analyzer.rs
-+++ b/crates/reader-core/src/parser/rule_analyzer.rs
-@@ -85,11 +85,13 @@
-     let mut escaped = false;
-
-     for (idx, ch) in rule.char_indices().filter(|(idx, _)| *idx >= from) {
-+        // A literal bracket in a script regex or a CSS selector must not
-+        // hide later rule delimiters. Honor escapes outside quotes too.
-+        if escaped {
-+            escaped = false;
-+            continue;
-+        }
-         if let Some(active_quote) = quote {
--            if escaped {
--                escaped = false;
--                continue;
--            }
-             if ch == '\\' {
-                 escaped = true;
-                 continue;
 --- a/crates/reader-core/src/crawler/http_client.rs
 +++ b/crates/reader-core/src/crawler/http_client.rs
 @@ -224,15 +224,15 @@
@@ -6122,138 +6072,6 @@
          index: index as i32,
          tag,
          is_vip,
---- a/crates/reader-core/src/parser/html.rs
-+++ b/crates/reader-core/src/parser/html.rs
-@@ -1,3 +1,6 @@
-+#[path = "kindle_jsoup.rs"]
-+mod jsoup;
-+
- use scraper::{ElementRef, Html, Selector};
- use std::collections::HashSet;
- use std::fmt::{self, Write};
-@@ -72,30 +75,8 @@
-         return selector[4..].to_string();
-     }
-
--    // Already CSS selector format (index will be stripped in parse_selector_with_index)
--    if selector.starts_with('.') {
--        return selector.to_string();
--    }
--
--    if selector.starts_with('#') || selector.starts_with('[') {
--        return selector.to_string();
--    }
--
--    // Default: treat as class if it doesn't look like a tag
--    if selector
--        .chars()
--        .next()
--        .map(|c| c.is_alphabetic())
--        .unwrap_or(false)
--    {
--        let parts: Vec<&str> = selector.split_whitespace().collect();
--        if parts.len() > 1 {
--            return format!(".{}", parts.join("."));
--        }
--        return selector.to_string();
--    }
--
--    selector.to_string()
-+    // Only "class." joins class names. In bare CSS, whitespace is a descendant combinator.
-+    selector.to_owned()
- }
-
- fn parse_selector_with_index(selector: &str) -> ParsedSelector {
-@@ -235,7 +216,7 @@
-     selector: &ParsedSelector,
- ) -> Vec<ElementRef<'a>> {
-     let matches = match &selector.base {
--        SelectorBase::Css(css_selector) => select_css_from_element(el, css_selector),
-+        SelectorBase::Css(css_selector) => select_css_in_scope(el, css_selector),
-         SelectorBase::Children => child_elements(el),
-         SelectorBase::Text(text) => select_by_text_from_element(el, text),
-     };
-@@ -243,19 +224,14 @@
- }
-
- fn select_css<'a>(doc: &'a Html, css_selector: &str) -> Vec<ElementRef<'a>> {
-+    if css_selector.contains(['=', ':']) {
-+        return jsoup::select(css_selector, doc.tree.nodes().filter_map(ElementRef::wrap), None);
-+    }
-     let sel = match Selector::parse(css_selector) {
-         Ok(s) => s,
-         Err(_) => return vec![],
-     };
-     doc.select(&sel).collect()
--}
--
--fn select_css_from_element<'a>(el: ElementRef<'a>, css_selector: &str) -> Vec<ElementRef<'a>> {
--    let sel = match Selector::parse(css_selector) {
--        Ok(s) => s,
--        Err(_) => return vec![],
--    };
--    el.select(&sel).collect()
- }
-
- fn child_elements<'a>(el: ElementRef<'a>) -> Vec<ElementRef<'a>> {
-@@ -434,8 +410,11 @@
--fn select_css_in_scope<'a>(scope: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
-+pub(super) fn select_css_in_scope<'a>(scope: ElementRef<'a>, selector: &str) -> Vec<ElementRef<'a>> {
-     // An explicit extraction with no selector reads the element selected by the list rule.
-     if selector.is_empty() {
-         return vec![scope];
-     }
-+    if selector.contains(['=', ':']) {
-+        return jsoup::select(selector, scope.descendants().filter_map(ElementRef::wrap), Some(scope));
-+    }
-     let Ok(selector) = Selector::parse(selector) else {
-         return Vec::new();
-     };
-@@ -450,6 +429,30 @@
-         return combine_list_parts(selector, |part| select_css(doc, part));
-     }
-     combine_list_parts(rule, |part| select_legacy_list(doc, part))
-+}
-+
-+/// Keep the selected nodes themselves, including attributes and table cells.
-+/// Copy the union in rule order. Overlapping selectors must not multiply a
-+/// large subtree, and nested markup must not consume the call stack.
-+pub(super) fn selected_document(doc: &Html, rule: &str) -> Html {
-+    let mut result = Html::new_document();
-+    let root = result.tree.root().id();
-+    let matches = select_list(doc, rule);
-+    let multiple = matches.len() > 1;
-+    let mut seen = HashSet::new();
-+    let mut pending = Vec::new();
-+    for element in matches {
-+        pending.push((root, *element));
-+        while let Some((parent, node)) = pending.pop() {
-+            if multiple && !seen.insert(node.id()) {
-+                continue;
-+            }
-+            // Parent IDs are always from result, never from the source tree.
-+            let id = result.tree.get_mut(parent).unwrap().append(node.value().clone()).id();
-+            pending.extend(node.children().rev().map(|child| (id, child)));
-+        }
-+    }
-+    result
- }
-
- fn select_legacy_list<'a>(doc: &'a Html, rule: &str) -> Vec<ElementRef<'a>> {
-@@ -466,10 +469,9 @@
-     let mut matches = collect_matches(doc, &parse_selector_with_index(first));
-     for part in rest {
-         let selector = parse_selector_with_index(part);
--        matches = matches.into_iter().flat_map(|scope| match &selector.base {
--            SelectorBase::Css(css) => apply_indices(select_css_in_scope(scope, css), &selector),
--            _ => collect_matches_from_element(scope, &selector),
--        }).collect();
-+        matches = matches.into_iter()
-+            .flat_map(|scope| collect_matches_from_element(scope, &selector))
-+            .collect();
-     }
-     matches
- }
 --- a/crates/reader-core/src/parser/rule_engine.rs
 +++ b/crates/reader-core/src/parser/rule_engine.rs
 @@ -238,13 +238,13 @@
@@ -6572,7 +6390,7 @@
              return val;
          }
 
-@@ -1682,52 +1708,54 @@
+@@ -1682,52 +1708,53 @@
          return None;
      }
 
@@ -6635,8 +6453,7 @@
 +}
 +
 +fn split_field_replacement(rule: &str) -> (&str, Option<&str>) {
-+    find_next_delimiter(rule, &["##"], 0)
-+        .map_or((rule.trim(), None), |(at, _)| (rule[..at].trim(), Some(&rule[at..])))
++    super::rule_analyzer::split_field_replacement(rule)
 +}
 +
 +// Search rows and document metadata both allow a replacement before a
@@ -6673,7 +6490,7 @@
  }
 
  fn eval_field_html_doc_with_ctx(
-@@ -1736,8 +1764,18 @@
+@@ -1736,8 +1763,18 @@
      base_url: &str,
      ctx: &mut Variables,
  ) -> Option<String> {
@@ -6693,7 +6510,7 @@
      });
      let rule = field.trim();
      if rule.is_empty() { return None; }
-@@ -1747,45 +1785,23 @@
+@@ -1747,45 +1784,23 @@
          return (!value.is_empty()).then_some(value);
      }
 
@@ -6756,7 +6573,7 @@
  }
 
  #[cfg(test)]
-@@ -1880,20 +1896,17 @@
+@@ -1880,20 +1895,17 @@
          return (!value.is_empty()).then_some(value);
      }
 
@@ -6788,7 +6605,7 @@
 
      // When pure is empty and there is JS, use the full JSON as input so that
      // java.getString / java.get can extract fields from the response body.
-@@ -1909,24 +1922,29 @@
+@@ -1909,24 +1921,29 @@
          } else {
              "".to_string()
          }
@@ -9845,83 +9662,6 @@
  pub mod kindle_java_regex;
  mod kindle_toc_pages;
  #[cfg(unix)]
---- a/crates/reader-core/src/parser/html.rs
-+++ b/crates/reader-core/src/parser/html.rs
-@@ -478,10 +478,11 @@
-
- /// Convert marked-up chapter fragments into the reader's plain-text paragraphs.
- pub(super) fn chapter_plain_text(
--    content: String, preserve_nbsp: bool, keep_markup: bool,
--) -> (String, Option<String>) {
-+    content: String, preserve_nbsp: bool, keep_markup: bool, page: Option<(&str, usize)>,
-+) -> crate::kindle_illustrations::ChapterPage {
-+    use crate::kindle_illustrations::{Pending, LABEL, MAX_PICTURES};
-     if !content.contains('<') || !content.contains('>') {
--        return (content, None);
-+        return (content, None, Vec::new());
-     }
-
-     let fragment = Html::parse_fragment(&content);
-@@ -493,6 +494,14 @@
-         .collect();
-     let mut has_markup = false;
-     let mut output = String::new();
-+    let mut text = String::new();
-+    let mut images = Vec::new();
-+    let mut prose = crate::kindle_illustrations::Prose::default();
-+    let mut append = |text: &mut String, images: &mut [Pending], fragment: &str| {
-+        let normalized = fragment.replace(
-+            |c| matches!(c, '\u{2002}' | '\u{2003}') || (!preserve_nbsp && c == '\u{a0}'), " ");
-+        prose.append(text, images, &normalized);
-+    };
-     while let Some((node, closing_block)) = stack.pop() {
-         if closing_block {
-             output.push('\n');
-@@ -506,6 +515,18 @@
-             if matches!(tag, "script" | "style" | "template" | "noscript") {
-                 continue;
-             }
-+            if tag == "img" && images.len() < MAX_PICTURES {
-+                if let Some(mut image) = page.filter(|&(_, room)| images.len() < room).and_then(|(url, _)| Pending::from_tag(element, url)) {
-+                    append(&mut text, &mut images, &output);
-+                    output.clear();
-+                    if !text.is_empty() { text.push('\n'); }
-+                    image.span.start = text.len();
-+                    text.push_str(LABEL);
-+                    image.span.end = text.len();
-+                    images.push(image);
-+                }
-+                continue;
-+            }
-             if matches!(
-                 tag,
-                 "article" | "div" | "p" | "br" | "hr" | "h1" | "h2" | "h3" | "h4"
-@@ -520,20 +541,11 @@
-         }
-     }
-     if !has_markup {
--        return (content, None);
--    }
--
--    let text = output
--        .replace(
--            |c| matches!(c, '\u{2002}' | '\u{2003}') || (!preserve_nbsp && c == '\u{a0}'),
--            " ",
--        )
--        .lines()
--        .map(str::trim)
--        .filter(|line| !line.is_empty())
--        .collect::<Vec<_>>()
--        .join("\n");
--    (text, keep_markup.then_some(content))
-+        return (content, None, Vec::new());
-+    }
-+
-+    append(&mut text, &mut images, &output);
-+    (text, keep_markup.then_some(content), images)
- }
-
- /// Extract text from element with various Legado extractors
 --- a/crates/reader-core/src/parser/rule_engine.rs
 +++ b/crates/reader-core/src/parser/rule_engine.rs
 @@ -361,7 +361,7 @@
@@ -11106,14 +10846,6 @@
          }
 +        if source_login::active() { source_login::phone::install(&java_obj)?; }
          java_obj.set("open", Func::new(|_kind: String, _target: String, _extra: Opt<String>| -> bool { false }))?;
---- a/crates/reader-core/src/model/book_source.rs
-+++ b/crates/reader-core/src/model/book_source.rs
-@@ -164,2 +164,5 @@
-         }
-+    }
-+    if let Some(value @ (Value::Array(_) | Value::Object(_))) = obj.get("loginUi") {
-+        obj.insert("loginUi".into(), Value::String(value.to_string()));
-     }
 --- a/crates/reader-core/src/facade.rs
 +++ b/crates/reader-core/src/facade.rs
 @@ -887,2 +887,3 @@
@@ -11738,3 +11470,1414 @@
              let links = self.checked_page_js(source, || {
                  self.parser.next_content_urls(source, &response.body, &response.url, chapter_url, next_chapter)
              })??;
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1162,14 +1162,5 @@
+         let active_context = active_js_context();
+
+-        let initial = rquickjs::String::from_str(ctx.clone(), input_value)?;
+-        globals.set("input", initial.clone())?;
+-        globals.set("result", initial.clone())?;
+-        let src = match document {
+-            Some(doc) if !std::ptr::eq(doc, input_value) => rquickjs::String::from_str(ctx.clone(), doc)?,
+-            _ => initial,
+-        };
+-        globals.set("src", src)?;
+-        globals.set("base_url", base_url_value)?;
+-        globals.set("baseUrl", base_url_value)?;
++        script_value::bind(&ctx, input_value, document, base_url_value)?;
+         if let Some(key) = key {
+             globals.set("key", key)?;
+@@ -1178,7 +1169,4 @@
+             globals.set("page", page)?;
+         }
+-
+-        // Default url variable for Legado compatibility
+-        globals.set("url", base_url_value)?;
+
+         // Legado source object — provides source-scoped variables, login info, and key.
+@@ -1728,18 +1716,5 @@
+
+ fn stringify_result<'js>(ctx: rquickjs::Ctx<'js>, value: Value<'js>) -> anyhow::Result<String> {
+-    let result = if value.is_null() || value.is_undefined() {
+-        String::new()
+-    } else if let Some(s) = value.clone().into_string() {
+-        let s: rquickjs::String<'_> = s;
+-        s.to_string()
+-            .map(|value| value.to_string())
+-            .unwrap_or_default()
+-    } else {
+-        match ctx.json_stringify(value) {
+-            Ok(Some(json)) => json.to_string().unwrap_or_default(),
+-            _ => String::new(),
+-        }
+-    };
+-    Ok(result)
++    Ok(script_value::stringify(&ctx, value).unwrap_or_default())
+ }
+
+@@ -1748,61 +1723,11 @@
+ }
+
++#[path = "kindle_script_value.rs"]
++mod script_value;
++
+ fn install_legado_compat_prelude(ctx: rquickjs::Ctx<'_>) -> anyhow::Result<()> {
++    ctx.eval::<(), _>(include_str!("script_prelude.js"))?;
+     ctx.eval::<(), _>(
+         r#"
+-// Compile DOM wrappers only when the current rule actually queries a document.
+-(function (java, doc, base, load, query) {
+-    delete java.__select;
+-    delete java.__selectors;
+-    let selectors;
+-    function ensureSelectors() {
+-        if (load) {
+-            selectors = load()(java, doc, base, query);
+-            load = null;
+-        }
+-        return selectors;
+-    }
+-    for (const key of ['getString', 'getStringList', 'getElement', 'getElements', 'setContent']) {
+-        java[key] = function (...args) {
+-            ensureSelectors();
+-            return java[key](...args);
+-        };
+-    }
+-    globalThis.org = {get jsoup() { return ensureSelectors(); }};
+-    if (java.__jsonRows) {
+-        delete java.__jsonRows;
+-        globalThis.result = ensureSelectors().jsonRows(globalThis.input);
+-    } else if (java.__jsonField) {
+-        delete java.__jsonField;
+-        // Fields see their JSON row. Keep the original serialization for
+-        // JSON.parse(result), string coercion and older string operations.
+-        // Only the row is wrapped; no global prototypes or source code change.
+-        const text = globalThis.input;
+-        globalThis.result = new Proxy(JSON.parse(text), {
+-            get(target, key, receiver) {
+-                if (key === Symbol.toPrimitive ||
+-                    (key === 'toString' && !Object.prototype.hasOwnProperty.call(target, key)))
+-                    return () => text;
+-                if (key in target) return Reflect.get(target, key, receiver);
+-                const value = text[key];
+-                return typeof value === 'function' ? value.bind(text) : value;
+-            }
+-        });
+-    } else if (java.__htmlRow) {
+-        delete java.__htmlRow;
+-        // Only fields that actually read result need JS bindings for the row.
+-        const assign = value => Object.defineProperty(globalThis, 'result',
+-            {value, writable: true, configurable: true, enumerable: true});
+-        Object.defineProperty(globalThis, 'result', {
+-            configurable: true, enumerable: true, set: assign,
+-            get() {
+-                const row = ensureSelectors().fieldElement();
+-                assign(row);
+-                return row;
+-            }
+-        });
+-    }
+-})(java, src, baseUrl, java.__selectors, java.__select);
+-
+ // ── Packages stub (Android/Rhino compatibility) ──
+ if (typeof globalThis.Packages === 'undefined') {
+@@ -2210,11 +2135,6 @@
+     script: &str,
+ ) -> Result<Value<'js>, rquickjs::Error> {
+-    // Legado 书源脚本沿用 Rhino 非严格语义：未声明全局赋值（chapters = ...）、
+-    // 动态 eval(source.loginUrl) 的 var 提升等。rquickjs 默认 strict 模式会把
+-    // 未声明赋值抛成 "x is not defined"，并让 eval 获得独立作用域。
+-    let mut options = rquickjs::context::EvalOptions::default();
+-    options.strict = false;
+-    ctx.eval_with_options(script, options)
++    script_value::eval(ctx, script)
+ }
+
+ fn eval_script<'js>(ctx: rquickjs::Ctx<'js>, script: &str) -> anyhow::Result<Value<'js>> {
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -21,7 +21,7 @@
+ pub(crate) mod variables;
+ use variables::{SearchFields, Variables};
+ #[path = "kindle_list_rules.rs"]
+-mod list_rules;
++pub(super) mod list_rules;
+ use list_rules::{Rows, Scope};
+
+ // These patterns are used for every field in paginated results.
+@@ -33,67 +33,15 @@
+ #[derive(Clone, Default)]
+ pub struct RuleEngine;
+
+-#[derive(Debug, Clone, PartialEq)]
+-enum ParseMode {
+-    Css,      // CSS selector
+-    XPath,    // XPath expression
+-    JsonPath, // JSONPath expression
+-    Regex,    // Regex pattern
+-    Js,       // JavaScript
+-}
++use super::rule_analyzer::{ParseMode, strip_mode_prefix};
+
+ impl RuleEngine {
+     pub fn new() -> anyhow::Result<Self> {
+         Ok(Self)
+     }
+
+-    /// Detect the parsing mode from the rule string
+     fn detect_mode(&self, rule: &str, content: &str) -> ParseMode {
+-        let rule = rule.trim();
+-
+-        // Explicit mode forcing
+-        if html::explicit_css(rule).is_some() {
+-            return ParseMode::Css;
+-        }
+-        if html::explicit_xpath(rule).is_some() {
+-            return ParseMode::XPath;
+-        }
+-        if rule.starts_with("@json:") || rule.starts_with("@Json:") || rule.starts_with("@JSON:") {
+-            return ParseMode::JsonPath;
+-        }
+-        if rule.starts_with("@regex:") || rule.starts_with("@Regex:") {
+-            return ParseMode::Regex;
+-        }
+-        if rule.starts_with("js:") || rule.starts_with("@js:") || rule.starts_with("<js>") {
+-            return ParseMode::Js;
+-        }
+-
+-        // Auto-detect from rule prefix
+-        if rule.starts_with('/') || rule.starts_with("./") {
+-            return ParseMode::XPath;
+-        }
+-        if rule.starts_with("$.") || rule.starts_with("$[") {
+-            return ParseMode::JsonPath;
+-        }
+-        if rule.starts_with(':') {
+-            return ParseMode::Regex;
+-        }
+-
+-        // Auto-detect from content
+-        let content_trimmed = content.trim();
+-        if content_trimmed.starts_with('{') || content_trimmed.starts_with('[') {
+-            // Likely JSON content
+-            if rule.starts_with("$.") || rule.starts_with("$[") {
+-                return ParseMode::JsonPath;
+-            }
+-            // Try to parse as JSON
+-            if serde_json::from_str::<Value>(content_trimmed).is_ok() {
+-                return ParseMode::JsonPath;
+-            }
+-        }
+-
+-        // Default to CSS
+-        ParseMode::Css
++        super::rule_analyzer::detect_mode(rule, content)
+     }
+
+     /// Strip mode prefix from rule
+@@ -2046,25 +1994,6 @@
+     (rule, false)
+ }
+
+-fn strip_mode_prefix(rule: &str) -> &str {
+-    let rule = rule.trim();
+-    if let Some(rest) = rule
+-        .strip_prefix("<js>")
+-        .and_then(|s| s.strip_suffix("</js>"))
+-    {
+-        return rest;
+-    }
+-    for prefix in [
+-        "@css:", "@CSS:", "@xpath:", "@XPath:", "@XPATH:", "@json:", "@Json:", "@JSON:", "@regex:",
+-        "@Regex:", "@js:", "js:",
+-    ] {
+-        if let Some(rest) = rule.strip_prefix(prefix) {
+-            return rest;
+-        }
+-    }
+-    rule
+-}
+-
+ fn strip_js_rule(rule: &str) -> &str {
+     let rule = rule.trim();
+     if let Some(rest) = rule
+@@ -2187,15 +2116,6 @@
+         if !title.trim().is_empty() {
+             chapter.title = title;
+         }
+-    }
+-}
+-
+-fn parse_js_output_items(output: &str) -> Option<Vec<Value>> {
+-    let value = serde_json::from_str::<Value>(output.trim()).ok()?;
+-    match value {
+-        Value::Array(items) => Some(items),
+-        Value::Object(_) => Some(vec![value]),
+-        _ => None,
+     }
+ }
+
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1065,16 +1065,7 @@
+     Ok(target.take())
+ }
+
+-pub(super) enum ListOutput {
+-    Rows(RowDocument, Vec<ego_tree::NodeId>),
+-    Text(String),
+-}
+-
+-pub(super) enum ListInput<'a> {
+-    Text(&'a str),
+-    Json(&'a str),
+-    Nodes(&'a RowDocument, Vec<ego_tree::NodeId>),
+-}
++use super::rule_engine::list_rules::{ListInput, ListOutput};
+
+ pub(super) fn eval_js_list(
+     script: &str, input: ListInput<'_>, body: &str, base_url: &str, keep_rows: bool,
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -531,17 +531,7 @@
+     }
+
+     fn select_page_links(&self, rule: &str, body: &str) -> Vec<String> {
+-        extract_page_links(rule, |selector| {
+-            let stripped = self.strip_mode_prefix(selector);
+-            match self.detect_mode(selector, body) {
+-                ParseMode::JsonPath => serde_json::from_str::<Value>(body)
+-                    .map(|value| select_json_page_links(&value, stripped))
+-                    .unwrap_or_default(),
+-                ParseMode::XPath => html::select_xpath(body, stripped),
+-                ParseMode::Css => html::select_text_list(&html::parse_document(body), selector),
+-                _ => html::select_text_list(&html::parse_document(body), stripped),
+-            }
+-        })
++        extract_page_links(rule, |selector| list_rules::page_links(body, selector))
+     }
+
+     fn eval_page_links(
+@@ -1335,25 +1325,8 @@
+ }
+
+ fn page_link_script(rule: &str) -> Result<Option<(&str, &str)>, AppError> {
+-    let rule = rule.trim();
+-    let (selector, script) = if let Some(script) = rule.strip_prefix("js:") {
+-        ("", script)
+-    } else if let Some((index, tag)) = find_next_delimiter(rule, &["@js:", "<js>"], 0) {
+-        let script = &rule[index + tag.len()..];
+-        let script = if tag == "<js>" {
+-            script.strip_suffix("</js>")
+-                .ok_or_else(|| AppError::BadRequest("invalid pagination script wrapper".into()))?
+-        } else {
+-            script
+-        };
+-        (rule[..index].trim(), script)
+-    } else {
+-        return Ok(None);
+-    };
+-    if script.trim().is_empty() {
+-        return Err(AppError::BadRequest("empty pagination script".into()));
+-    }
+-    Ok(Some((selector, script)))
++    super::rule_analyzer::page_link_script(rule)
++        .map_err(|reason| AppError::BadRequest(reason.into()))
+ }
+
+ fn extract_page_links(rule: &str, select: impl FnOnce(&str) -> Vec<String>) -> Vec<String> {
+@@ -1372,11 +1345,7 @@
+     }
+ }
+
+-fn select_json_page_links(value: &Value, selector: &str) -> Vec<String> {
+-    jsonpath::jsonpath_rows(value, selector).into_iter()
+-        .filter_map(|value| value.as_str().map(str::to_owned))
+-        .collect()
+-}
++use list_rules::json_links as select_json_page_links;
+
+ fn resolve_page_links(base_url: &str, links: Vec<String>) -> Vec<String> {
+     links.into_iter()
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1687,17 +1687,7 @@
+ }
+
+ fn js_value_to_page_links<'js>(ctx: rquickjs::Ctx<'js>, value: Value<'js>) -> anyhow::Result<Vec<String>> {
+-    let value = settle_js_result(&ctx, value)?;
+-    if value.is_null() || value.is_undefined() {
+-        return Ok(Vec::new());
+-    }
+-    if let Some(text) = value.as_string() {
+-        return Ok(text.to_string()?.lines().map(str::to_owned).collect());
+-    }
+-    if let Some(array) = value.as_array() {
+-        return array.iter::<String>().map(|item| Ok(item?)).collect();
+-    }
+-    anyhow::bail!("pagination script must return a URL, a list of URLs, or null")
++    script_value::links(settle_js_result(&ctx, value)?)
+ }
+
+ fn js_value_to_string<'js>(ctx: rquickjs::Ctx<'js>, value: Value<'js>) -> anyhow::Result<String> {
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -2761,33 +2761,11 @@
+ }
+-
++
+ fn compile_js_lib(js_lib: &str) -> anyhow::Result<String> {
+-    let trimmed = js_lib.trim();
+-    if trimmed.is_empty() {
+-        return Ok(String::new());
+-    }
+-    if trimmed.starts_with('{') {
+-        if let Ok(value) = serde_json::from_str::<JsonValue>(trimmed) {
+-            if let Some(map) = value.as_object() {
+-                let mut scripts = Vec::new();
+-                for entry in map.values() {
+-                    if let Some(raw) = entry.as_str() {
+-                        scripts.push(resolve_js_lib_entry(raw)?);
+-                    }
+-                }
+-                return Ok(scripts.join("\n"));
+-            }
+-        }
+-    }
+-    Ok(trimmed.to_string())
+-}
+-
+-fn resolve_js_lib_entry(entry: &str) -> anyhow::Result<String> {
+-    let value = entry.trim();
+-    if value.starts_with("http://") || value.starts_with("https://") {
+-        return send_text_blocking_rated(js_http_client().get(value), value);
+-    }
+-    Ok(value.to_string())
+-}
++    let scope = JS_SOURCE_SCOPE.with(|s| s.borrow().clone());
++    script_value::library::compile(js_lib, &scope, false, |asset| {
++        source_login::phone::library_fetch::load(&scope, asset)
++    })
++}
+-
++
+ fn java_ajax(spec: &str) -> anyhow::Result<String> {
+     java_ajax_reply(spec, None, None).map(|reply| reply.body)
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -2157,581 +2157,9 @@
+     err.to_string()
+ }
+
+-fn leading_identifier(text: &str) -> String {
+-    let mut ident = String::new();
+-    for ch in text.trim_start().chars() {
+-        if ident.is_empty() {
+-            if is_identifier_start(ch) {
+-                ident.push(ch);
+-                continue;
+-            }
+-            break;
+-        }
+-        if is_identifier_continue(ch) {
+-            ident.push(ch);
+-            continue;
+-        }
+-        break;
+-    }
+-    ident
+-}
+-
+-fn prepare_legacy_js_script(script: &str) -> String {
+-    // Rhino permits `with(javaImport) { ... }`; QuickJS strict eval rejects `with` at parse time.
+-    // The JavaImporter shim exposes imported helpers as globals, so unwrapping the block preserves
+-    // Rhino's practical top-level function visibility used by Legado book-source scripts.
+-    static THIS_DESTRUCTURE_RE: Lazy<regex::Regex> =
+-        Lazy::new(|| regex::Regex::new(r"\b(const|let|var)\s+\{([^}]*)\}\s*=\s*this\s*;").unwrap());
+-    let script = strip_with_wrappers(script);
+-    let script = THIS_DESTRUCTURE_RE
+-        .replace_all(&script, "$1 {$2} = globalThis;")
+-        .into_owned();
+-    replace_this_member_outside_strings(&script)
+-}
+-
+-fn strip_with_wrappers(script: &str) -> String {
+-    static WITH_RE: Lazy<regex::Regex> =
+-        Lazy::new(|| regex::Regex::new(r"\bwith\s*\([^)]*\)\s*\{").unwrap());
+-
+-    let mut output = String::with_capacity(script.len());
+-    let mut pos = 0usize;
+-    while let Some(open) = WITH_RE.find_at(script, pos) {
+-        output.push_str(&script[pos..open.start()]);
+-        let open_brace = open.end() - 1;
+-        let Some(close_brace) = find_matching_brace(script, open_brace) else {
+-            output.push_str(&script[open.start()..]);
+-            return output;
+-        };
+-        output.push_str(&strip_with_wrappers(&script[open.end()..close_brace]));
+-        pos = close_brace + 1;
+-    }
+-    output.push_str(&script[pos..]);
+-    output
+-}
+-
+-fn find_matching_brace(script: &str, open_brace: usize) -> Option<usize> {
+-    let mut depth = 0usize;
+-    let mut quote: Option<char> = None;
+-    let mut escaped = false;
+-    let mut line_comment = false;
+-    let mut block_comment = false;
+-
+-    for (idx, ch) in script[open_brace..].char_indices() {
+-        let idx = open_brace + idx;
+-        if line_comment {
+-            if ch == '\n' {
+-                line_comment = false;
+-            }
+-            continue;
+-        }
+-        if block_comment {
+-            if ch == '/' && script[..idx].ends_with('*') {
+-                block_comment = false;
+-            }
+-            continue;
+-        }
+-        if let Some(q) = quote {
+-            if escaped {
+-                escaped = false;
+-            } else if ch == '\\' {
+-                escaped = true;
+-            } else if ch == q {
+-                quote = None;
+-            }
+-            continue;
+-        }
+-
+-        if ch == '/' {
+-            let rest = &script[idx..];
+-            if rest.starts_with("//") {
+-                line_comment = true;
+-                continue;
+-            }
+-            if rest.starts_with("/*") {
+-                block_comment = true;
+-                continue;
+-            }
+-        }
+-        if matches!(ch, '"' | '\'' | '`') {
+-            quote = Some(ch);
+-            continue;
+-        }
+-        match ch {
+-            '{' => depth += 1,
+-            '}' => {
+-                depth = depth.saturating_sub(1);
+-                if depth == 0 {
+-                    return Some(idx);
+-                }
+-            }
+-            _ => {}
+-        }
+-    }
+-    None
+-}
+-
+-fn replace_this_member_outside_strings(input: &str) -> String {
+-    let mut output = String::with_capacity(input.len());
+-    let mut i = 0usize;
+-    let mut quote: Option<char> = None;
+-    let mut escaped = false;
+-    let mut line_comment = false;
+-    let mut block_comment = false;
+-
+-    while i < input.len() {
+-        let rest = &input[i..];
+-        if line_comment {
+-            let ch = rest.chars().next().unwrap();
+-            output.push(ch);
+-            i += ch.len_utf8();
+-            if ch == '\n' {
+-                line_comment = false;
+-            }
+-            continue;
+-        }
+-        if block_comment {
+-            if rest.starts_with("*/") {
+-                output.push_str("*/");
+-                i += 2;
+-                block_comment = false;
+-            } else {
+-                let ch = rest.chars().next().unwrap();
+-                output.push(ch);
+-                i += ch.len_utf8();
+-            }
+-            continue;
+-        }
+-        if let Some(current_quote) = quote {
+-            let ch = rest.chars().next().unwrap();
+-            output.push(ch);
+-            i += ch.len_utf8();
+-            if escaped {
+-                escaped = false;
+-            } else if ch == '\\' {
+-                escaped = true;
+-            } else if ch == current_quote {
+-                quote = None;
+-            }
+-            continue;
+-        }
+-
+-        if rest.starts_with("//") {
+-            output.push_str("//");
+-            i += 2;
+-            line_comment = true;
+-            continue;
+-        }
+-        if rest.starts_with("/*") {
+-            output.push_str("/*");
+-            i += 2;
+-            block_comment = true;
+-            continue;
+-        }
+-        let ch = rest.chars().next().unwrap();
+-        if matches!(ch, '\'' | '"' | '`') {
+-            output.push(ch);
+-            i += ch.len_utf8();
+-            quote = Some(ch);
+-            continue;
+-        }
+-        if rest.starts_with("this.") {
+-            output.push_str("globalThis.");
+-            i += "this.".len();
+-            continue;
+-        }
+-        output.push(ch);
+-        i += ch.len_utf8();
+-    }
+-
+-    output
+-}
+-
+-/// Detect undeclared top-level variable assignments (Legado convention)
+-/// and prepend `var` declarations so they work in strict-mode rquickjs.
+-///
+-/// 已用 var/let/const/function 声明过的名字必须排除，否则补出的 `var x;`
+-/// 会与脚本内 `let x` 冲突，整段脚本解析失败。
+-/// Demote GLOBAL-scope `var`/`let`/`const` declarations to bare assignments.
+-///
+-/// Rhino (legado) effectively treats top-level lexicals as globals across the
+-/// rule script and its dynamic `eval(source.loginUrl)`: sources rely on e.g.
+-/// loginUrl's `let ck = ...` being visible to the rule afterwards. Under
+-/// QuickJS semantics a global `let` (a) does not leak out of `eval`, and
+-/// (b) creates a TDZ that breaks `eval(loginUrl)` assigning the same name
+-/// (番茄 ruleContent declares a global `let result` while loginUrl has
+-/// `var result = ...`). Demoting them to non-strict global assignments —
+-/// combined with non-strict evaluation — restores the Rhino behaviour.
+-///
+-/// Block/function-scoped declarations (brace depth > 0) keep their keyword.
+-fn demote_global_lexicals(script: &str) -> String {
+-    let mut output = String::with_capacity(script.len());
+-    let mut depth = 0usize;
+-    let mut quote: Option<char> = None;
+-    let mut escaped = false;
+-    let mut line_comment = false;
+-    let mut block_comment = false;
+-    let mut in_regex = false;
+-    let mut in_regex_class = false;
+-    let mut at_line_start = true;
+-    // last significant char, used to tell a regex literal from division
+-    let mut prev_sig: Option<char> = None;
+-
+-    let mut iter = script.char_indices().peekable();
+-    while let Some((idx, ch)) = iter.next() {
+-        if line_comment {
+-            output.push(ch);
+-            if ch == '\n' {
+-                line_comment = false;
+-                at_line_start = true;
+-            }
+-            continue;
+-        }
+-        if block_comment {
+-            output.push(ch);
+-            if ch == '/' && script[..idx].ends_with('*') {
+-                block_comment = false;
+-            }
+-            continue;
+-        }
+-        if let Some(q) = quote {
+-            output.push(ch);
+-            if escaped {
+-                escaped = false;
+-            } else if ch == '\\' {
+-                escaped = true;
+-            } else if ch == q {
+-                quote = None;
+-            }
+-            continue;
+-        }
+-        if in_regex {
+-            output.push(ch);
+-            if escaped {
+-                escaped = false;
+-            } else if ch == '\\' {
+-                escaped = true;
+-            } else if in_regex_class {
+-                if ch == ']' {
+-                    in_regex_class = false;
+-                }
+-            } else if ch == '[' {
+-                in_regex_class = true;
+-            } else if ch == '/' {
+-                in_regex = false;
+-                prev_sig = Some('/');
+-            }
+-            continue;
+-        }
+-
+-        if ch == '\n' {
+-            output.push(ch);
+-            at_line_start = true;
+-            continue;
+-        }
+-        if ch.is_whitespace() {
+-            output.push(ch);
+-            continue;
+-        }
+-
+-        let rest = &script[idx..];
+-        if rest.starts_with("//") {
+-            output.push(ch);
+-            line_comment = true;
+-            continue;
+-        }
+-        if rest.starts_with("/*") {
+-            output.push(ch);
+-            block_comment = true;
+-            continue;
+-        }
+-        if matches!(ch, '"' | '\'' | '`') {
+-            output.push(ch);
+-            quote = Some(ch);
+-            at_line_start = false;
+-            prev_sig = Some(ch);
+-            continue;
+-        }
+-        if ch == '/' {
+-            // regex literal vs division: a regex can only follow an operator,
+-            // an opening bracket, a separator or the start of a statement.
+-            let is_regex = matches!(
+-                prev_sig,
+-                None | Some(
+-                    '(' | ','
+-                        | '='
+-                        | ':'
+-                        | '['
+-                        | '!'
+-                        | '&'
+-                        | '|'
+-                        | '?'
+-                        | '{'
+-                        | '}'
+-                        | ';'
+-                        | '+'
+-                        | '-'
+-                        | '*'
+-                        | '%'
+-                        | '<'
+-                        | '>'
+-                        | '~'
+-                        | '^'
+-                )
+-            );
+-            output.push(ch);
+-            if is_regex {
+-                in_regex = true;
+-                in_regex_class = false;
+-                escaped = false;
+-            } else {
+-                prev_sig = Some(ch);
+-            }
+-            at_line_start = false;
+-            continue;
+-        }
+-
+-        if at_line_start && depth == 0 {
+-            let line_end = rest.find('\n').map(|p| idx + p).unwrap_or(script.len());
+-            let line = &script[idx..line_end];
+-            let keyword_len = ["var ", "let ", "const "]
+-                .iter()
+-                .find(|kw| line.starts_with(**kw))
+-                .map(|kw| kw.len());
+-            if let Some(keyword_len) = keyword_len {
+-                let decl = line[keyword_len..].trim_start();
+-                // 解构声明保留原样（裸 `{a} = b` 会被解析成块语句）；
+-                // 带初始化的普通声明去掉关键字变成全局赋值；
+-                // 纯声明（`let a, b;` 整行无 `=`）替换为 globalThis 属性注入。
+-                if !decl.starts_with('{') && !decl.starts_with('[') {
+-                    let has_assignment = line_has_top_level_assignment(line);
+-                    if has_assignment {
+-                        // drop just the keyword, keep the rest of the line flowing
+-                        while iter
+-                            .peek()
+-                            .map_or(false, |&(next_idx, _)| next_idx < idx + keyword_len)
+-                        {
+-                            iter.next();
+-                        }
+-                        at_line_start = false;
+-                        prev_sig = Some(';');
+-                        continue;
+-                    }
+-                    if line.trim_end().ends_with(';') || !line[keyword_len..].contains(',') {
+-                        let names: Vec<String> = line[keyword_len..]
+-                            .trim_end()
+-                            .trim_end_matches(';')
+-                            .split(',')
+-                            .map(|part| leading_identifier(part))
+-                            .filter(|name| !name.is_empty())
+-                            .collect();
+-                        if !names.is_empty()
+-                            && names
+-                                .iter()
+-                                .all(|name| is_valid_identifier(name) && !is_keyword(name))
+-                        {
+-                            let list = names
+-                                .iter()
+-                                .map(|name| format!("\"{name}\""))
+-                                .collect::<Vec<_>>()
+-                                .join(",");
+-                            output.push_str(&format!(
+-                                ";[{list}].forEach(function(n){{ if (!(n in globalThis)) globalThis[n] = undefined; }});"
+-                            ));
+-                            // skip the rest of the original line
+-                            while iter
+-                                .peek()
+-                                .map_or(false, |&(next_idx, _)| next_idx < line_end)
+-                            {
+-                                iter.next();
+-                            }
+-                            at_line_start = false;
+-                            prev_sig = Some(';');
+-                            continue;
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-
+-        match ch {
+-            '{' => depth += 1,
+-            '}' => depth = depth.saturating_sub(1),
+-            _ => {}
+-        }
+-        output.push(ch);
+-        at_line_start = false;
+-        prev_sig = Some(ch);
+-    }
+-    output
+-}
+-
+-/// Whether a declaration line contains an actual initializer `=`
+-/// (not `==`, `===`, `=>`, `<=`, `>=`, `!=`).
+-fn line_has_top_level_assignment(line: &str) -> bool {
+-    let bytes = line.as_bytes();
+-    for (i, &b) in bytes.iter().enumerate() {
+-        if b != b'=' {
+-            continue;
+-        }
+-        let prev = if i > 0 { bytes[i - 1] } else { 0 };
+-        let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+-        if matches!(prev, b'=' | b'!' | b'<' | b'>') {
+-            continue;
+-        }
+-        if matches!(next, b'=' | b'>') {
+-            continue;
+-        }
+-        return true;
+-    }
+-    false
+-}
+-
+-fn prepend_undeclared_vars(script: &str) -> String {
+-    let mut declared = std::collections::BTreeSet::new();
+-    let mut assigned = std::collections::BTreeSet::new();
+-    for line in script.lines() {
+-        let trimmed = line.trim();
+-        let starts_at_column_zero = line == trimmed;
+-        if trimmed.is_empty() || trimmed.starts_with("//") {
+-            continue;
+-        }
+-        if starts_at_column_zero {
+-            if let Some(rest) = trimmed
+-                .strip_prefix("var ")
+-                .or_else(|| trimmed.strip_prefix("let "))
+-                .or_else(|| trimmed.strip_prefix("const "))
+-            {
+-                // `let a = 1, b = 2` 记录 a、b；表达式内逗号会带来多余候选名，
+-                // 只会让 declared 集合偏大（少补几个名字），通常无害：补全用的是
+-                // globalThis 属性注入，对确实未声明的名字漏补才会在运行期报错。
+-                for part in rest.split(',') {
+-                    let name = leading_identifier(part);
+-                    if !name.is_empty() {
+-                        declared.insert(name);
+-                    }
+-                }
+-                continue;
+-            }
+-            if let Some(rest) = trimmed.strip_prefix("function ") {
+-                let name = leading_identifier(rest);
+-                if !name.is_empty() {
+-                    declared.insert(name);
+-                }
+-                continue;
+-            }
+-        }
+-        if let Some(name) = legacy_for_loop_identifier(trimmed) {
+-            assigned.insert(name);
+-        }
+-        // Check for bare identifier assignment at line start
+-        if let Some(eq_pos) = trimmed.find('=') {
+-            // 跳过 ==、===、=> 等非赋值形态
+-            if matches!(trimmed[eq_pos + 1..].chars().next(), Some('=') | Some('>')) {
+-                continue;
+-            }
+-            let candidate = trimmed[..eq_pos].trim();
+-            if is_valid_identifier(candidate) && !is_keyword(candidate) {
+-                assigned.insert(candidate.to_string());
+-            }
+-        }
+-    }
+-    let names: Vec<String> = assigned.difference(&declared).cloned().collect();
+-    if names.is_empty() {
+-        return script.to_string();
+-    }
+-    // 以 globalThis 属性注入代替 `var x;`：严格模式下未声明赋值仍可命中
+-    // global object 属性，而脚本内任意作用域（含全局、任意缩进）的
+-    // `let x`/`const x` 与同名 globalThis 属性合法共存——`var x;` 则会与
+-    // 全局 `let x` 冲突（如番茄 ruleContent 缩进的 `let version, content, result;`
+-    // 触发 "invalid redefinition of global identifier"）。误补多余名字无害。
+-    let list = names
+-        .iter()
+-        .map(|name| format!("\"{name}\""))
+-        .collect::<Vec<_>>()
+-        .join(",");
+-    format!(
+-        ";[{list}].forEach(function(n){{ if (!(n in globalThis)) globalThis[n] = undefined; }});\n{script}"
+-    )
+-}
+-
+-fn legacy_for_loop_identifier(line: &str) -> Option<String> {
+-    let mut rest = line.strip_prefix("for")?.trim_start();
+-    rest = rest.strip_prefix('(')?.trim_start();
+-    if rest.starts_with("let ") || rest.starts_with("var ") || rest.starts_with("const ") {
+-        return None;
+-    }
+-    let name = leading_identifier(rest);
+-    if name.is_empty() {
+-        return None;
+-    }
+-    let after = rest[name.len()..].trim_start();
+-    if after.starts_with("in ") || after.starts_with("of ") || after.starts_with('=') {
+-        return Some(name);
+-    }
+-    None
+-}
+-
+-fn is_valid_identifier(s: &str) -> bool {
+-    let mut chars = s.chars();
+-    let Some(first) = chars.next() else {
+-        return false;
+-    };
+-    if !is_identifier_start(first) {
+-        return false;
+-    }
+-    chars.all(is_identifier_continue)
+-}
+-
+-fn is_identifier_start(ch: char) -> bool {
+-    ch == '_' || ch == '$' || ch.is_alphabetic()
+-}
+-
+-fn is_identifier_continue(ch: char) -> bool {
+-    is_identifier_start(ch) || ch.is_ascii_digit() || ch.is_numeric()
+-}
+-
+-fn is_keyword(s: &str) -> bool {
+-    matches!(
+-        s,
+-        "if" | "else"
+-            | "for"
+-            | "while"
+-            | "do"
+-            | "switch"
+-            | "case"
+-            | "break"
+-            | "continue"
+-            | "return"
+-            | "throw"
+-            | "try"
+-            | "catch"
+-            | "finally"
+-            | "new"
+-            | "delete"
+-            | "typeof"
+-            | "instanceof"
+-            | "in"
+-            | "of"
+-            | "this"
+-            | "super"
+-            | "class"
+-            | "function"
+-            | "var"
+-            | "let"
+-            | "const"
+-            | "import"
+-            | "export"
+-            | "default"
+-            | "void"
+-            | "yield"
+-            | "async"
+-            | "await"
+-            | "true"
+-            | "false"
+-            | "null"
+-            | "undefined"
+-    )
+-}
++#[path = "kindle_legacy_script.rs"]
++mod legacy_script;
++use legacy_script::{prepare_legacy_js_script, demote_global_lexicals, prepend_undeclared_vars};
+
+ fn active_js_lib_script(active_context: &ActiveJsContext) -> anyhow::Result<String> {
+     let Some(js_lib) = active_context
+--- a/crates/reader-core/src/crawler/url_analyzer.rs
++++ b/crates/reader-core/src/crawler/url_analyzer.rs
+@@ -8,7 +8,6 @@
+ use serde_json::Value;
+ use std::collections::HashMap;
+ use std::fmt::Write;
+-use std::sync::LazyLock;
+
+ #[path = "kindle_search_template.rs"]
+ pub(crate) mod search_template;
+@@ -68,11 +67,15 @@
+                 }
+             }
+             if rule_url.contains('@') || rule_url.contains('<') {
+-                rule_url = eval_url_js_segments(&rule_url, key, page, &source.book_source_url, &base_url)?;
++                rule_url = url_script::eval_url_js_segments(&rule_url, |script, value| {
++                    eval_js_url(script, value, key, page, &source.book_source_url, &base_url)
++                }).map_err(AppError::Internal)?;
+                 if scripted { search_template::defer_script_key(&mut rule_url, key); }
+             }
+             if rule_url.contains('{') {
+-                rule_url = replace_inline_js(&rule_url, key, page, &source.book_source_url, &base_url)?;
++                rule_url = url_script::replace_inline_js(&rule_url, page, |script, value| {
++                    eval_js_url(script, value, key, page, &source.book_source_url, &base_url)
++                }).map_err(AppError::Internal)?;
+             }
+             if let Some(repaired) = repair_legacy_url_options(&rule_url) {
+                 rule_url = repaired;
+@@ -423,80 +426,9 @@
+         .any(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+ }
+
+-fn eval_url_js_segments(
+-    rule: &str,
+-    key: &str,
+-    page: i32,
+-    source_key: &str,
+-    base_url: &str,
+-) -> Result<String, AppError> {
+-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<js>(.*?)</js>|@js:([\w\W]*)").unwrap());
+-    if !PATTERN.is_match(rule) {
+-        return Ok(rule.to_string());
+-    }
+-
+-    let mut result = rule.to_string();
+-    let mut start = 0usize;
+-    for captures in PATTERN.captures_iter(rule) {
+-        let Some(matched) = captures.get(0) else {
+-            continue;
+-        };
+-        if matched.start() > start {
+-            let prefix = rule[start..matched.start()].trim();
+-            if !prefix.is_empty() {
+-                result = prefix.replace("@result", &result);
+-            }
+-        }
+-        let script = captures
+-            .get(2)
+-            .or_else(|| captures.get(1))
+-            .map(|m| m.as_str())
+-            .unwrap_or_default();
+-        result = eval_js_url(script, &result, key, page, source_key, base_url)
+-            .map_err(AppError::Internal)?;
+-        start = matched.end();
+-        if captures.get(2).is_some() {
+-            return Ok(result);
+-        }
+-    }
+-    if rule.len() > start {
+-        let suffix = rule[start..].trim();
+-        if !suffix.is_empty() {
+-            result = suffix.replace("@result", &result);
+-        }
+-    }
+-    Ok(result)
+-}
+-
+-fn replace_inline_js(
+-    rule: &str,
+-    key: &str,
+-    page: i32,
+-    source_key: &str,
+-    base_url: &str,
+-) -> Result<String, AppError> {
+-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\{\{(.*?)\}\}|\{(key|page)\}").unwrap());
+-    let mut output = String::with_capacity(rule.len());
+-    let mut last = 0usize;
+-    for captures in PATTERN.captures_iter(rule) {
+-        let Some(matched) = captures.get(0) else {
+-            continue;
+-        };
+-        output.push_str(&rule[last..matched.start()]);
+-        let script = captures.get(1).or_else(|| captures.get(2)).map(|m| m.as_str()).unwrap_or_default();
+-        match script.trim() {
+-            "key" => output.push_str(search_template::KEY),
+-            "page" => { let _ = write!(output, "{page}"); }
+-            _ => output.push_str(
+-                &eval_js_url(script, "", key, page, source_key, base_url)
+-                    .map_err(AppError::Internal)?,
+-            ),
+-        }
+-        last = matched.end();
+-    }
+-    output.push_str(&rule[last..]);
+-    Ok(output)
+-}
++#[path = "kindle_url_script.rs"]
++mod url_script;
++use url_script::replace_page_choices;
+
+ fn repair_legacy_url_options(rule: &str) -> Option<String> {
+     if !rule.contains('<') {
+@@ -520,30 +452,6 @@
+     });
+     (repaired != options && parse_url_options(&repaired).is_ok_and(|value| value.is_object()))
+         .then(|| format!("{},{}", &rule[..separator], repaired))
+-}
+-
+-fn replace_page_choices(rule: &str, page: i32) -> String {
+-    static PATTERN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<(.*?)>").unwrap());
+-    PATTERN.replace_all(rule, |captures: &regex::Captures| {
+-        let pages = captures
+-            .get(1)
+-            .map(|m| m.as_str())
+-            .unwrap_or_default()
+-            .split(',')
+-            .map(str::trim)
+-            .collect::<Vec<_>>();
+-        if pages.is_empty() {
+-            return String::new();
+-        }
+-        let idx = page.saturating_sub(1) as usize;
+-        pages
+-            .get(idx)
+-            .or_else(|| pages.last())
+-            .copied()
+-            .unwrap_or_default()
+-            .to_string()
+-    })
+-    .into_owned()
+ }
+
+ pub(crate) fn split_url_options(rule: &str) -> (&str, Option<&str>) {
+--- a/crates/reader-core/src/crawler/url_analyzer.rs
++++ b/crates/reader-core/src/crawler/url_analyzer.rs
+@@ -454,20 +454,7 @@
+         .then(|| format!("{},{}", &rule[..separator], repaired))
+ }
+
+-pub(crate) fn split_url_options(rule: &str) -> (&str, Option<&str>) {
+-    for (idx, ch) in rule.char_indices() {
+-        if ch != ',' {
+-            continue;
+-        }
+-        let after = &rule[idx + ch.len_utf8()..];
+-        let trimmed = after.trim_start();
+-        if trimmed.starts_with('{') && !trimmed.starts_with("{{") {
+-            let option_start = rule.len() - trimmed.len();
+-            return (rule[..idx].trim_end(), Some(&rule[option_start..]));
+-        }
+-    }
+-    (rule, None)
+-}
++pub(crate) use url_script::split_url_options;
+
+ fn strip_url_options(rule: &str) -> &str {
+     split_url_options(rule).0
+--- a/crates/reader-core/src/crawler/url_analyzer.rs
++++ b/crates/reader-core/src/crawler/url_analyzer.rs
+@@ -555,20 +555,7 @@
+     percent_encode_form_bytes(&encoded_bytes(value, encoding))
+ }
+
+-fn encoded_bytes<'a>(value: &'a str, encoding: &'static Encoding) -> std::borrow::Cow<'a, [u8]> {
+-    let (bytes, _, unmappable) = encoding.encode(value);
+-    if !unmappable {
+-        return bytes;
+-    }
+-    // Java's URL encoder substitutes '?' outside the target charset.
+-    let mut output = Vec::with_capacity(value.len());
+-    for ch in value.chars() {
+-        let mut utf8 = [0; 4];
+-        let (bytes, _, unmappable) = encoding.encode(ch.encode_utf8(&mut utf8));
+-        output.extend_from_slice(if unmappable { b"?" } else { &bytes });
+-    }
+-    output.into()
+-}
++use url_script::encoded_bytes;
+
+ fn encode_post_form(body: &str, charset: Option<&str>, key: Option<&str>) -> String {
+     let charset = charset.map(str::trim).filter(|label| !label.is_empty());
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -126,4 +126,5 @@
+     failure: Option<anyhow::Error>,
+     denied_bodies: Vec<String>,
++    chain: script_http::RequestChain,
+ }
+
+@@ -134,5 +135,5 @@
+ ) -> anyhow::Result<T> {
+     JS_HTTP_BACKOFF.with(|cell| {
+-        let previous = cell.replace(Some(JsHttpBackoff { path, session_cookies, rate_limit: None, verification: false, failure: None, denied_bodies: Vec::new() }));
++        let previous = cell.replace(Some(JsHttpBackoff { path, session_cookies, rate_limit: None, verification: false, failure: None, denied_bodies: Vec::new(), chain: Default::default() }));
+         let value = evaluate();
+         if let Some(scope) = cell.replace(previous) {
+@@ -141,4 +142,5 @@
+                 return Err(crate::service::book_service::BookVerificationRequired.into());
+             }
++            if let Some(error) = scope.chain.failure { return Err(error); }
+         }
+         Ok(value)
+@@ -284,5 +286,5 @@
+     Arc::clone(states.entry(source).or_default())
+ }
+-static JS_LIB_CACHE: Lazy<Mutex<HashMap<(String, String), String>>> =
++static JS_LIB_CACHE: Lazy<Mutex<HashMap<(String, [u8; 32]), (Instant, String)>>> =
+     Lazy::new(|| Mutex::new(HashMap::new()));
+ /// Per-host rate limiter — prevents JS sources from firing unbounded requests.
+@@ -555,4 +557,10 @@
+         return Err(limit.into());
+     }
++    let chained = page.is_none() && !source_login::active();
++    if chained {
++        JS_HTTP_BACKOFF.with(|cell| {
++            cell.borrow_mut().as_mut().map(|s| s.chain.begin()).transpose()
++        })?;
++    }
+     // Attach credentials while the calling script still owns the source
+     // scope. The HTTP pool serves many different sources on the same threads.
+@@ -591,4 +599,9 @@
+         Ok(reply)
+     });
++    if chained {
++        JS_HTTP_BACKOFF.with(|cell| {
++            if let Some(scope) = cell.borrow_mut().as_mut() { scope.chain.observe(&result); }
++        });
++    }
+     if source_login::active() {
+         let checked = result.as_ref().ok().filter(|r| (200..300).contains(&r.code));
+@@ -2171,19 +2184,30 @@
+     };
+     let source = JS_SOURCE_SCOPE.with(|current| current.borrow().clone());
+-    let cache_key = (source, md5_hex(&js_lib));
+-    if let Some(cached) = JS_LIB_CACHE
++    use sha2::{Digest, Sha256};
++    let cache_key = (source, Sha256::digest(&js_lib).into());
++    if let Some((_, compiled)) = JS_LIB_CACHE
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+         .get(&cache_key)
+-        .cloned()
++        .filter(|(when, _)| when.elapsed() < Duration::from_secs(600))
+     {
+-        return Ok(cached);
+-    }
+-
+-    let compiled = compile_js_lib(&js_lib)?;
+-    JS_LIB_CACHE
+-        .lock()
+-        .unwrap_or_else(|e| e.into_inner())
+-        .insert(cache_key, compiled.clone());
++        return Ok(compiled.clone());
++    }
++
++    let compiled = compile_js_lib(&js_lib).map_err(|_| {
++        JS_HTTP_BACKOFF.with(|cell| {
++            if let Some(scope) = cell.borrow_mut().as_mut() {
++                scope.chain.failure.get_or_insert_with(|| anyhow::anyhow!("JS Exception: script library unavailable"));
++            }
++        });
++        anyhow::anyhow!("JS Exception: script library unavailable")
++    })?;
++    let mut cache = JS_LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
++    if cache.len() >= 8 {
++        if let Some(oldest) = cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
++            cache.remove(&oldest);
++        }
++    }
++    cache.insert(cache_key, (Instant::now(), compiled.clone()));
+     Ok(compiled)
+ }
+--- a/crates/reader-core/src/model/book_source.rs
++++ b/crates/reader-core/src/model/book_source.rs
+@@ -1,2 +1,5 @@
++#[path = "kindle_script_setting.rs"]
++mod script_setting;
++pub use script_setting::ScriptSetting;
+ use serde::de::DeserializeOwned;
+ use serde::{Deserialize, Deserializer, Serialize};
+@@ -19,9 +22,11 @@
+     pub enabled_explore: Option<bool>,
+     pub enabled_cookie_jar: Option<bool>,
+-    pub js_lib: Option<String>,
++    pub js_lib: Option<ScriptSetting>,
+     pub concurrent_rate: Option<String>,
+     pub header: Option<String>,
+     pub login_url: Option<String>,
+-    pub login_ui: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub login_web_auth: Option<Value>,
++    pub login_ui: Option<ScriptSetting>,
+     pub login_check_js: Option<String>,
+     pub cover_decode_js: Option<String>,
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -2520,5 +2520,5 @@
+             book_source_name: "JS Lib".to_string(),
+             book_source_url: "https://source.example".to_string(),
+-            js_lib: Some("function buildName(v){ return v + '-lib'; }".to_string()),
++            js_lib: Some("function buildName(v){ return v + '-lib'; }".to_string().into()),
+             rule_search: Some(SearchRule {
+                 book_list: Some("js:JSON.stringify([{name:buildName('Alpha'),author:'Tester',bookUrl:'/alpha'}])".to_string()),
+--- a/crates/reader-core/src/parser/js.rs
++++ b/crates/reader-core/src/parser/js.rs
+@@ -1721,6 +1721,7 @@
+
+ fn install_legado_compat_prelude(ctx: rquickjs::Ctx<'_>) -> anyhow::Result<()> {
+-    ctx.eval::<(), _>(include_str!("script_prelude.js"))?;
+-    ctx.eval::<(), _>(
++    use script_value::Builtin;
++    static PRELUDE: Builtin = Builtin::new(include_str!("script_prelude.js"));
++    static COMPAT: Builtin = Builtin::new(
+         r#"
+ // ── Packages stub (Android/Rhino compatibility) ──
+@@ -2085,5 +2086,7 @@
+ })(java, java.__httpLoader, java.__http, java.get);
+ "#,
+-    )
++    );
++    PRELUDE.eval::<()>(&ctx)?;
++    COMPAT.eval::<()>(&ctx)
+     .map_err(|err| anyhow::anyhow!("JS Exception: {}", catch_js_message(&ctx, &err)))?;
+     Ok(())
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -1744,4 +1744,6 @@
+
+     if let Some(script) = js {
++        let (script, suffix) = split_field_replacement(script);
++        let (template, after) = split_field_replacement(tail.unwrap_or_default());
+         let script = interpolate_json_templates(script, v, base_url, ctx);
+         // Only an initial JS stage receives the row itself. A preceding
+@@ -1755,11 +1757,8 @@
+             }
+         }) {
+-            text = res;
+-            // Apply tail template after JS evaluation — replaces {{result}} with JS output.
+-            // The tail is from the ORIGINAL rule (before template interpolation) so that
+-            // {{result}} is not prematurely replaced by interpolate_json_templates.
+-            if let Some(tail) = tail {
+-                let re = regex::Regex::new(r"\{\{result\}\}").unwrap();
+-                text = re.replace_all(tail, &text).into_owned();
++            // Do not treat "$1" or "##" in returned book data as rule syntax.
++            text = if template.is_empty() { res } else { template.replace("{{result}}", &res) };
++            if let Some(regex) = after.or(suffix) {
++                text = apply_legado_regex(&text, &interpolate_json_templates(regex, v, base_url, ctx));
+             }
+         }
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -361,10 +361,32 @@
+             }
+         };
+-        let Some(script) = source.login_check_js.as_deref().filter(|s| !s.trim().is_empty()) else {
++        let script = source.login_check_js.as_deref().filter(|s| !s.trim().is_empty());
++        let read = crate::kindle_source_session::LoginRead::begin(source, &spec);
++        if script.is_none() && read.is_none() {
+             let page = self.fetch_with_rate_policy(source, spec, same_origin).await?;
+             expire(&page.url, page.status);
+             return Self::check_status(source, page);
++        }
++        let mut res = self.fetch_with_rate_policy(source, spec.clone(), same_origin).await?;
++        let challenged = |r: &FetchResponse| r.status == 401 || (r.status == 200
++            && crate::kindle_source_session::login_error_body(&r.body));
++        if let Some(read) = read.filter(|_| challenged(&res)) {
++            if crate::parser::js::source_login::recover_read(source, read, res.url.clone(), self.backoff_path(source)).await? {
++                let mut retry = spec.clone();
++                retry.retry = 0;
++                res = self.fetch_with_rate_policy(source, retry, true).await?;
++                if challenged(&res) {
++                    expire(&res.url, 401);
++                    return Self::check_status(source, res);
++                }
++            } else if res.status == 200 && source.login_web_auth.is_some() && res.url == requested {
++                expire(&res.url, 401);
++                return Self::check_status(source, res);
++            }
++        }
++        let Some(script) = script else {
++            expire(&res.url, res.status);
++            return Self::check_status(source, res);
+         };
+-        let res = self.fetch_with_rate_policy(source, spec.clone(), same_origin).await?;
+         if same_origin && (300..400).contains(&res.status) {
+             return Self::check_status(source, res);
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -1551,4 +1551,6 @@
+                 .unwrap_or(template);
+             text = if template.is_empty() { result } else { template.replace("{{result}}", &result) };
++        } else if super::js::js_login_denied() {
++            return None;
+         }
+         if let Some(regex) = after.or(suffix) {
+@@ -1651,4 +1653,6 @@
+                 text = re.replace_all(tail, &text).into_owned();
+             }
++        } else if super::js::js_login_denied() {
++            return None;
+         }
+     }
+@@ -1762,4 +1766,8 @@
+                 text = apply_legado_regex(&text, &interpolate_json_templates(regex, v, base_url, ctx));
+             }
++        } else if row || super::js::js_login_denied() {
++            // A failed script has no field value. In particular, the entire
++            // serialized input row must never surface as a book title.
++            return None;
+         }
+     }
+@@ -2117,5 +2125,7 @@
+         let mut field = |r: &Option<String>| r.as_deref().and_then(|r| select(r, &item, &mut vars));
+         let name = field(&rule.name).unwrap_or_default();
+-        if scripted && name.is_empty() {
++        if (name.trim().is_empty() && (scripted || super::js::js_login_denied()
++            || rule.name.as_deref().and_then(chapter_js_step).is_some()))
++            || (super::js::js_login_denied() && super::js::js_denied_body(&name)) {
+             continue;
+         }

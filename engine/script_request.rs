@@ -55,6 +55,8 @@ fn digest(ctx: Ctx<'_>, text: String, algorithm: String, key: Option<String>, ba
 }
 
 pub(super) fn install<'js>(ctx: Ctx<'js>, java: Object<'js>) -> Result<()> {
-    let init: Function = ctx.eval(include_str!("kindle_script_request.js"))?;
+    use super::script_value::Builtin;
+    static REQUEST: Builtin = Builtin::new(include_str!("script_request.js"));
+    let init: Function = REQUEST.eval(&ctx)?;
     init.call((java, Func::new(parse), Func::new(digest)))
 }

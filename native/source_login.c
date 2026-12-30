@@ -100,7 +100,7 @@ struct kl_login {
     int count, page, pages, edit, redraw, signed_in, confirm, touched, x, y;
     /* The one-shot phone connection can end before the source's login job. */
     enum { INPUT_NONE, INPUT_SUBMITTED, INPUT_VERIFIED } phone_form;
-    int opening, retry, web_only, unverified, device_grant, site_confirmed;
+    int opening, retry, web_only, direct_web, unverified, device_grant, site_confirmed;
     enum frame_type frame;
     enum phone_mode phone, submitted_phone;
     enum assist_state assist_state;
@@ -351,6 +351,11 @@ static int start_request(kl_login *d, const char *action, int index, const accou
     int n = snprintf(request, cap, "{\"op\":\"source_login\",\"source\":%s,\"action\":\"%s\"", source, action);
     int status = -1;
     if (n < 0 || (size_t)n >= cap) goto finish;
+    if (d->direct_web && !strcmp(action,"open")) {
+        if (strlen(d->approved_revision)!=64 || strspn(d->approved_revision,"0123456789abcdef")!=64) goto finish;
+        n += snprintf(request+n,cap-n,",\"revision\":\"%s\"",d->approved_revision);
+        if ((size_t)n+2>=cap) goto finish;
+    }
     if (index >= 0) {
         memcpy(d->approved_revision,d->revision,sizeof(d->revision));
         n += snprintf(request+n, cap-n, ",\"revision\":\"%s\",\"layout\":\"%s\",\"index\":%d,\"form\":{",
@@ -389,7 +394,8 @@ static int start_request(kl_login *d, const char *action, int index, const accou
         d->opening = !status && !strcmp(action,"open");
     }
     d->deadline = seconds()+30;
-    d->submitted_phone=PHONE_NONE;
+    d->submitted_phone=d->direct_web && d->opening ? PHONE_DEVICE : PHONE_NONE;
+    if (d->submitted_phone==PHONE_DEVICE) d->deadline=seconds()+180;
     d->phone_form = !status && input ? INPUT_SUBMITTED : INPUT_NONE;
     d->device_grant=0;
     d->site_confirmed=0;
@@ -484,10 +490,13 @@ static int reply(kl_login *d, const char *s, size_t n) {
     if (!strcmp(outcome,"info")) {
         kl_core_json_str(s,n,"result.kind",kind,sizeof(kind));
         d->web_only = !strcmp(kind,"loginWeb");
+        int configured=0;
+        d->direct_web=d->web_only && !kl_core_json_bool(s,n,"result.webAuth",&configured) && configured;
         if (d->web_only && kl_core_json_str(s,n,"result.revision",d->approved_revision,sizeof(d->approved_revision)))
             d->approved_revision[0]=0;
         d->confirm = d->web_only || !strcmp(kind,"loginForm");
-        d->notice = d->web_only ? "手机浏览器的登录状态不会同步到本机" :
+        d->notice = d->direct_web ? "登录状态仅保存在本机" :
+                    d->web_only ? "手机浏览器的登录状态不会同步到本机" :
                     d->confirm ? "仅向信任的书源提交账号信息" :
                     "该书源未提供可用的登录表单";
     } else if (!strcmp(outcome,"form")) {
@@ -530,6 +539,10 @@ static int reply(kl_login *d, const char *s, size_t n) {
     } else if (!strcmp(outcome,"siteSessionRequired")) {
         d->unverified=1;
         d->notice="此站需要 Cookie，手机登录仅在手机生效";
+    } else if (!strcmp(outcome,"invalidAuth") || !strcmp(outcome,"webAuthFailed") || !strcmp(outcome,"webUnsupported")) {
+        d->unverified=1;
+        d->notice = !strcmp(outcome,"invalidAuth") ? "书源授权配置无效，请检查或更新书源" :
+                    !strcmp(outcome,"webUnsupported") ? "当前授权页需要浏览器支持" : "授权未通过，原登录状态未变";
     } else if (!strcmp(outcome,"unverified")) {
         d->unverified=1;
         d->notice = d->device_grant ? "未能验证设备授权，原登录状态未变" :
@@ -711,7 +724,7 @@ static int web_image(web_form *web,const unsigned char *src,size_t n,int overlay
 static int receive_web(kl_login *d) {
     const char *data=(const char *)d->bytes;
     char host[sizeof(d->host)];
-    if (d->submitted_phone!=PHONE_DEVICE || !*d->host) return -1;
+    if (d->submitted_phone!=PHONE_DEVICE || (!d->direct_web && !*d->host)) return -1;
     if (d->web) {
         web_form *web=d->web;
         size_t length=web->iw*web->ih;
@@ -749,7 +762,13 @@ static int receive_web(kl_login *d) {
         data+=8;
     }
     if (!json_len || json_len>MAX_WEB_PROMPT || image_len>MAX_WEB_IMAGE ||
-        kl_core_json_str(data,json_len,"host",host,sizeof(host)) || strcmp(host,d->host)) return -1;
+        kl_core_json_str(data,json_len,"host",host,sizeof(host))) return -1;
+    if (d->direct_web) {
+        /* Only a revision-bound authorization worker can change the displayed
+           origin between pages. All classic forms keep their exact-host check. */
+        if (!d->opening || !*host || strspn(host,"abcdefghijklmnopqrstuvwxyz0123456789.:-")!=strlen(host)) return -1;
+        strcpy(d->host,host);
+    } else if (strcmp(host,d->host)) return -1;
     web_form *web=calloc(1,sizeof(*web));
     if (!web) return -1;
     if (kl_core_json_str(data,json_len,"title",web->title,sizeof(web->title)) ||
@@ -2177,6 +2196,8 @@ static int web_screen(kl_login *d,painter *p,int pad,int line,int gap,int side) 
     int width=p->w-2*pad;
     if (width>p->h) width=p->h;
     int x=(p->w-width)/2;
+    if (d->direct_web && !*d->host && !d->web)
+        return text(p,(box){x,(p->h-line)/2,width,line},"正在打开授权页…",34,1,0);
     box host={x+gap,line+3*gap,width-2*gap,0};
     host.h=host_lines(d,p,host);
     if (host.h<=0) return -1;
@@ -2338,9 +2359,10 @@ static int draw(kl_login *d,painter *p) {
     if (d->confirm) {
         d->submit=(box){pad,top+line,inner,line};
         rounded(p,d->submit,gap,24);
-        const char *hint=d->web_only ? "请用手机扫描二维码打开第三方网页" : "登录表单和操作由第三方书源提供";
+        const char *hint=d->direct_web ? "请核对授权站网址后再确认" :
+                         d->web_only ? "请用手机扫描二维码打开第三方网页" : "登录表单和操作由第三方书源提供";
         return text(p,(box){pad,top,inner,line},hint,32,0,0) ||
-               text(p,d->submit,d->web_only?"显示网页二维码":"打开登录表单",34,1,1);
+               text(p,d->submit,d->direct_web?"打开授权网页":d->web_only?"显示网页二维码":"打开登录表单",34,1,1);
     }
     int pitch=line+gap, rows=(h-line-top)/pitch;
     if (rows<1) return -1;

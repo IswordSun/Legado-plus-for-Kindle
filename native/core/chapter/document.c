@@ -15,7 +15,7 @@ typedef struct {
     int space_in_run;
 } reference_excerpt;
 typedef struct { char name[32]; int suppressed,pre,code,raw,foreign_translation,translation_reference;
-    int svg_raster,svg_content,svg_inline,contains_svg;
+    int svg_raster,svg_content,svg_inline,contains_svg,svg_viewport;
     int reference_suppressed,reference_svg,owns_reference;
     unsigned translation_mode;int translation_css,translation_cht2s,translation_hidden;
     size_t block,resource,source,content_start,container,code_box,last_child,div_text; } frame;
@@ -51,7 +51,7 @@ void kl_core_document_free(kl_core_document *d) {
     free(d->wire_replacements);free(d->mark_shifts);
     free(d->text);free(d->units);free(d->cht2s_anchors);free(d->cht2s_styles);free(d->blocks);free(d->resources);
     for(size_t i=0;i<d->anchor_count;i++)free(d->anchors[i].id);
-    free(d->containers);free(d->anchors);free(d->epub_anchors);free(d->epub_codes);free(d->code_crlf);free(d->code_break_aliases);free(d->glyph_styles);free(d->translation_marks);memset(d,0,sizeof(*d));
+    free(d->flow_breaks);free(d->containers);free(d->anchors);free(d->epub_anchors);free(d->epub_codes);free(d->code_crlf);free(d->code_break_aliases);free(d->glyph_styles);free(d->translation_marks);memset(d,0,sizeof(*d));
 }
 static int hex_digit(unsigned char c) {
     if(c>='0'&&c<='9')return c-'0';
@@ -358,7 +358,7 @@ int kl_core_document_decode_attribute(const char *html,size_t end,char **out,uns
 static int attribute(parser *p,size_t at,size_t end,char **out) {
     return kl_core_document_decode_attribute(p->html+at,end-at,out,p->doc?&p->doc->warnings:NULL);
 }
-typedef struct { char name[32];char *id,*anchor_name,*target,*label,*type,*style,*classes,*role;int closing,self,hidden,width,height,data_width,ratio,keepfit,fullpage,stylesheet,preferred_stylesheet,image_active,image_align;size_t end; int32_t ordinal; int has_ordinal; } tag;
+typedef struct { char name[32];char *id,*anchor_name,*target,*label,*type,*style,*classes,*role;int closing,self,hidden,width,height,data_width,ratio,keepfit,fullpage,stylesheet,preferred_stylesheet,image_active,image_align;size_t end; int32_t ordinal; int has_ordinal; unsigned viewport_axes; } tag;
 static void tag_free(tag *t){free(t->id);free(t->anchor_name);free(t->target);free(t->label);free(t->type);free(t->style);free(t->classes);free(t->role);}
 static int name_char(unsigned char c){return isalnum(c)||c=='-'||c=='_'||c==':';}
 /* In HTML text, '<' followed by a space, digit or other non-tag-start is
@@ -426,6 +426,10 @@ static int read_tag(parser *p,size_t start,tag *t){
         if(same(p->html+key,key_len,"width")||same(p->html+key,key_len,"height")||
            same(p->html+key,key_len,"data-w")||same(p->html+key,key_len,"data-ratio")) {
             char *v=NULL; int rc=attribute(p,value,end,&v);if(rc)return rc;
+            if(v&&!strcmp(v,"100%")){
+                if(same(p->html+key,key_len,"width"))t->viewport_axes|=1;
+                if(same(p->html+key,key_len,"height"))t->viewport_axes|=2;
+            }
             int ratio=same(p->html+key,key_len,"data-ratio"),n=dimension(v,ratio);free(v);
             if(ratio)t->ratio=n;
             else if(n<=65535) {
@@ -828,6 +832,8 @@ static int handle_tag(parser *p,tag *t,size_t source){
     }
     if(!hidden)f.svg_raster=group?2:p->body_depth&&(svg||!parent)&&svg_tag;
     f.svg_content=svg_tag||svg_content;
+    f.svg_viewport=svg_root?t->viewport_axes==3:group&&inherited&&inherited->svg_viewport;
+    if(svg_leaf&&inherited&&inherited->svg_viewport)d->viewport_svg=1;
     /* In a direct paragraph child the native index keeps indentation only
        after the paragraph already has visible content. */
     f.svg_inline=svg_content?inherited->svg_inline:
@@ -1089,7 +1095,8 @@ static void cloud_index(kl_core_document *d,const char *html,size_t len) {
     }
     d->source_utf16_length=source16;
 }
-typedef struct { int align,align_explicit,before,after;unsigned spacing,flags;int rank[28]; int scale,line_height,weight,rule,right_rule_width,vertical,image_baseline,italic,family,gray,kl_core_translate,kl_core_cht2s,float_side,margin_left,margin_right,decoration,indent_units,hyphens; kl_core_image_sizing sizing; int list_kind; unsigned list_depth,list_owner; int32_t list_next; unsigned quote_theme,code_theme,flow_scale;
+typedef struct { int align,align_explicit,before,after;unsigned spacing,flags;int rank[29]; int writing_mode; uint32_t rgb; int scale,line_height,weight,rule,right_rule_width,vertical,image_baseline,italic,family,gray,kl_core_translate,kl_core_cht2s,float_side,margin_left,margin_right,decoration,indent_units,hyphens; kl_core_image_sizing sizing; int list_kind; unsigned list_depth,list_owner; int32_t list_next; unsigned quote_theme,code_theme,flow_scale;
+    int column_margin, column_margin_rank;
     } image_css;
 static int css_list_kind(const char *value,int shorthand){
     static const struct { const char *name;int kind; } types[]={
@@ -1123,12 +1130,15 @@ static int selector_rank(const char *s,size_t n,const tag *t) {
     }return rank?rank:1;
 }
 /* Lengths are nonnegative px or milli-em encoded as a negative integer. */
-static int css_length(const char *s,int *out) {
+static int css_bounded_length(const char *s,int *out,unsigned max_em) {
     uint64_t value=0;unsigned decimals=0;int point=0,digits=0;
     while(*s&&((*s>='0'&&*s<='9')||*s=='.')){if(*s=='.'){if(point)return -1;point=1;s++;continue;}digits=1;if(value>512000)return -1;value=value*10+(unsigned)(*s++-'0');if(point&&++decimals>3)return -1;}
     if(!digits)return -1;while(decimals++<3)value*=10;
-    if(!strcmp(s,"em")){if(value>8000)return -1;*out=-(int)value;return 0;}
+    if(!strcmp(s,"em")){if(value>max_em*1000u)return -1;*out=-(int)value;return 0;}
     if(*s&&strcmp(s,"px"))return -1;if(!*s&&value)return -1;if(value>512000)return -1;*out=(int)(value/1000);return 0;
+}
+static int css_length(const char *s,int *out) {
+    return css_bounded_length(s,out,8);
 }
 static void css_set(image_css *c,unsigned property,int value,int rank) {
     if(c->rank[property]>rank)return;c->rank[property]=rank;
@@ -1213,19 +1223,66 @@ static int css_font_family(const char *name){
     if(one_of(name,"fangsong 仿宋 FZFangSong-Z02S"))return KL_CORE_GLYPH_FAMILY_FANG_SONG;
     return -1;
 }
-static int css_text_gray(const char *value){
+/* Calibre can emit a keyword, a hex triplet and an rgb() declaration
+   for different annotations in the same chapter. Accept opaque colours
+   only. An invalid declaration must leave the earlier cascade intact. */
+static int css_rgb_function(const char *s,unsigned rgb[3]){
+    int commas=0,percent=0;
+    for(int i=0;i<3;i++){
+        while(isspace((unsigned char)*s))s++;
+        if((!isdigit((unsigned char)*s)&&*s!='.')||(s[0]=='0'&&s[1]=='x'))return -1;
+        char *end;
+        double channel=strtod(s,&end);
+        if(end==s||!(channel>=0&&channel<=255))return -1;
+        int pct=*end=='%';
+        if(!i)percent=pct;
+        if(pct){
+            if(channel>100)return -1;
+            channel=channel*255/100;
+            end++;
+        }
+        rgb[i]=(unsigned)(channel+.5);
+        s=end;
+        while(isspace((unsigned char)*s))s++;
+        if(!i)commas=*s==',';
+        if(commas&&percent!=pct)return -1;
+        if(i==2)return s[0]==')'&&!s[1]?0:-1;
+        if(commas){
+            if(*s!=',')return -1;
+            s++;
+        }else if(s==end)return -1;
+    }
+    return -1;
+}
+static int css_text_color(const char *value,uint32_t *rgb_value){
+    *rgb_value=0;
     if(!strcmp(value,"gray")||!strcmp(value,"grey"))return 128;
     if(!strcmp(value,"black"))return 0;
     if(!strcmp(value,"white"))return 255;
-    if(*value!='#')return -1;
-    size_t n=strlen(++value);
-    if(n!=3&&n!=6)return -1;
     unsigned rgb[3];
-    for(int i=0;i<3;i++){
-        int a=hex_digit((unsigned char)*value++),b=n==6?hex_digit((unsigned char)*value++):a;
-        if(a<0||b<0)return -1;
-        rgb[i]=(unsigned)(16*a+b);
+    if(!strncmp(value,"rgb(",4)){
+        if(css_rgb_function(value+4,rgb))return -1;
+    }else{
+        if(*value!='#'){
+            static const struct {const char *name,*hex;} colors[]={
+                {"red","#f00"},{"maroon","#800000"},{"blue","#00f"},{"navy","#000080"},
+                {"green","#008000"},{"lime","#0f0"},{"purple","#800080"},{"teal","#008080"},
+                {"aqua","#0ff"},{"cyan","#0ff"},{"olive","#808000"},{"yellow","#ff0"},
+                {"fuchsia","#f0f"},{"magenta","#f0f"},{"silver","#c0c0c0"},{"orange","#ffa500"}
+            };
+            for(size_t i=0;i<sizeof(colors)/sizeof(colors[0]);i++)
+                if(!strcmp(value,colors[i].name)){value=colors[i].hex;break;}
+            if(*value!='#')return -1;
+        }
+        size_t n=strlen(++value);
+        if(n!=3&&n!=6)return -1;
+        for(int i=0;i<3;i++){
+            int a=hex_digit((unsigned char)*value++),b=n==6?hex_digit((unsigned char)*value++):a;
+            if(a<0||b<0)return -1;
+            rgb[i]=(unsigned)(16*a+b);
+        }
     }
+    *rgb_value=0xff000000u|(rgb[0]<<16)|(rgb[1]<<8)|rgb[2];
     return (int)((299*rgb[0]+587*rgb[1]+114*rgb[2]+500)/1000);
 }
 static void css_side_margin(image_css *c,unsigned side,const char *value,int priority){
@@ -1242,7 +1299,39 @@ static void css_declarations(image_css *c,const char *s,size_t n,int rank,int ig
         char *important=strstr(value,"!important");int priority=rank;if(important){*important=0;while(important>value&&isspace((unsigned char)important[-1]))*--important=0;priority+=100000;}
         int font_family=same(s+key,key_end-key,"font-family");
         if(font_family&&ignore_font_family)continue;
-        if(glyph_only&&!font_family&&!same(s+key,key_end-key,"font-style")&&
+        if(same(s+key,key_end-key,"writing-mode")||same(s+key,key_end-key,"-webkit-writing-mode")||
+           same(s+key,key_end-key,"-epub-writing-mode")){
+            int mode=same(value,strlen(value),"vertical-rl")?2:same(value,strlen(value),"horizontal-tb")?1:0;
+            if(mode&&priority>=c->rank[28]){c->writing_mode=mode;c->rank[28]=priority;}
+            continue;
+        }
+        /* Vertical text starts at the top. Keep margin and padding separate
+           through the cascade: resetting padding must not clear a title-page
+           margin. Long offsets are clamped again against the actual viewport. */
+        if(glyph_only==2&&(same(s+key,key_end-key,"margin")||
+           same(s+key,key_end-key,"margin-top")||same(s+key,key_end-key,"margin-inline-start"))){
+            if(same(s+key,key_end-key,"margin"))value[strcspn(value," \t\r\n")]=0;
+            for(char *v=value;*v;v++)*v=(char)tolower((unsigned char)*v);
+            int distance;
+            if(priority>=c->column_margin_rank&&!css_bounded_length(value,&distance,32)){
+                c->column_margin_rank=priority;
+                c->column_margin=distance;
+            }
+            continue;
+        }
+        if(glyph_only==2&&(same(s+key,key_end-key,"padding")||
+           same(s+key,key_end-key,"padding-top")||same(s+key,key_end-key,"padding-inline-start"))){
+            if(same(s+key,key_end-key,"padding"))value[strcspn(value," \t\r\n")]=0;
+            for(char *v=value;*v;v++)*v=(char)tolower((unsigned char)*v);
+            css_side_margin(c,0,value,priority);
+            continue;
+        }
+        /* Vertical editions rely on relative type and em-sized glyph images.
+           Keep unrelated publisher layout rules out of the reader theme. */
+        int vertical_detail=glyph_only==2&&(same(s+key,key_end-key,"font-size")||same(s+key,key_end-key,"color")||
+            same(s+key,key_end-key,"width")||same(s+key,key_end-key,"height")||
+            same(s+key,key_end-key,"text-indent")||same(s+key,key_end-key,"text-align"));
+        if(glyph_only&&!vertical_detail&&!font_family&&!same(s+key,key_end-key,"font-style")&&
            !same(s+key,key_end-key,"font-weight")&&!same(s+key,key_end-key,"text-decoration"))continue;
         if(!font_family)for(char *v=value;*v;v++)*v=(char)tolower((unsigned char)*v);
         if(same(s+key,key_end-key,"float")&&priority>=c->rank[20]){
@@ -1290,8 +1379,8 @@ static void css_declarations(image_css *c,const char *s,size_t n,int rank,int ig
             if(family>=0){c->family=family;c->rank[16]=priority;}
         }
         if(same(s+key,key_end-key,"color")&&priority>=c->rank[17]){
-            int gray=css_text_gray(value);
-            if(gray>=0){c->gray=gray;c->rank[17]=priority;}
+            uint32_t rgb;int gray=css_text_color(value,&rgb);
+            if(gray>=0){c->rgb=rgb;c->gray=gray;c->rank[17]=priority;}
         }
         int factor;
         if(same(s+key,key_end-key,"font-size")&&priority>=c->rank[6]&&!css_font_scale(value,&factor)){c->scale=factor;c->rank[6]=priority;}
@@ -1381,7 +1470,7 @@ static void css_declarations(image_css *c,const char *s,size_t n,int rank,int ig
         }
     }
 }
-typedef struct {const char *selector,*body;size_t selector_len,body_len;int glyph_only;} css_rule;
+typedef struct {const char *selector,*body;size_t selector_len,body_len;int glyph_only,descendant;} css_rule;
 static size_t css_rules(const char *sheet,size_t n,css_rule *out,size_t capacity) {
     size_t count=0;
     size_t at=n>=3&&!memcmp(sheet,"\xef\xbb\xbf",3)?3:0,rules=0;
@@ -1400,7 +1489,7 @@ static size_t css_rules(const char *sheet,size_t n,css_rule *out,size_t capacity
    not elapsed host time. Repeated tag identities reuse the computed cascade. */
 #define CSS_WORK_BUDGET (8u*1024u*1024u)
 #define CSS_MEMO_SLOTS 32u
-typedef struct {char name[32],*id,*classes;int valid,parent_align,parent_explicit;image_css value;} css_memo;
+typedef struct {char name[32],*id,*classes;int valid,parent_align,parent_explicit,vertical;image_css value;} css_memo;
 static int cht2s_declaration(const char *s,size_t n,int *important){
     int result=0;*important=0;
     while(n){
@@ -1458,41 +1547,45 @@ static int descendant_rank(const css_rule *rule,const tag *current,const tag *an
     return rank;
 }
 static int css_sheet(image_css *c,const css_rule *rules,size_t count,const tag *t,
-                     const tag *ancestors,size_t depth,int descendants,size_t *budget,int reader_prose){
+                     const tag *ancestors,size_t depth,int descendants,size_t *budget,int reader_prose,int vertical){
     size_t attributes=strlen(t->name)+(t->id?strlen(t->id):0)+(t->classes?strlen(t->classes):0)+1;
     for(size_t i=0;i<count;i++){
         size_t cost=rules[i].selector_len+rules[i].body_len+attributes;
-        if(descendants){
+        /* Only descendant selectors visit ancestors. Charging the whole
+           sheet for one such selector drops styles late in long chapters. */
+        int nested=descendants&&rules[i].descendant;
+        if(nested){
             for(size_t j=0;j<depth;j++){
                 const tag *a=&ancestors[j];
                 cost+=strlen(a->name)+(a->id?strlen(a->id):0)+(a->classes?strlen(a->classes):0)+rules[i].selector_len;
             }
         }
         if(cost>*budget){*budget=0;return -1;}*budget-=cost;
-        int rank=descendants?descendant_rank(&rules[i],t,ancestors,depth):
+        int rank=nested?descendant_rank(&rules[i],t,ancestors,depth):
             selector_rank(rules[i].selector,rules[i].selector_len,t);
-        if(rank)css_declarations(c,rules[i].body,rules[i].body_len,rank,reader_prose&&rank==1,rules[i].glyph_only);
+        if(rank)css_declarations(c,rules[i].body,rules[i].body_len,rank,reader_prose&&rank==1,
+                                 rules[i].glyph_only&&vertical?2:rules[i].glyph_only);
     }return 0;
 }
 static int css_cached(image_css *c,const css_rule *rules,size_t count,const tag *t,
                       const tag *ancestors,size_t depth,int descendants,size_t *budget,css_memo *memo,unsigned *next,
-                      int reader_prose){
+                      int reader_prose,int vertical){
     if(!count)return 0;if(!*budget)return -1;
-    if(descendants)return css_sheet(c,rules,count,t,ancestors,depth,1,budget,reader_prose);
+    if(descendants)return css_sheet(c,rules,count,t,ancestors,depth,1,budget,reader_prose,vertical);
     const char *id=t->id?t->id:"",*classes=t->classes?t->classes:"";int parent=c->align,explicit=c->align_explicit;
-    for(unsigned i=0;i<CSS_MEMO_SLOTS;i++)if(memo[i].valid&&memo[i].parent_align==parent&&memo[i].parent_explicit==explicit&&
+    for(unsigned i=0;i<CSS_MEMO_SLOTS;i++)if(memo[i].valid&&memo[i].vertical==vertical&&memo[i].parent_align==parent&&memo[i].parent_explicit==explicit&&
         !strcmp(memo[i].name,t->name)&&!strcmp(memo[i].id,id)&&!strcmp(memo[i].classes,classes)){*c=memo[i].value;return 0;}
-    if(css_sheet(c,rules,count,t,NULL,0,0,budget,reader_prose))return -1;
+    if(css_sheet(c,rules,count,t,NULL,0,0,budget,reader_prose,vertical))return -1;
     char *saved_id=malloc(strlen(id)+1),*saved_classes=malloc(strlen(classes)+1);
     if(!saved_id||!saved_classes){free(saved_id);free(saved_classes);return 0;}
     strcpy(saved_id,id);strcpy(saved_classes,classes);css_memo *entry=&memo[(*next)++%CSS_MEMO_SLOTS];
-    free(entry->id);free(entry->classes);*entry=(css_memo){.id=saved_id,.classes=saved_classes,.valid=1,.parent_align=parent,.parent_explicit=explicit,.value=*c};strcpy(entry->name,t->name);return 0;
+    free(entry->id);free(entry->classes);*entry=(css_memo){.id=saved_id,.classes=saved_classes,.valid=1,.vertical=vertical,.parent_align=parent,.parent_explicit=explicit,.value=*c};strcpy(entry->name,t->name);return 0;
 }
 static int add_glyph_style(kl_core_glyph_style_span **spans,size_t *count,size_t *capacity,
                            size_t start,size_t end,kl_core_glyph_style_span style){
     kl_core_glyph_style_span *last=*count?&(*spans)[*count-1]:NULL;
     if(last&&last->end==start&&last->scale==style.scale&&last->flags==style.flags&&
-       last->family==style.family&&last->gray==style.gray&&last->translated==style.translated&&
+       last->family==style.family&&last->gray==style.gray&&last->rgb==style.rgb&&last->translated==style.translated&&
        last->line_height==style.line_height&&last->paragraph==style.paragraph&&
        last->code_align==style.code_align&&last->code_crlf==style.code_crlf){
         last->end=(uint32_t)end;return 0;
@@ -1541,17 +1634,29 @@ static void normalize_paragraph_families(const kl_core_document *doc,kl_core_gly
     }
 }
 
+static unsigned inline_scale(const tag *t,const image_css *css,unsigned inherited,int block){
+    unsigned scale=inherited?inherited:1000;
+    if(!block&&css->rank[6])scale=scale*(unsigned)css->scale/1000;
+    else if(one_of(t->name,"sup sub"))scale=scale*800/1000;
+    return scale<500?500:scale>2400?2400:scale;
+}
+/* A glyph image in a small annotation uses the same local em as its
+   neighbors. The layout receives em lengths relative to the base font. */
+static void resolve_image_em(kl_core_image_sizing *s,unsigned scale){
+    if(scale==1000)return;
+    int *lengths[]={&s->width,&s->height,&s->max_width,&s->max_height};
+    for(unsigned i=0;i<4;i++){
+        if(*lengths[i]>=0||(s->percent&(1u<<i)))continue;
+        *lengths[i]=(int)(((int64_t)*lengths[i]*scale-500)/1000);
+    }
+}
 static kl_core_glyph_style_span glyph_style(const tag *t,const image_css *css,kl_core_glyph_style_span inherited,int block){
     kl_core_glyph_style_span span=inherited;
-    unsigned scale=span.scale?span.scale:1000;
+    unsigned scale=inline_scale(t,css,inherited.scale,block);
     unsigned vertical=KL_CORE_GLYPH_RAISED|KL_CORE_GLYPH_LOWERED;
     if(css->rank[14])span.flags=(span.flags&~vertical)|css->vertical;
     else if(!strcmp(t->name,"sup"))span.flags=(span.flags&~vertical)|KL_CORE_GLYPH_RAISED;
     else if(!strcmp(t->name,"sub"))span.flags=(span.flags&~vertical)|KL_CORE_GLYPH_LOWERED;
-    if(!block&&css->rank[6])scale=scale*(unsigned)css->scale/1000;
-    else if(one_of(t->name,"sup sub"))scale=scale*800/1000;
-    if(scale<500)scale=500;
-    if(scale>2400)scale=2400;
     span.scale=scale==1000?0:scale;
     if(css->rank[8])
         span.flags=(span.flags&~(KL_CORE_GLYPH_BOLD|KL_CORE_GLYPH_NORMAL_WEIGHT))|
@@ -1572,27 +1677,28 @@ static kl_core_glyph_style_span glyph_style(const tag *t,const image_css *css,kl
     if(css->rank[7])span.line_height=(uint16_t)css->line_height;
     span.paragraph=!strcmp(t->name,"p");
     if(specialized_caption(t)){
-        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=128;
+        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=128;span.rgb=0;
     }else if(css->rank[17]){
-        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=(uint8_t)css->gray;
+        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=(uint8_t)css->gray;span.rgb=css->rgb;
     }else if(!strcmp(t->name,"a")){
-        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=css_text_gray("#2262a3");
+        span.flags|=KL_CORE_GLYPH_COLOR;span.gray=css_text_color("#2262a3",&span.rgb);
     }
     return span;
 }
 static kl_core_heading_style paragraph_style(const image_css *css){
     if(!css->align_explicit&&!css->indent_units&&css->hyphens!=2&&!css->spacing&&
-       !css->rank[21]&&!css->rank[22]&&!css->rule)return (kl_core_heading_style){0};
+       !css->rank[21]&&!css->rank[22]&&!css->column_margin&&!css->rule)return (kl_core_heading_style){0};
     return (kl_core_heading_style){.level=1,.scale=1000,.line_height=1000,
         .align=css->align_explicit?css->align:KL_CORE_ALIGN_JUSTIFY,
         .before=css->before,.after=css->after,.spacing=css->spacing,.paragraph=1,
         .indent_units=css->indent_units,.ordinary=1,.no_hyphens=css->hyphens==2,
         .left_margin=css->margin_left,.right_margin=css->margin_right,
+        .column_margin=css->column_margin,
         .rule=css->rule,.right_rule_width=css->right_rule_width,
         .side_spacing=(css->rank[21]?1u:0u)|(css->rank[22]?2u:0u)};
 }
 static int scan_styles(kl_core_document *document,const char *html,size_t len,char **embedded,size_t *embedded_len,
-                       kl_core_stylesheet_link_fn visit,void *context) {
+                       kl_core_stylesheet_link_fn visit,void *context,int *vertical_rules) {
     /* Walk actual tags: a style-looking string in a comment, attribute or
        script is not a stylesheet. read_tag also handles quoted '>' bytes. */
     parser scan={.doc=document,.html=html,.len=len};
@@ -1601,6 +1707,11 @@ static int scan_styles(kl_core_document *document,const char *html,size_t len,ch
         if(at+4<=len&&!memcmp(html+at,"<!--",4)){at+=4;while(at+3<=len&&memcmp(html+at,"-->",3))at++;at=at+3<=len?at+3:len;continue;}
         if(at+2<=len&&(html[at+1]=='!'||html[at+1]=='?')){const char *end=memchr(html+at,'>',len-at);at=end?(size_t)(end-html)+1:len;continue;}
         tag t;if(read_tag(&scan,at,&t)){tag_free(&t);return -1;}at=t.end;
+        if(vertical_rules&&!*vertical_rules&&!t.closing&&t.style){
+            image_css root={0};
+            css_declarations(&root,t.style,strlen(t.style),10000,0,1);
+            if(root.writing_mode==2)*vertical_rules=1;
+        }
         if(visit&&!t.closing&&t.preferred_stylesheet&&t.target&&*t.target&&
            visit(t.target,context)){tag_free(&t);return -1;}
         if(!t.closing&&!t.self&&one_of(t.name,"script style")){
@@ -1619,15 +1730,47 @@ static int scan_styles(kl_core_document *document,const char *html,size_t len,ch
 }
 int kl_core_document_stylesheet_links(const char *html,size_t len,kl_core_stylesheet_link_fn visit,void *context) {
     kl_core_document document={0};
-    return !html||len>KL_CORE_DOCUMENT_MAX_HTML||!visit?-1:scan_styles(&document,html,len,NULL,NULL,visit,context);
+    return !html||len>KL_CORE_DOCUMENT_MAX_HTML||!visit?-1:scan_styles(&document,html,len,NULL,NULL,visit,context,NULL);
 }
+/* Resolve inherited writing-mode only at the first visible unit of a
+   paragraph. Empty wrappers, hidden references and inline spans cannot
+   split a page. Keep document offsets unchanged for notes and sync. */
+typedef struct {size_t unit,capacity;int seen,vertical;} flow_cursor;
+static int record_flow(kl_core_document *d,flow_cursor *cursor,size_t start,size_t end,int mode){
+    int vertical=mode==2;
+    if(cursor->seen&&cursor->vertical==vertical)return 0;
+    while(cursor->unit<d->unit_count&&d->units[cursor->unit].source<start)cursor->unit++;
+    while(cursor->unit<d->unit_count&&d->units[cursor->unit].source<end){
+        size_t at=d->units[cursor->unit++].text;
+        if(at>=d->length||isspace((unsigned char)d->text[at]))continue;
+        if(!cursor->seen){
+            cursor->seen=1;cursor->vertical=vertical;
+            return 0;
+        }
+        while(at&&d->text[at-1]!='\n'&&d->text[at-1]!='\r'){
+            if(!isspace((unsigned char)d->text[at-1]))return 0;
+            at--;
+        }
+        if(!at)return 0;
+        if(grow((void **)&d->flow_breaks,&cursor->capacity,d->flow_count,sizeof(size_t),ITEM_LIMIT))return -1;
+        d->flow_breaks[d->flow_count++]=at;
+        cursor->vertical=vertical;
+        break;
+    }
+    return 0;
+}
+
 static int document_styles(kl_core_document *d,const char *html,size_t len,const char *css,size_t css_len,
                            int collect,int theme,int use_reader_base,int book_styles,const char *publisher,size_t publisher_len) {
     if(!d||!html||len>KL_CORE_DOCUMENT_MAX_HTML||css_len>512u*1024||(!css&&css_len)||
        publisher_len>96u*1024||(!publisher&&publisher_len))return -1;
+    free(d->flow_breaks);d->flow_breaks=NULL;d->flow_count=0;
+    flow_cursor flow={0};
+    d->vertical_rl=0;
     d->warnings&=~KL_CORE_DOC_STYLE_BUDGET;
     char *embedded=NULL;size_t embedded_len=0;
-    if(scan_styles(d,html,len,&embedded,&embedded_len,NULL,NULL)){free(embedded);return -1;}
+    int vertical_rules=0;
+    if(scan_styles(d,html,len,&embedded,&embedded_len,NULL,NULL,&vertical_rules)){free(embedded);return -1;}
     /* Native EPUBs have a small set of publisher styles ahead of book CSS. */
     static const char epub_theme[]=
         "h1{font-size:1.5em}h2{font-size:1.4em}h3{font-size:1.3em}"
@@ -1650,23 +1793,34 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
     rule_count+=css_rules(publisher,publisher_len,rules+theme_count+rule_count,author_rules-rule_count);
     rule_count+=css_rules(embedded,embedded_len,rules+theme_count+rule_count,author_rules-rule_count);
     rule_count+=theme_count;
+    {
+        /* Detect block as well as root writing modes. */
+        for(size_t i=0;i<rule_count&&!vertical_rules;i++){
+            const css_rule *rule=&rules[i];
+            size_t n=sizeof("vertical-rl")-1;
+            for(size_t j=0;j+n<=rule->body_len;j++)
+                if(same(rule->body+j,n,"vertical-rl")){vertical_rules=1;break;}
+        }
+    }
     if(!book_styles){
         size_t kept=glyph_start;
         for(size_t i=glyph_start;i<rule_count;i++){
             image_css text={0};
-            css_declarations(&text,rules[i].body,rules[i].body_len,1,0,1);
-            if(!text.rank[8]&&!text.rank[15]&&!text.rank[16]&&!text.rank[23])continue;
+            css_declarations(&text,rules[i].body,rules[i].body_len,1,0,vertical_rules?2:1);
+            if(!text.rank[8]&&!text.rank[15]&&!text.rank[16]&&!text.rank[23]&&!text.writing_mode&&
+               !text.rank[6]&&!text.rank[17]&&!text.rank[10]&&!text.rank[11]&&
+               !text.rank[21]&&!text.rank[24]&&!text.column_margin_rank&&!text.align_explicit)continue;
             rules[kept]=rules[i];
             rules[kept++].glyph_only=1;
         }
         rule_count=kept;
     }
     int descendants=0;
-    for(size_t i=0;i<rule_count&&!descendants;i++){
+    for(size_t i=0;i<rule_count;i++){
         const char *key=rules[i].selector;size_t n=rules[i].selector_len;
         while(n&&isspace((unsigned char)*key)){key++;n--;}
         while(n&&isspace((unsigned char)key[n-1]))n--;
-        for(size_t j=0;j<n;j++)if(isspace((unsigned char)key[j])){descendants=1;break;}
+        for(size_t j=0;j<n;j++)if(isspace((unsigned char)key[j])){rules[i].descendant=descendants=1;break;}
     }
     css_memo memo[CSS_MEMO_SLOTS]={0};unsigned memo_next=0;size_t budget=CSS_WORK_BUDGET;
     image_css stack[DEPTH_LIMIT],block[DEPTH_LIMIT];
@@ -1676,6 +1830,7 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
     while(at<len){
         if(!markup_open(html,len,at)){
             size_t start=at;do{at++;}while(at<len&&!markup_open(html,len,at));
+            if(record_flow(d,&flow,start,at,depth?stack[depth-1].writing_mode:0)){result=-1;break;}
             kl_core_glyph_style_span run=depth?inline_style[depth-1]:(kl_core_glyph_style_span){0};
             unsigned base=depth?stack[depth-1].flow_scale:0;
             if(base&&base!=1000){
@@ -1713,8 +1868,26 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
         /* Ignore default paragraph font rules before the cascade so even
            important defaults cannot hide a more specific publisher family. */
         int reader_prose=use_reader_base&&!strcmp(t.name,"p");
-        if(css_cached(&style,rules,rule_count,&t,ancestors,depth,descendants,&budget,memo,&memo_next,reader_prose)){
+        int parent_mode=depth?stack[depth-1].writing_mode:0;
+        int vertical=parent_mode==2;
+        int block_mode=vertical_rules&&one_of(t.name,"html body main section article header footer aside div p h1 h2 h3 h4 h5 h6 blockquote pre figure figcaption center ol ul li table tr td");
+        if(css_cached(&style,rules,rule_count,&t,ancestors,depth,descendants,&budget,memo,&memo_next,reader_prose,vertical)){
             style=(image_css){.align=inherited,.align_explicit=explicit};d->warnings|=KL_CORE_DOC_STYLE_BUDGET|KL_CORE_DOC_STYLES_IGNORED;
+        }
+        /* Keep the reader's base typography at the root. A nested block
+           may set its own direction and size in the same rule.
+           Re-evaluate only at transitions, keeping inline overrides out of the memo. */
+        if(!book_styles&&block_mode&&!one_of(t.name,"html body")){
+            image_css mode={0};
+            if(t.style)css_declarations(&mode,t.style,strlen(t.style),10000,0,1);
+            int requested=mode.rank[28]>style.rank[28]?mode.writing_mode:style.writing_mode;
+            if(requested&&vertical!=(requested==2)){
+                vertical=requested==2;
+                image_css local={.align=inherited,.align_explicit=explicit};
+                if(!css_cached(&local,rules,rule_count,&t,ancestors,depth,descendants,&budget,memo,&memo_next,reader_prose,vertical))
+                    style=local;
+                else d->warnings|=KL_CORE_DOC_STYLE_BUDGET|KL_CORE_DOC_STYLES_IGNORED;
+            }
         }
         /* The theme's important rules outrank inline attributes. A
            publisher stylesheet can replace them with an important rule. */
@@ -1722,7 +1895,9 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
         int pre_before=style.rank[1]>=100000?style.before:-1000;
         int pre_after=style.rank[2]>=100000?style.after:-1000;
         int quote_indent=style.rank[24]>=100000?style.indent_units:1;
-        if(t.style)css_declarations(&style,t.style,strlen(t.style),10000,0,!book_styles);
+        if(t.style)css_declarations(&style,t.style,strlen(t.style),10000,0,book_styles?0:vertical?2:1);
+        if(!style.writing_mode||!block_mode)style.writing_mode=parent_mode;
+        if(one_of(t.name,"html body"))d->vertical_rl=style.writing_mode==2;
         /* The reader sets the imported EPUB's base size and font. Keep
            local styles for titles, captions and other authored emphasis. */
         if(use_reader_base&&one_of(t.name,"html body"))style.rank[6]=style.rank[16]=0;
@@ -1804,6 +1979,9 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
                 r->spacing=style.spacing|parent.spacing;
                 r->space_before=style.spacing&1?style.before:parent.before;r->space_after=style.spacing&2?style.after:parent.after;
                 r->sizing=style.sizing;
+                if(record_flow(d,&flow,source,at,style.writing_mode)){tag_free(&t);result=-1;break;}
+                if(style.writing_mode==2)
+                    resolve_image_em(&r->sizing,inline_scale(&t,&style,depth?inline_style[depth-1].scale:0,0));
                 r->float_side=style.rank[20]?style.float_side:t.image_align;
                 if(r->float_side){
                     int inside=r->float_side==1;
@@ -1831,6 +2009,9 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
         if(block_index<d->block_count&&d->blocks[block_index].source==source&&
            (d->blocks[block_index].kind==KL_CORE_BLOCK_PARAGRAPH||d->blocks[block_index].kind==KL_CORE_BLOCK_PRE)){
             flow=&d->blocks[block_index].style;
+            /* A reset like padding:0 must win the cascade but does not
+               require a layout record for every ordinary paragraph. */
+            if(!book_styles&&style.writing_mode==2&&!style.margin_left)style.rank[21]=0;
             *flow=paragraph_style(&style);flow->preformatted=pre;
             d->blocks[block_index].reader_prose_family=!book_styles&&!special_font&&
                 d->blocks[block_index].kind==KL_CORE_BLOCK_PARAGRAPH;
@@ -1896,6 +2077,7 @@ static int document_styles(kl_core_document *d,const char *html,size_t len,const
     while(depth)tag_free(&ancestors[--depth]);
     if(result)free(spans);
     else{
+        if(flow.seen)d->vertical_rl=flow.vertical^(int)(d->flow_count&1);
         if(!book_styles)normalize_paragraph_families(d,spans,span_count);
         free(d->glyph_styles);d->glyph_styles=spans;d->glyph_style_count=span_count;
     }
@@ -2163,6 +2345,11 @@ static int document_parse(const char *html,size_t len,kl_core_document *out,int 
     }
     if(out->native_svg){
         out->native_svg=complete&&!(out->warnings&KL_CORE_DOC_UNSUPPORTED);
+        /* A viewport-sized SVG wrapping one raster can be fitted as a page.
+           Do not enlarge illustrations embedded in prose or multiple layers. */
+        out->viewport_svg=out->viewport_svg&&out->native_svg&&out->resource_count==1&&
+            out->resources[0].kind==KL_CORE_RESOURCE_IMAGE&&out->resources[0].start==0&&
+            out->resources[0].end==out->length&&out->length>0;
         out->cloud_supported=0;
         out->empty_page=0;
     }

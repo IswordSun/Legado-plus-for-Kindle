@@ -57,7 +57,7 @@ static menu_layout arrange_menu(const kl_core_reader *reader, int directory, kl_
 }
 
 int kl_reader_overlay_top(const kl_core_reader *reader, int top) {
-    if (!reader->layout.pages || reader->page >= reader->layout.page_count) return top;
+    if (kl_core_reader_vertical(reader) || !reader->layout.pages || reader->page >= reader->layout.page_count) return top;
     int limit = top - kl_core_ui_unit(reader->width, 16);
     const kl_core_text_page *page = &reader->layout.pages[reader->page];
     int notes = kl_core_footnotes_page_top(&reader->layout, reader->page);
@@ -79,7 +79,7 @@ int kl_reader_menu_top(const kl_core_reader *reader) {
 int kl_reader_menu_header_bottom(const kl_core_reader *reader) {
     int bar = arrange_menu(reader, 0, KL_OFFLINE_NONE).header.h;
     int bottom = bar;
-    if (reader->top >= bar || !reader->layout.page_count) return bottom;
+    if (kl_core_reader_vertical(reader) || reader->top >= bar || !reader->layout.page_count) return bottom;
     const kl_core_text_page *page = &reader->layout.pages[reader->page];
     for (size_t i = 0; i < page->line_count; ++i) {
         const kl_core_text_line *line = &reader->layout.lines[page->first_line + i];
@@ -468,6 +468,14 @@ int kl_reader_whole_progress(void) {
     return progress_percent;
 }
 
+// The first physical file may also contain the previous section. Keep
+// the page containing the new anchor, excluding only complete earlier pages.
+kl_page_progress kl_reader_section_pages(size_t before, size_t page, size_t total, size_t skip) {
+    if (before >= total || page >= total - before || before + page < skip) return (kl_page_progress){0};
+    size_t number = before + page - skip + 1;
+    return (kl_page_progress){.first = number, .last = number, .total = total - skip};
+}
+
 void kl_reader_progress_text(char text[128], size_t chapter, size_t chapters,
                              kl_page_progress pages, kl_page_progress whole_book, int supplemental) {
     int show_percent = progress_percent && !supplemental;
@@ -477,7 +485,8 @@ void kl_reader_progress_text(char text[128], size_t chapter, size_t chapters,
     }
     if (show_percent) pages = whole_book;
     char position[72];
-    if (pages.first < pages.last)
+    if (pages.notice && !pages.total) snprintf(position, sizeof(position), "%s", pages.notice);
+    else if (pages.first < pages.last)
         snprintf(position, sizeof(position), "%zu–%zu/%zu 页", pages.first, pages.last, pages.total);
     else snprintf(position, sizeof(position), "%zu/%zu 页", pages.last, pages.total);
     if (show_percent) {
@@ -541,6 +550,7 @@ static int draw_match_bar(painter *p, kl_reader_chrome chrome) {
 }
 
 static int draw_chrome(kl_core_reader *reader, painter p, kl_reader_chrome chrome) {
+    if (chrome.image_only && !chrome.link_back && !chrome.position_unsaved && !chrome.match_index) return 0;
     int margin = reader->margin, gap = kl_core_ui_unit(p.w, 24);
     kl_core_ui_box header = {margin, kl_core_ui_unit(p.w, KL_READER_HEADER_INSET), p.w - 2 * margin,
                         kl_core_ui_unit(p.w, KL_READER_HEADER_HEIGHT)};
@@ -548,6 +558,7 @@ static int draw_chrome(kl_core_reader *reader, painter p, kl_reader_chrome chrom
     kl_page_progress pages = {.first = reader->page + 1, .last = reader->page + 1,
                               .total = reader->layout.page_count};
     kl_page_progress whole_book = chrome.directory ? chrome.whole_book : pages;
+    if (chrome.section.total || chrome.section.notice) pages = chrome.section;
     kl_reader_progress_text(progress, chrome.chapter_number, chrome.chapter_count, pages, whole_book, chrome.supplemental);
     if (chrome.chapter_reviews) {
         kl_core_ui_box reviews = header_reviews(reader);
@@ -632,7 +643,7 @@ int kl_reader_refresh_chrome(kl_core_reader *reader, uint8_t *pixels, const uint
     int header = kl_core_ui_unit(w, KL_READER_HEADER_INSET) + kl_core_ui_unit(w, KL_READER_HEADER_HEIGHT);
     int footer = kl_core_ui_unit(w, KL_READER_FOOTER_INSET) + kl_core_ui_unit(w, KL_READER_FOOTER_HEIGHT);
     /* Compact landscape layouts can put the chrome within the body bounds. */
-    if (header > reader->top || footer > reader->bottom) return 1;
+    if (chrome.image_only || header > reader->top || footer > reader->bottom) return 1;
     memcpy(pixels, shown, (size_t)stride * h);
     painter p = {pixels, w, h, stride, reader->chrome};
     fill(&p, (kl_core_ui_box){0, 0, w, reader->top}, 255);

@@ -19,32 +19,9 @@ const REQUEST_COOKIE_LIMIT: usize = 16 * 1024;
 const SEARCH_DETAIL_LIMIT: usize = 64 * 1024;
 const SEARCH_DETAIL_TTL: u64 = 300;
 
-// Some sources return an authentication error with HTTP 200. Recognize
-// only a small, explicit error envelope, never a word in a chapter or a
-// status field alongside usable data. Do not store its message or expire
-// the session based on an application-level error.
-pub(crate) fn login_error_body(body: &str) -> bool {
-    use serde_json::Value;
-    if body.len() > 8192 || !body.trim_start().starts_with('{') {
-        return false;
-    }
-    let Ok(Value::Object(obj)) = serde_json::from_str(body) else {
-        return false;
-    };
-    let Some(code) = obj.get("code") else { return false };
-    (code.as_u64() == Some(401) || code.as_str() == Some("401"))
-        && obj.keys().all(|k| matches!(k.as_str(), "code" | "message" | "msg" | "data" | "timestamp"))
-        && ["message", "msg"].iter().any(|key| {
-            obj.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-        })
-        && match obj.get("data") {
-            None | Some(Value::Null) => true,
-            Some(Value::String(s)) => s.is_empty(),
-            Some(Value::Array(a)) => a.is_empty(),
-            Some(Value::Object(o)) => o.is_empty(),
-            _ => false,
-        }
-}
+#[path = "kindle_login_response.rs"]
+mod login_response;
+pub(crate) use login_response::login_error_body;
 
 #[path = "kindle_site_cookie.rs"]
 pub(crate) mod site_cookie;
@@ -57,6 +34,7 @@ pub(crate) mod login_headers;
 
 pub(crate) enum SessionJar {
     Session(SourceFile),
+    Web(SourceFile, url::Origin),
     Worker(Mutex<CookieStore>),
 }
 
@@ -71,6 +49,17 @@ pub(crate) struct SourceFile {
 pub(crate) fn jar(transport: &'static str, source: &str, reuse: bool) -> Option<Arc<SessionJar>> {
     if source.is_empty() { return None; }
     if reuse {
+        // The website may rotate its session on any request. Both transports
+        // share one HTTP-only jar restricted to the exact relying party.
+        if matches!(transport, "page" | "javascript") && !STAGING.with(|s| s.borrow().is_some()) {
+            if let Some((dir, key)) = active_account(source) {
+                let web = SourceFile::private(dir, "web", &key)?;
+                if web.file.is_file() {
+                    let site = Url::parse(source).ok()?;
+                    return Some(Arc::new(SessionJar::Web(web, site.origin())));
+                }
+            }
+        }
         if let Some(storage) = SourceFile::open("KL_SOURCE_SESSION", transport, source) {
             return Some(Arc::new(SessionJar::Session(storage)));
         }
@@ -223,7 +212,7 @@ impl SourceFile {
 impl SessionJar {
     fn read(&self) -> io::Result<CookieStore> {
         match self {
-            Self::Session(file) => Self::load(file),
+            Self::Session(file) | Self::Web(file, _) => Self::load(file),
             Self::Worker(store) => Ok(store.lock().map_err(|_| io::Error::other("cookie lock"))?.clone()),
         }
     }
@@ -236,7 +225,7 @@ impl SessionJar {
 
     fn update(&self, edit: impl FnOnce(&mut CookieStore) -> io::Result<bool>) -> io::Result<()> {
         match self {
-            Self::Session(file) => {
+            Self::Session(file) | Self::Web(file, _) => {
                 let _lock = file.lock()?;
                 let mut store = Self::load(file)?;
                 if edit(&mut store)? { file.publish(&Self::encode(&store)?)?; }
@@ -273,6 +262,7 @@ fn request_cookies<'a>(
 
 impl HttpCookies for SessionJar {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        if matches!(self, Self::Web(_, site) if *site != url.origin()) { return; }
         let mut incoming = headers.filter(|value| value.len() <= COOKIE_LIMIT)
             .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok()).peekable();
         if incoming.peek().is_none() { return; }
@@ -286,6 +276,7 @@ impl HttpCookies for SessionJar {
     }
 
     fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        if matches!(self, Self::Web(_, site) if *site != url.origin()) { return None; }
         let store = self.read().ok()?;
         let value = request_cookies(&store, url).map(|c| format!("{}={}", c.name(), c.value()))
             .collect::<Vec<_>>().join("; ");
@@ -380,7 +371,7 @@ pub(crate) fn request_generation(source: &BookSource) -> Option<String> {
     account_generation(&source.book_source_url)
 }
 fn discard(variable: &str, key: &str) {
-    for name in AUTH_FILES.into_iter().chain(["authorization"]) {
+    for name in AUTH_FILES.into_iter().chain(["authorization", "web", "renew"]) {
         if let Some(file) = SourceFile::private(variable, name, key) {
             let _ = fs::remove_file(file.file);
             if key.contains('\0') { let _ = fs::remove_file(file.lock); }
@@ -394,15 +385,101 @@ pub(crate) fn managed(source: &str) -> bool {
 pub(crate) fn forget(source: &str) {
     clear_account(source, None);
 }
+// The snapshot is local to one read. A fresh cookie name may just be a
+// challenge or a preference, so only a replacement for the same cookie
+// actually sent with this GET can trigger a transparent repeat.
+pub(crate) struct LoginRead {
+    source: String,
+    generation: String,
+    requested: Url,
+    file: SourceFile,
+    web: bool,
+    before: Vec<u8>,
+}
+
+impl LoginRead {
+    pub(crate) fn begin(source: &BookSource, spec: &crate::crawler::fetcher::RequestSpec) -> Option<Self> {
+        use crate::crawler::fetcher::HttpMethod;
+        let generation = spec.login_generation.as_ref()?;
+        if spec.method != HttpMethod::GET || spec.body.is_some() || spec.web_view
+            || source.enabled_cookie_jar == Some(false)
+            || spec.headers.iter().any(|(k,_)| k.eq_ignore_ascii_case("Cookie") || k.eq_ignore_ascii_case("Range")) {
+            return None;
+        }
+        let site = &source.book_source_url;
+        let requested = Url::parse(&spec.url).ok()?;
+        if requested.origin() != Url::parse(site).ok()?.origin() || requested.fragment().is_some()
+            || !requested.username().is_empty() || requested.password().is_some() { return None; }
+        let key = format!("{site}\0{generation}");
+        let web = source.login_web_auth.is_some();
+        let file = SourceFile::private(account_dir(), if web { "web" } else { "page" }, &key)?;
+        let before = if web {
+            if !file.file.is_file() { return None; }
+            Vec::new()
+        } else {
+            let bytes = file.read(JAR_LIMIT).ok()?;
+            if bytes.is_empty() { return None; }
+            bytes
+        };
+        Some(Self { source: site.clone(), generation: generation.clone(), requested, file, web, before })
+    }
+
+    fn current(&self) -> bool {
+        account_generation(&self.source).as_ref() == Some(&self.generation)
+    }
+
+    fn replaced(&self) -> bool {
+        let Ok(after) = self.file.read(JAR_LIMIT) else { return false };
+        if after == self.before { return false; }
+        let (Ok(old), Ok(new)) = (cookie_store::serde::json::load(self.before.as_slice()),
+                                   cookie_store::serde::json::load(after.as_slice())) else { return false };
+        let changed = request_cookies(&old, &self.requested).any(|a| {
+            !a.value().is_empty() && request_cookies(&new, &self.requested).any(|b| {
+                a.name() == b.name() && a.domain == b.domain && a.path == b.path
+                    && !b.value().is_empty() && a.value() != b.value()
+            })
+        });
+        changed
+    }
+
+    pub(crate) fn recover(
+        &self, landed: &str,
+        check: impl FnOnce(&Url, CookieStore) -> anyhow::Result<Option<CookieStore>>,
+    ) -> anyhow::Result<bool> {
+        if Url::parse(landed).ok().as_ref() != Some(&self.requested) || !self.current() { return Ok(false); }
+        if !self.web { return Ok(self.replaced() && self.current()); }
+        let key = format!("{}\0{}", self.source, self.generation);
+        let Some(gate) = SourceFile::private(account_dir(), "renew", &key) else { return Ok(false) };
+        // Serialize rechecks only. Logout and a new interactive login never
+        // wait for the network, and a delayed reply cannot re-create either.
+        let _gate = gate.lock()?;
+        if !self.current() { return Ok(false); }
+        let snapshot = self.file.read(JAR_LIMIT)?;
+        let jar = cookie_store::serde::json::load(snapshot.as_slice()).unwrap_or_default();
+        let Some(updated) = check(&self.requested, jar)? else { return Ok(false); };
+        let Some(marker) = account(&self.source) else { return Ok(false) };
+        let _account = marker.lock()?;
+        if !self.current() { return Ok(false); }
+        let _lock = self.file.lock()?;
+        if self.file.read(JAR_LIMIT)? == snapshot {
+            self.file.publish(&SessionJar::encode(&updated)?)?;
+            return Ok(true);
+        }
+        // A different response updated the jar during verification. Never
+        // overwrite it, or retry using the result of an obsolete check.
+        Err(io::Error::other("source login changed during recheck").into())
+    }
+}
+
 // A challenge on a linked site must not log out the main account.
 pub(crate) fn expire_page(source: &str, generation: &str, requested: &str, landed: &str, login_headers: bool) {
     let (Ok(base), Ok(initial), Ok(url)) = (Url::parse(source), Url::parse(requested), Url::parse(landed)) else { return };
     if initial.origin() != base.origin() || url.origin() != base.origin() { return; }
     if !login_headers {
         let key = format!("{source}\0{generation}");
-        let sent = SourceFile::private(account_dir(), "page", &key)
+        let sent = ["page", "web"].iter().any(|name| SourceFile::private(account_dir(), name, &key)
             .and_then(|file| SessionJar::load(&file).ok())
-            .is_some_and(|store| request_cookies(&store, &url).next().is_some());
+            .is_some_and(|store| request_cookies(&store, &url).next().is_some()));
         if !sent { return; }
     }
     clear_account(source, Some(generation));
@@ -427,7 +504,7 @@ pub(crate) fn login_state(source: &str) -> &'static str {
     if account(source).and_then(|file| file.read(64).ok()).as_deref() == Some(b"expired") {
         return "expired";
     }
-    if active_account(source).is_some_and(|(dir, key)| AUTH_FILES.iter().any(|name| {
+    if active_account(source).is_some_and(|(dir, key)| AUTH_FILES.iter().chain([&"web"]).any(|name| {
         SourceFile::private(dir, name, &key).is_some_and(|file| {
             if *name == "login" { file.file.is_file() }
             else { SessionJar::load(&file).is_ok_and(|store| store.iter_unexpired().next().is_some()) }
@@ -507,7 +584,7 @@ impl LoginAttempt {
             // Standalone sites have no primary login header or cookie jar.
             // Give them a generation too, so status, expiry and logout work.
             if active_account(&self.source).is_none() {
-                self.publish_account(&marker, &[], Some(&after[n]))?;
+                self.publish_account(&marker, &[], Some(&after[n]), None)?;
                 return Ok("authorized");
             }
             let file = authorization(&self.source).ok_or_else(|| io::Error::other("authorization unavailable"))?;
@@ -560,12 +637,21 @@ impl LoginAttempt {
             data.sites.clear();
             Some(serde_json::to_vec(&data)?)
         } else { None };
-        self.publish_account(&marker, &after[..n], variables.as_deref())?;
+        self.publish_account(&marker, &after[..n], variables.as_deref(), None)?;
         Ok("success")
     }
 
+    pub(crate) fn commit_web(&self, store: &CookieStore) -> io::Result<()> {
+        let marker = account(&self.source).ok_or_else(|| io::Error::other("private storage unavailable"))?;
+        let _lock = marker.lock()?;
+        if marker.read(64)? != self.original { return Err(io::Error::other("session changed")); }
+        let bytes = SessionJar::encode(store)?;
+        self.publish_account(&marker, &[], None, Some(&bytes))
+    }
+
     // Caller holds the account lock. Publish the generation marker last.
-    fn publish_account(&self, marker: &SourceFile, files: &[Vec<u8>], variables: Option<&[u8]>) -> io::Result<()> {
+    fn publish_account(&self, marker: &SourceFile, files: &[Vec<u8>],
+        variables: Option<&[u8]>, web: Option<&[u8]>) -> io::Result<()> {
         let old = active_account(&self.source);
         let id = format!("{:x}", Sha256::digest(format!("{}-{:?}", std::process::id(), SystemTime::now())));
         let key = format!("{}\0{id}", self.source);
@@ -584,6 +670,10 @@ impl LoginAttempt {
                 let file = SourceFile::private(account_dir(), "authorization", &key)
                     .ok_or_else(|| io::Error::other("authorization unavailable"))?;
                 file.publish(bytes)?;
+            }
+            if let Some(bytes) = web {
+                SourceFile::private(account_dir(), "web", &key)
+                    .ok_or_else(|| io::Error::other("web session unavailable"))?.publish(bytes)?;
             }
             marker.publish(id.as_bytes())
         };

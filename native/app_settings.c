@@ -386,6 +386,8 @@ static const struct { const char *key, *fallback; int toggle; } dav_fields[KL_DA
     [KL_DAV_SYNC_LIBRARY] = {"library", "1", 1},
     [KL_DAV_SYNC_SHELF_DATA] = {"shelfData", "1", 1},
     [KL_DAV_SYNC_ANNOTATIONS] = {"annotations", "1", 1},
+    [KL_DAV_SYNC_FONTS] = {"fonts", "0", 1},
+    [KL_DAV_SYNC_DICTIONARIES] = {"dictionaries", "0", 1},
 };
 
 int kl_dav_is_toggle(kl_dav_field field) {
@@ -454,6 +456,16 @@ int kl_dav_set(const char *inbox, kl_dav_field field, const char *value) {
                            !strncasecmp(value, "http://", 7) ? value + 7 : NULL;
         if (!host || !*host || *host == '/' || strpbrk(value, " \t\r\n?#") ||
             memchr(host, '@', strcspn(host, "/"))) goto done;
+    }
+    // Do not carry consent to upload local files over to a different account.
+    if (field == KL_DAV_URL || field == KL_DAV_USER) {
+        char before[KL_DAV_VALUE_MAX_BYTES + 1], enabled[2];
+        if (kl_dav_get(inbox, field, before, sizeof(before)) || strcmp(before, value)) {
+            for (int i = KL_DAV_SYNC_FONTS; i <= KL_DAV_SYNC_DICTIONARIES; i++) {
+                if (kl_dav_get(inbox, (kl_dav_field)i, enabled, sizeof(enabled)) ||
+                    (enabled[0] == '1' && kl_dav_set(inbox, (kl_dav_field)i, "0"))) goto done;
+            }
+        }
     }
     if (kl_dav_is_toggle(field)) strcpy(quoted, !strcmp(value, "1") ? "true" : "false");
     else if (kl_core_json_quote(value, quoted, sizeof(quoted)) < 0) goto done;

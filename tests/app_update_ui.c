@@ -39,15 +39,16 @@ int main(int argc, char **argv) {
     ui.state="/tmp";
     ui.settings_page=APP_SETTINGS;
     ui.dav_field=-1;
-    int screens[][2]={{600,800},{758,1024},{1072,1448},{1236,1648},{1264,1680},{1272,1696},{1860,2480},{1986,2648}};
+    int screens[][2]={{600,800},{758,1024},{1072,1448},{1080,1440},{1236,1648},
+                      {1264,1680},{1272,1696},{1404,1872},{1860,2480},{1986,2648}};
     for (size_t i=0; i<sizeof(screens)/sizeof(screens[0]); ++i) {
         for (int landscape=0;landscape<=1;landscape++) {
             geometry g=layout(&(kl_core_eink){.xres=screens[i][landscape],.yres=screens[i][!landscape]});
-            app_geometry panel=arrange_app(g);
-            arrange_settings_home(g,&panel);
+            app_geometry panel=arrange_app(settings_viewport(g));
+            arrange_settings_home(settings_viewport(g),&panel);
             for (int j=0;j<=SETTINGS_ROWS;j++) {
                 kl_core_ui_box box=panel.rows[j];
-                assert(box.h>0 && box.y+box.h<=g.height);
+                assert(box.h>0 && box.y+box.h<=g.nav.top);
                 if (j) assert(panel.rows[j-1].y+panel.rows[j-1].h<box.y);
             }
             kl_core_ui_box action=tool_row(g,5);
@@ -55,8 +56,8 @@ int main(int argc, char **argv) {
         }
     }
     geometry g=layout(&(kl_core_eink){.xres=758,.yres=1024});
-    app_geometry panel=arrange_app(g);
-    arrange_settings_home(g,&panel);
+    app_geometry panel=arrange_app(settings_viewport(g));
+    arrange_settings_home(settings_viewport(g),&panel);
     kl_core_ui_box row=panel.rows[6], action=tool_row(g,5);
     int x=action.x+action.w/2,y=action.y+action.h/2;
     assert(tap_app_settings(&ui,NULL,g,row.x+row.w/2,row.y+row.h/2));

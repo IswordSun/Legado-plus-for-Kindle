@@ -23,6 +23,11 @@
         }
         toString() { return this.outerHtml(); }
         toJSON() { return this.outerHtml(); }
+        className() { return this.attr('class').trim(); }
+        hasClass(name) {
+            const token = String(name).toLowerCase();
+            return token !== '' && this.className().toLowerCase().split(/\s+/).includes(token);
+        }
         selectFirst(css) { return this.select(css).first(); }
     }
 
@@ -68,6 +73,7 @@
         });
         return Object.defineProperties(list(nodes), {
             contains: {value(node) { return this.includes(node); }},
+            hasClass: {value(name) { return this.some(node => node.hasClass(name)); }},
             hasAttr: {value(key) { return this.some(node => node.hasAttr(key)); }},
             attr: {value(key, value) {
                 if (!live || arguments.length < 2)
@@ -124,8 +130,14 @@
         if (address != null) base = String(address);
         return java;
     };
-    java.getString = (rule, value, urls) => select('string', rule, typeof value === 'boolean' ? null : value, urls);
-    java.getStringList = (rule, value, urls) => select('list', rule, value, urls);
+    // Both getString(rule, isUrl) and getString(rule, content, isUrl) are
+    // used by book sources. A boolean must not replace the current document.
+    function strings(kind, rule, value, urls) {
+        if (typeof value === 'boolean') return select(kind, rule, null, urls ?? value);
+        return select(kind, rule, value, urls);
+    }
+    java.getString = (rule, value, urls) => strings('string', rule, value, urls);
+    java.getStringList = (rule, value, urls) => strings('list', rule, value, urls);
     java.getElement = rule => select('element', rule);
     java.getElements = rule => select('elements', rule);
 
@@ -169,8 +181,6 @@
             }
             tagName() { return read(this.slot, 'tagName', ''); }
             id() { return this.attr('id'); }
-            className() { return this.attr('class').trim(); }
-            hasClass(name) { return String(name) !== '' && this.className().split(/\s+/).includes(String(name)); }
             hasAttr(key) { return read(this.slot, 'attr', String(key).toLowerCase()) != null; }
             attr(key, value) {
                 key = String(key).toLowerCase();

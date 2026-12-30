@@ -40,7 +40,8 @@ def fixture_addresses(source):
             | ("https://app.example.invalid/part-5.js", false)
             | ("https://app.example.invalid/part-6.js", false))''')
     return replace_body(source, resolver, '''
-    if host == "login.example.invalid" {
+    if matches!(host, "login.example.invalid" | "identity.example.invalid" |
+        "consent.example.invalid" | "library.example.invalid") {
         return "127.0.0.1:0".parse().ok();
     }
     if matches!(host, "assets.example.invalid" | "cdn.example.invalid" |
@@ -55,12 +56,16 @@ def certificates(directory):
     def openssl(*args):
         subprocess.run(['openssl', *args], cwd=directory, check=True, stdout=subprocess.DEVNULL)
 
-    if (directory/'site.key').exists() and (directory/'ca.crt').exists() and (directory/'site.crt').exists():
+    hosts = ['login.example.invalid', 'identity.example.invalid',
+             'consent.example.invalid', 'library.example.invalid']
+    extensions = 'subjectAltName=' + ','.join('DNS:' + host for host in hosts)
+    extensions += '\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n'
+    if (all((directory / name).is_file() for name in ('site.key', 'ca.crt', 'site.crt', 'extensions.cnf'))
+            and (directory/'extensions.cnf').read_text() == extensions):
         if not subprocess.run(['openssl', 'x509', '-in', 'site.crt', '-checkend', '3600', '-noout'],
                               cwd=directory, stdout=subprocess.DEVNULL).returncode:
             return
-    (directory/'extensions.cnf').write_text(
-        'subjectAltName=DNS:login.example.invalid\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n')
+    (directory/'extensions.cnf').write_text(extensions)
     openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '7',
             '-subj', '/CN=Kindle isolated test CA', '-keyout', 'ca.key', '-out', 'ca.crt',
             '-addext', 'basicConstraints=critical,CA:TRUE')
@@ -98,7 +103,29 @@ def prepare():
     script = worker.read_text()
     copy = 'cp "$root/engine/site_cookie.rs"'
     assert script.count(copy) == 1
-    worker.write_text(script.replace(copy, 'cp "$root/ca.crt" "$checkout/crates/reader-core/src/test-ca.crt"\n'+copy))
+    # Exercise authenticated search and chapter scripts after the browser
+    # closes. Only this throwaway checkout trusts the fixture certificate.
+    inject = '''cp "$root/ca.crt" "$checkout/crates/reader-core/src/test-ca.crt"
+python3 - "$checkout/crates/reader-core/src" <<'PY'
+from pathlib import Path
+import sys
+for name in ("crawler/http_client.rs", "parser/js.rs"):
+    path = Path(sys.argv[1]) / name
+    marker = "let mut builder = Client::builder()"
+    text = path.read_text()
+    assert text.count(marker) == 1
+    if 'include_bytes!("../test-ca.crt")' not in text:
+        path.write_text(text.replace(marker, marker + """
+            .no_proxy()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(include_bytes!("../test-ca.crt")).unwrap())
+            .resolve("login.example.invalid", "127.0.0.1:0".parse().unwrap())
+            .resolve("identity.example.invalid", "127.0.0.1:0".parse().unwrap())
+            .resolve("consent.example.invalid", "127.0.0.1:0".parse().unwrap())
+            .resolve("library.example.invalid", "127.0.0.1:0".parse().unwrap())"""))
+PY
+'''
+    worker.write_text(script.replace(copy, inject + copy))
 
 
 if __name__ == '__main__':

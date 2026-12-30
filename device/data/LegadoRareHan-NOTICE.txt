@@ -1,0 +1,15 @@
+Legado Rare Han is a renamed subset of HanaMinB, 2017-09-04.
+Original by the GlyphWiki Project, http://fonts.jp/hanazono/
+Source font from Debian fonts-hanazono. The subset contains supplementary
+Han glyphs for traditional and simplified reading. Outlines are unchanged.
+Reproduction script in Legado plus for Kindle: scripts/subset-rare-han.py
+
+Hanazono Font License
+
+This font is a free software.
+Unlimited permission is granted to use, copy, and distribute it, with
+or without modification, either commercially and noncommercially.
+THIS FONT IS PROVIDED "AS IS" WITHOUT WARRANTY.
+License of this document is same as the font.
+
+Copyright 2008, 2009, 2010, 2011 GlyphWiki Project.

@@ -14,6 +14,7 @@ from android_reader_find_formats import add
 from android_reader_find_ui import text, wait_for
 from android_resume_checkpoint import restart
 from android_webdav_replay import phone, server
+from continued_epub import continued_epub
 
 NAME = formats.NAMES["epub"]
 LONG = "".join(f"{i:04} 灯塔外的海浪打湿了岸边的石阶。" for i in range(1300))[:24012]
@@ -164,8 +165,36 @@ def inline():
         print("PASS inline TOC chapters share an unbroken page", label, number, total)
 
 
+def continued():
+    initialize()
+    with server() as dav, reverse(dav.server_port):
+        phone(dav, "connect", auto=False)
+        key = add(dav, "epub", continued_epub(), 4)
+        phone(dav, "edit", id=key, index=0, quote="开头")
+        dav.offline = True
+        calls = len(dav.calls)
+        press("潮汐与灯塔")
+        for page, quote in enumerate(("开头", "续页", "末段"), 1):
+            wait_for(quote, lambda t: quote in text(t))
+            label, current, count = pages()
+            assert (current, count) == (page, 3), label
+            snap(f"continued-{page}")
+            touch(740, 800)
+        wait_for("following section", lambda t: "后章" in text(t))
+        assert pages(3)[1:] == (1, 1)
+        touch(70, 800)
+        assert pages()[1:] == (3, 3)
+        touch(70, 800)
+        assert pages()[1:] == (2, 3)
+        restart("潮汐与灯塔")
+        assert pages()[1:] == (2, 3)
+        assert len(dav.calls) == calls
+        print("PASS shared EPUB chapter spans three files, forward, reverse and offline restart")
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
+    continued()
     scroll()
     paged()
     reflow()

@@ -243,8 +243,38 @@ static int pause_recorded(const journal *j) {
     }
     return -1;
 }
+/* During stock startup a second blanket can disappear between enumeration
+   and STOP. Drop only that vanished duplicate, never a replacement identity.
+   The original journal must also be recoverable after an interrupted pause. */
+static int drop_exited_blanket(journal *saved) {
+    if(usb_profile || cold_profile)return 0;
+    size_t blankets=0,lost=SIZE_MAX;
+    for(size_t i=0;i<saved->count;i++){
+        const identity *id=&saved->items[i];
+        if(strcmp(id->name,"blanket"))continue;
+        blankets++;
+        char path[512];struct stat st;
+        snprintf(path,sizeof(path),"%s/%d",proc_root,id->pid);
+        if(stat(path,&st)==0)continue;
+        if(errno!=ENOENT || lost!=SIZE_MAX)return 0;
+        lost=i;
+    }
+    if(blankets<2 || lost==SIZE_MAX)return 0;
+    journal current;
+    if(scan(&current,0) || strcmp(current.boot,saved->boot) || current.count+1!=saved->count)return 0;
+    for(size_t i=0;i<saved->count;i++){
+        if(i==lost)continue;
+        size_t k=0;
+        while(k<current.count && !same(&saved->items[i],&current.items[k]))k++;
+        if(k==current.count)return 0;
+    }
+    fprintf(stderr,"session_duplicate_exited name=blanket pid=%d\n",saved->items[lost].pid);
+    *saved=current;
+    return 1;
+}
 static int resume_ui(const char *path) {
     journal j; if(read_journal(path,&j))return -1;
+    drop_exited_blanket(&j);
     int rc=0,x_first=java_profile;
     for(size_t i=0;i<j.count;i++)if(!strcmp(j.items[i].name,"KPPMainApp"))x_first=1;
     /* X first, then its clients. Never signal a reused PID or another boot. */
@@ -298,6 +328,10 @@ static int pause_ui(const char *path,int portable) {
     journal saved;
     if(scan(&saved,1)||access(path,F_OK)==0||errno!=ENOENT||write_journal(path,&saved))return -1;
     if(!pause_recorded(&saved))return 0;
+    if(drop_exited_blanket(&saved)){
+        if(write_journal(path,&saved))return -1;
+        return pause_recorded(&saved);
+    }
     if(!portable)return -1;
 
     const identity *lost=NULL;

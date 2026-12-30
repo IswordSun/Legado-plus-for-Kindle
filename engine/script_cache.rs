@@ -1,69 +1,22 @@
 //! Legado's script cache, scoped to the current book source.
 use crate::parser::js::js_callback_arg_to_string;
 use crate::parser::rule_engine::variables;
-use rquickjs::function::{Func, Opt};
-use rquickjs::{Ctx, Object, Value};
+use rquickjs::{Ctx, Object};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use crate::kindle_source_session::SourceFile;
 #[cfg(unix)]
 use std::cell::OnceCell;
 
-const MAX_ENTRIES: usize = 256;
-const MAX_KEY: usize = 8192;
-const MAX_VALUE: usize = 64 * 1024;
-#[cfg(unix)]
-const MAX_FILE: usize = 256 * 1024;
-
-type Values<T> = BTreeMap<String, T>;
-
-#[derive(Deserialize, Serialize)]
-struct Entry {
-    text: String,
-    expires_at: Option<u64>,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Persistent {
-    values: Values<Entry>,
-    files: Values<Entry>,
-}
-
-#[derive(Default)]
-struct State {
-    disk: Persistent,
-    memory: Values<Json>,
-}
-
-impl State {
-    fn expire(&mut self) {
-        let now = now_ms();
-        let live = |_: &String, entry: &mut Entry| entry.expires_at.is_none_or(|end| end > now);
-        self.disk.values.retain(live);
-        self.disk.files.retain(live);
-    }
-}
-
-#[derive(Default)]
-struct Changes {
-    disk: bool,
-    memory: bool,
-    memo: Option<(String, String)>,
-}
-
-#[derive(Clone, Copy)]
-enum Layer {
-    Disk,
-    File,
-    Memory,
-}
+#[path = "kindle_script_store.rs"]
+mod store;
+use store::{insert, Changes, State, Values, Variables, MAX_FILE, MAX_KEY, MAX_VALUE};
 
 static LOCAL: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(Mutex::default);
 
@@ -149,7 +102,9 @@ impl SourceVariables {
         let mut local = LOCAL_VARIABLES.lock().unwrap_or_else(|e| e.into_inner());
         Ok(apply(local.entry((self.namespace, self.source.clone())).or_default()).0)
     }
+}
 
+impl Variables for SourceVariables {
     fn find(&self, key: Option<&str>) -> Option<String> {
         let value = self.access(false, |values| {
             let value = match key {
@@ -195,13 +150,7 @@ impl SourceVariables {
 
 pub(crate) fn install_source_variables(object: &Object<'_>, source: String) -> rquickjs::Result<Rc<SourceVariables>> {
     let vars = Rc::new(SourceVariables::new("variables", source));
-    let store = vars.clone();
-    object.set("get", Func::new(move |key: String| store.find(Some(&key)).unwrap_or_default()))?;
-    let store = vars.clone();
-    object.set("put", Func::new(move |key: String, value: String| {
-        if store.put(Some(key), Some(value.clone())) { value } else { String::new() }
-    }))?;
-    install_variable_methods(object, Some(vars.clone()), None)?;
+    store::install_source(object, vars.clone())?;
     Ok(vars)
 }
 
@@ -240,7 +189,7 @@ pub(crate) fn install_book_variables(
     let vars = book.filter(|book| !book.is_empty()).map(|book| {
         Rc::new(book_variables(source, book))
     });
-    install_variable_methods(object, vars.clone(), Some(legacy))?;
+    store::install_variable_methods(variables::script_get, object, vars.clone(), Some(legacy))?;
     Ok(vars)
 }
 
@@ -250,7 +199,7 @@ pub(crate) fn install_chapter_variables(
     let vars = chapter.filter(|chapter| !chapter.is_empty()).map(|chapter| {
         Rc::new(SourceVariables::new("chapter-variables", serde_json::json!([source, book, chapter]).to_string()))
     });
-    install_variable_methods(object, vars.clone(), None)?;
+    store::install_variable_methods(variables::script_get, object, vars.clone(), None)?;
     Ok(vars)
 }
 
@@ -280,40 +229,13 @@ impl ScriptBindings {
     }
 }
 
-fn install_variable_methods(
-    object: &Object<'_>, vars: Option<Rc<SourceVariables>>, fallback: Option<Rc<SourceVariables>>,
-) -> rquickjs::Result<()> {
-    let store = vars.clone();
-    object.set("getVariable", Func::new(move |key: Opt<Option<String>>| {
-        let key = key.0.flatten();
-        let key = key.as_deref().filter(|key| !key.trim().is_empty());
-        if fallback.is_some() {
-            if let Some(value) = key.and_then(variables::script_get) { return value; }
-        }
-        store.as_ref().and_then(|values| values.find(key))
-            .or_else(|| fallback.as_ref().and_then(|values| values.find(key)))
-            .unwrap_or_default()
-    }))?;
-    object.set("putVariable", Func::new(move |key_or_value: Option<String>, value: Opt<Option<String>>| {
-        // Keep the existing keyed overload. Android's one-argument API addresses the default.
-        let Some(vars) = &vars else { return false; };
-        match value.0 {
-            Some(value) => vars.put(key_or_value.filter(|key| !key.trim().is_empty()), value),
-            None => vars.put(None, key_or_value),
-        }
-    }))?;
-    let setter: rquickjs::Function<'_> = object.get("putVariable")?;
-    object.set("setVariable", setter)?;
-    Ok(())
-}
-
 struct Cache {
     source: String,
     #[cfg(unix)]
     shared: OnceCell<Option<(SourceFile, SourceFile)>>,
 }
 
-impl Cache {
+impl store::Storage for Cache {
     fn access<T>(&self, apply: impl FnOnce(&mut State, &mut Changes) -> T) -> io::Result<T> {
         #[cfg(unix)]
         if let Some((disk, memory)) = self.shared.get_or_init(|| {
@@ -360,83 +282,6 @@ impl Cache {
         }
         Ok(result)
     }
-
-    fn get(&self, key: String, layer: Layer, only_disk: bool) -> Option<Json> {
-        self.access(|state, changes| {
-            if matches!(layer, Layer::Memory) {
-                return state.memory.get(&key).cloned();
-            }
-            if matches!(layer, Layer::Disk) && !only_disk {
-                if let Some(value @ Json::String(_)) = state.memory.get(&key) {
-                    return Some(value.clone());
-                }
-            }
-            let entries = match layer {
-                Layer::File => &state.disk.files,
-                _ => &state.disk.values,
-            };
-            let entry = entries.get(&key)?;
-            if matches!(layer, Layer::Disk) && !only_disk && entry.expires_at.is_none() {
-                changes.memo = Some((key, entry.text.clone()));
-            }
-            Some(Json::String(entry.text.clone()))
-        })
-        .ok()
-        .flatten()
-    }
-
-    fn put(&self, key: String, text: String, seconds: i32, layer: Layer) -> bool {
-        if text.len() > MAX_VALUE {
-            return false;
-        }
-        self.access(|state, changes| {
-            let expires_at = (seconds != 0)
-                .then(|| now_ms().saturating_add_signed(i64::from(seconds) * 1000));
-            let entries = match layer {
-                Layer::File => &mut state.disk.files,
-                _ => &mut state.disk.values,
-            };
-            let saved = insert(entries, key.clone(), Entry { text, expires_at });
-            if saved {
-                changes.disk = true;
-                if matches!(layer, Layer::Disk) {
-                    changes.memory = state.memory.remove(&key).is_some();
-                    if expires_at.is_none() {
-                        changes.memo = Some((key.clone(), entries[&key].text.clone()));
-                    }
-                }
-            }
-            saved
-        })
-        .unwrap_or(false)
-    }
-
-    fn put_memory(&self, key: String, value: Json) -> bool {
-        self.access(|state, changes| {
-            changes.memory = insert(&mut state.memory, key, value);
-            changes.memory
-        })
-        .unwrap_or(false)
-    }
-
-    fn delete(&self, key: &str, memory_only: bool) {
-        let _ = self.access(|state, changes| {
-            changes.memory = state.memory.remove(key).is_some();
-            if !memory_only {
-                let value = state.disk.values.remove(key);
-                let file = state.disk.files.remove(key);
-                changes.disk = value.is_some() || file.is_some();
-            }
-        });
-    }
-}
-
-fn insert<T>(entries: &mut Values<T>, key: String, value: T) -> bool {
-    if key.len() > MAX_KEY || (entries.len() >= MAX_ENTRIES && !entries.contains_key(&key)) {
-        return false;
-    }
-    entries.insert(key, value);
-    true
 }
 
 #[cfg(unix)]
@@ -448,75 +293,10 @@ fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 pub(crate) fn object(ctx: Ctx<'_>, source: String) -> rquickjs::Result<Object<'_>> {
-    let cache = Rc::new(Cache {
+    store::object(ctx, Cache {
         source,
         #[cfg(unix)]
         shared: OnceCell::new(),
-    });
-    let object = Object::new(ctx.clone())?;
-
-    let store = cache.clone();
-    object.set(
-        "get",
-        Func::new(move |key: String, disk: Opt<bool>| -> Option<String> {
-            store.get(key, Layer::Disk, disk.0.unwrap_or_default())
-                .and_then(|value| value.as_str().map(str::to_owned))
-        }),
-    )?;
-    let store = cache.clone();
-    object.set(
-        "getFile",
-        Func::new(move |key: String| -> Option<String> {
-            store.get(key, Layer::File, true)
-                .and_then(|value| value.as_str().map(str::to_owned))
-        }),
-    )?;
-    for (name, layer) in [("put", Layer::Disk), ("putFile", Layer::File)] {
-        let store = cache.clone();
-        object.set(
-            name,
-            Func::new(move |key: String, value: Value<'_>, seconds: Opt<i32>| -> bool {
-                store.put(key, js_callback_arg_to_string(value), seconds.0.unwrap_or_default(), layer)
-            }),
-        )?;
-    }
-    let store = cache.clone();
-    object.set("delete", Func::new(move |key: String| {
-        store.delete(&key, false);
-        String::new()
-    }))?;
-    let store = cache.clone();
-    object.set("deleteMemory", Func::new(move |key: String| store.delete(&key, true)))?;
-
-    let store = cache.clone();
-    let get_memory = Func::new(move |ctx, key| memory_value(&store, ctx, key));
-    object.set("getFromMemory", get_memory)?;
-    let getter: rquickjs::Function<'_> = object.get("getFromMemory")?;
-    object.set("getMemory", getter)?;
-
-    let put_memory = Func::new(move |key: String, value: Value<'_>| -> bool {
-        let Some(text) = value.ctx().json_stringify(value.clone()).ok().flatten()
-            .and_then(|json| json.to_string().ok()) else { return false; };
-        if text.len() > MAX_VALUE { return false; }
-        let Ok(parsed) = serde_json::from_str(&text) else { return false; };
-        cache.put_memory(key, parsed)
-    });
-    object.set("putMemory", put_memory)?;
-    let setter: rquickjs::Function<'_> = object.get("putMemory")?;
-    object.set("putFromMemory", setter)?;
-    Ok(object)
-}
-
-fn memory_value<'js>(cache: &Cache, ctx: Ctx<'js>, key: String) -> rquickjs::Result<Option<Value<'js>>> {
-    cache.get(key, Layer::Memory, false)
-        .map(|value| ctx.json_parse(value.to_string()))
-        .transpose()
+    }, js_callback_arg_to_string)
 }

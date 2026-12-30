@@ -4,13 +4,13 @@
 
 「开源阅读plus」适用于已越狱的 Kindle。你可以读本地书、追连载，也可以通过 WebDAV 在多台 Kindle 之间同步书架、阅读进度、书签和笔记。
 
-**[下载 v0.7.4 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.4/kindle-legado-0.7.4-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.4.md)
+**[下载 v0.7.5 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.5/kindle-legado-0.7.5-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.5.md)
 
 v0.7.3 起，应用更名为「开源阅读plus」。保留原来的 `kindle-legado` 目录和 WebDAV 路径即可继续阅读。
 
 - **首次安装**　请先安装 KUAL 或 SH_Integration / Scriptlets 文档启动器。
 - **从 v0.7.3 及更早版本升级**　请先备份，再用 USB [手动升级一次](release/INSTALL.md#升级与回退)。v0.7.2 和 v0.7.3 即使检测到新版，也可能提示「无法保存更新」。
-- **安装 v0.7.4 后**　后续版本可从「设置 → [在线升级](release/ONLINE-UPDATE.md)」检查和下载。
+- **从 v0.7.4 起**　可从「设置 → [在线升级](release/ONLINE-UPDATE.md)」检查和下载。
 
 ## 阅读与追更
 
@@ -18,7 +18,8 @@ v0.7.3 起，应用更名为「开源阅读plus」。保留原来的 `kindle-leg
 - **连载追更**　自行导入 Legado 3.0 书源后即可搜书。书架显示未读新章数，在目录点「只看新章 → 下载新章」，就能一次下载分散在各卷的更新。
 - **书源登录**　导入可信书源后，在「搜书」的书源列表点「登录」。支持的站点可用表单、扫码或授权码登录，具体方式见[书源登录说明](release/SOURCE-COMPATIBILITY.md#在-kindle-上登录书源)。
 - **跨设备续读**　在一台 Kindle 上换源后，通过 WebDAV 同步，另一台装有相同书源的 Kindle 可以接着读选定的版本。
-- **图文阅读**　EPUB 正文中的 SVG 插图可以随文字排版。图书详情会显示从当前章起能连续离线读多少章，还能按需下载正文、补齐插图。
+- **字体与词典**　在「设置 → 云端同步 → 同步内容」分别开启[自备字体或离线词典同步](release/INSTALL.md#按需下载字体和词典)。在另一台 Kindle 或[安卓版](https://github.com/IswordSun/Legado-plus-for-Android)上按需下载。
+- **图文阅读**　支持竖排 EPUB、小字批注和随正文排版的 SVG 插图。图书详情会显示从当前章起能连续离线读多少章，还能按需下载正文、补齐插图。
 - **快捷面板**　从书库顶部下拉或轻点状态栏，即可选择 Wi-Fi、切换蓝牙或调节亮度。选择 Wi-Fi 后，面板会自动刷新连接结果。可用控件随机型而异。
 
 Legado plus for Kindle **不内置或提供书源**。阅读本地书无需导入书源。

@@ -72,6 +72,10 @@ MENU_FILES = {MENU_FONT: 0o644, MENU_NOTICE: 0o644}
 EMOJI_FONT = f"{APP}/fonts/NotoEmoji.ttf"
 EMOJI_NOTICE = f"{APP}/fonts/NotoEmoji-OFL.txt"
 EMOJI_FILES = {EMOJI_FONT: 0o644, EMOJI_NOTICE: 0o644}
+RARE_HAN = {
+    "LegadoRareHan.ttf": "4dac5effeb3ed77493232b447fc32c54a06c6693a2dd1cfe5c512762ef16359c",
+    "LegadoRareHan-NOTICE.txt": "aef91691584c8fde2968baded616a257416f0ddb305f6d6343038a42e3968b2f",
+}
 SHARED_FONT_PATHS = {
     READING_FONT: f"fonts/{STYLE}",
     f"{APP}/fonts/LXGW-WenKai-OFL.txt": "fonts/LXGW-WenKai-OFL.txt",
@@ -296,6 +300,15 @@ def verify(path):
         if schema not in INSTALL_SCHEMAS or kind not in ("install", "source"):
             raise ValueError("unknown test-package format")
         install_files = INSTALL_SCHEMAS[schema]
+        if "rareHanFontSha256" in manifest:
+            if manifest["rareHanFontSha256"] != RARE_HAN["LegadoRareHan.ttf"]:
+                raise ValueError("unknown supplementary Han font")
+            for filename, checksum in RARE_HAN.items():
+                name = (f"{APP}/assets/" if kind == "install" else "project/device/data/") + filename
+                if records.get(name, {}).get("sha256") != checksum:
+                    raise ValueError(f"missing or invalid {filename}")
+                if kind == "install":
+                    install_files = {**install_files, name: 0o644}
         plus = manifest.get("plusArtwork") is True
         if plus:
             if schema < 3:
@@ -849,6 +862,12 @@ def package(build, version, output, launcher_ref, require_stripped=False, menu_f
         install_files = with_plus_artwork(install_files)
     if shared_fonts:
         metadata["fontLayout"] = "shared"
+    if (root / "scripts/subset-rare-han.py").is_file():
+        metadata["rareHanFontSha256"] = RARE_HAN["LegadoRareHan.ttf"]
+        for filename, checksum in RARE_HAN.items():
+            name = f"{APP}/assets/{filename}"
+            install[name] = (checked_bytes(stage / name, checksum), 0o644)
+            install_files = {**install_files, name: 0o644}
     if menu_font is not None:
         metadata["menuFontSha256"] = MENU_FONT_SHA
         install_files = {**install_files, **MENU_FILES}

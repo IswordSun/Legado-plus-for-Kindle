@@ -417,7 +417,8 @@ int kl_annotations_draw_ink(const kl_annotations *marks, kl_core_reader *reader,
         size_t count;
         if (kl_core_selection_geometry(reader, &range, boxes, lines, &count, &first, &last)) continue;
         for (size_t j = 0; j < count; j++)
-            fill(&p, (kl_core_ui_box){boxes[j].x, boxes[j].y + boxes[j].h - 2, boxes[j].w, 2}, 90);
+            fill(&p, kl_core_reader_vertical(reader) ? (kl_core_ui_box){boxes[j].x, boxes[j].y, 2, boxes[j].h} :
+                (kl_core_ui_box){boxes[j].x, boxes[j].y + boxes[j].h - 2, boxes[j].w, 2}, 90);
     }
     free(boxes);
     return 0;
@@ -539,9 +540,10 @@ static kl_core_ui_box selection_menu(const kl_annotations *marks, kl_core_reader
     for (size_t i = page->first_line; i < page->first_line + page->line_count; i++) {
         const kl_core_text_line *line = &reader->layout.lines[i];
         if (line->end <= marks->selection.start || line->start >= marks->selection.end) continue;
-        int y = reader->top + line->y;
+        int y = reader->top + (kl_core_reader_vertical(reader) ? line->x : line->y);
         if (first > y) first = y;
-        if (last < y + line->height) last = y + line->height;
+        int extent = kl_core_reader_vertical(reader) ? line->width : line->height;
+        if (last < y + extent) last = y + extent;
     }
     if (last < end.y + end.h) last = end.y + end.h;
     if (last < start.y + start.h) last = start.y + start.h;

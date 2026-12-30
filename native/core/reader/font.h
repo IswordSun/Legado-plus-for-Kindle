@@ -14,7 +14,9 @@ int kl_core_font_fallback_complete(void);
    caches. Reuses discovery; no file scan or font-content hash on each call.
    NULL means the bounded identity could not be represented. */
 const char *kl_core_font_fallback_identity(void);
-/* Register up to four lazy outline fallbacks, in order. Unusable files are
+/* Register lazy outline fallbacks in order. The four standard faces may be
+   followed by optional CJK-Fallback.ttf and HanaMinB.ttf, then the bundled
+   supplementary Han subset. Unusable files are
    skipped on first lookup; the primary face still supplies line metrics.
    Adding a face invalidates cached glyphs and advances. */
 int kl_core_font_add_fallback(kl_core_font *font,const char *path);
@@ -23,6 +25,8 @@ int kl_core_font_size(kl_core_font *font, unsigned px);
 /* Synthetic outline emboldening, 0 (normal) through 6. Clears glyph cache. */
 int kl_core_font_weight(kl_core_font *font,unsigned weight);
 int kl_core_font_has_primary(const kl_core_font *font,uint32_t cp);
+/* Include lazy fallbacks, without treating the replacement '?' as a match. */
+int kl_core_font_has_glyph(kl_core_font *font,uint32_t cp);
 void kl_core_font_italic(kl_core_font *font,int enabled);
 /* Publisher bold thickens the outline while keeping the measured advance. */
 void kl_core_font_publisher_bold(kl_core_font *font,int enabled);
@@ -41,4 +45,7 @@ int kl_core_font_draw(kl_core_font *font, uint32_t cp, uint8_t *canvas,
                  int width, int height, int stride, int x, int baseline);
 int kl_core_font_draw_gray(kl_core_font *font,uint32_t cp,uint8_t *canvas,
                       int width,int height,int stride,int x,int baseline,uint8_t gray);
+/* Clockwise glyph with horizontal advance running down the screen. */
+int kl_core_font_draw_sideways(kl_core_font *font,uint32_t cp,uint8_t *canvas,
+                      int width,int height,int stride,int baseline_x,int y,uint8_t gray);
 #endif

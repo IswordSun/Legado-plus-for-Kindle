@@ -1,6 +1,7 @@
 /* KL_TEST_SOURCE_LOGIN=1 bash scripts/build-native.sh kindlepw2 (or kindlehf).
    Import sample() and spec() from source_login_replay.py into a fresh private
    state, optionally adding flow_spec() for argv[9].
+   KL_TEST_LOGIN_STEPS runs only the synthetic multi-step form in argv[7].
    With argv[10], use phone_sample() and code_spec() from source_phone_replay.py.
    With KL_TEST_SITE_COOKIE=1, use site_sample() and the local TLS worker.
    With KL_TEST_PERSONAL_DEVICE=1, use personal_device_replay.py.
@@ -49,6 +50,7 @@ static kl_core_event up;
 static int stage;
 kl_login *login_from_library(kl_core_eink *, kl_core_font *, const char *, const char *, const char *, int);
 void personal_shelf_layout(kl_core_eink *,kl_core_font *);
+void resource_library_ui(kl_core_eink *,kl_core_font *,const char *,const char *,const char *);
 void run_download(kl_downloads *,kl_download_task *);
 void check_phone_search(kl_login **,kl_core_eink *,kl_core_font *,const char *);
 
@@ -1723,6 +1725,37 @@ static void sample(const char *name,int test_phone) {
     kl_login_close(&d);
     puts("form pagination, masked input, login, new worker and logout passed");
 }
+static void web_authorization(const char *name,const char *expect) {
+    kl_login *d=kl_login_open(app.program,app.worker_state,name,"书源网页授权");
+    assert(d);
+    while (d->job.pid) {
+        poll(NULL,0,10);
+        assert(!kl_login_event(d,screen.xres,screen.yres,NULL));
+    }
+    assert(d->confirm && d->direct_web && !kl_login_paint(d,&screen,app.reader.chrome));
+    int prior=d->signed_in;
+    save_screen("web-entry.pgm");
+    int result=run_action(d,d->submit);
+    const char *hosts[]={"identity.example.invalid:", "consent.example.invalid:"};
+    for (int i=0;i<2 && d->web;++i) {
+        assert(!result && d->job.pid && !strncmp(d->host,hosts[i],strlen(hosts[i])));
+        assert(d->web->count>=1 && is(d->web->items,"submit"));
+        save_screen(i?"web-consent.pgm":"web-sign-in.pgm");
+        if (!strcmp(expect,"cancel")) {
+            assert(run_action(d,d->back)==KL_LOGIN_CANCEL);
+            kl_login_close(&d);
+            puts("authorization cancelled");
+            return;
+        }
+        result=run_action(d,d->web->items[0].cell);
+    }
+    assert(!d->web);
+    if (!strcmp(expect,"success")) assert(result==KL_LOGIN_SUCCESS && d->signed_in);
+    else assert(!result && d->unverified && prior==d->signed_in);
+    kl_login_close(&d);
+    puts("verified authorization outcome");
+}
+
 static void steps(const char *name) {
     kl_login *d=kl_login_open(app.program,app.worker_state,name,"多步登录");
     assert(d);
@@ -1822,6 +1855,24 @@ int main(int argc,char **argv) {
     screen=(kl_core_eink){.xres=w,.yres=h,.line_length=w,.page_count=1,.render_buffer=calloc(w,h)};
     app.reader.chrome=kl_core_font_open(app.menu_font,32);
     assert(screen.render_buffer && app.reader.chrome);
+    if (getenv("KL_TEST_RESOURCES")) {
+        resource_library_ui(&screen,app.reader.chrome,app.program,app.worker_state,argv[7]);
+        kl_core_font_close(app.reader.chrome);
+        free(screen.render_buffer);
+        return 0;
+    }
+    if (getenv("KL_TEST_WEB_AUTH")) {
+        web_authorization(argv[7],getenv("KL_TEST_WEB_AUTH"));
+        kl_core_font_close(app.reader.chrome);
+        free(screen.render_buffer);
+        return 0;
+    }
+    if (getenv("KL_TEST_LOGIN_STEPS")) {
+        steps(argv[7]);
+        kl_core_font_close(app.reader.chrome);
+        free(screen.render_buffer);
+        return 0;
+    }
     if (getenv("KL_TEST_RESTORE_SEARCH")) {
         assert(!login_from_library(&screen,app.reader.chrome,app.program,app.worker_state,argv[7],0));
         kl_core_font_close(app.reader.chrome);

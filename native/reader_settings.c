@@ -266,7 +266,7 @@ static setting menu_setting(const kl_settings_menu *menu,const kl_core_reader *r
             {LINE_SPACE, (int)s->line_spacing, 0, KL_CORE_READER_LINE_SPACING_MAX, "行间距", NULL},
             {PARAGRAPH_SPACE, s->paragraph_gap ? (int)s->paragraph_spacing : 0, 0,
              KL_CORE_READER_PARAGRAPH_SPACING_MAX, "段间距", NULL},
-            {HORIZONTAL_MARGIN, (int)s->margin, KL_CORE_READER_MARGIN_MIN, KL_CORE_READER_MARGIN_MAX, "左右页边距", NULL},
+            {HORIZONTAL_MARGIN, (int)s->margin, KL_CORE_READER_MARGIN_MIN, KL_CORE_READER_MARGIN_MAX, "侧边距", NULL},
             {TOP_MARGIN, (int)s->top_margin, KL_CORE_READER_MARGIN_MIN, KL_CORE_READER_MARGIN_MAX, "上页边距", NULL},
             {BOTTOM_MARGIN, (int)s->bottom_margin, KL_CORE_READER_MARGIN_MIN, KL_CORE_READER_MARGIN_MAX, "下页边距", NULL},
             {.key = TEXT_FLOW},
@@ -508,7 +508,7 @@ static int draw_theme(const kl_settings_menu *menu, const kl_core_reader *reader
     if (exists) {
         kl_core_reader_style s = theme_style(menu, &reader->style, i);
         if (slot >= 0) snprintf(name, sizeof(name), "自定义 %d · %s", slot + 1, font_name(menu, s.font));
-        snprintf(summary, sizeof(summary), "%u 号 · 行距 %u · 段距 %u", s.px, s.line_spacing,
+        snprintf(summary, sizeof(summary), "%u 号 · 行间距 %u · 段间距 %u", s.px, s.line_spacing,
                  s.paragraph_gap ? s.paragraph_spacing : 0);
     } else snprintf(summary, sizeof(summary), "保存当前字体、间距与边距");
     if (menu->confirm && menu->slot == slot) {

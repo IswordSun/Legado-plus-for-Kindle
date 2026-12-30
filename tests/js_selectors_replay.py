@@ -64,8 +64,9 @@ def verify(call, origin, routes):
         ("""const doc = java.setContent('<a href="../book">甲</a><a href="../book">乙</a>', 'https://books.invalid/a/b');
             const links = doc.getStringList('a@href', null, true);
             [links.size(), links.get(0), doc.getString('a@href', null, true),
+             doc.getString('a@href', true), doc.getStringList('a@href', true).size(),
              doc.getString('a@text').split('\\n').join('-')].join('|')""",
-         '1|https://books.invalid/book|https://books.invalid/book|甲-乙'),
+         '1|https://books.invalid/book|https://books.invalid/book|https://books.invalid/book|1|甲-乙'),
         ("""const p = java.getStringList('@@id.txt@dd@data-id##2##二');
             [p.toArray().join(','), java.getString('@XPath://h2/text()'),
              java.getString('h2@text','<h2>临时</h2>'), java.getString('h2@text')].join('|')""",

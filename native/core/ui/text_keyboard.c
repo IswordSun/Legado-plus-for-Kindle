@@ -27,10 +27,11 @@ static kl_core_ui_box cell(kl_core_ui_box row, int start, int span, int total) {
 
 int kl_core_text_keyboard_geometry_with_options(const kl_core_text_input *input, int w, int h,
                                                 unsigned options, kl_core_text_keyboard_layout *g) {
-    /* The library passes a content viewport below its status bar.
-       Validate the panel size but keep all keys relative to the content. */
+    /* The library can reserve both status and navigation bars. Text entry
+       dialogs reserve only the status bar. Keys stay relative to the viewport. */
     int supported = kl_core_ui_viewport_supported(w,h) ||
-        (h < 800 && kl_core_ui_viewport_supported(w,h + kl_core_ui_unit(w,64)));
+        (h < 800 && kl_core_ui_viewport_supported(w,h + kl_core_ui_unit(w,64) +
+                                                   kl_core_ui_library_nav_height(w)));
     if (!input || !g || !supported ||
         input->mode < KL_CORE_TEXT_PINYIN || input->mode > KL_CORE_TEXT_SYMBOL) return -1;
     if (private_input(options) && (input->language != KL_CORE_TEXT_ENGLISH || input->composition[0])) return -1;

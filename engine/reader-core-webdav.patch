@@ -232,7 +232,7 @@
 +    fn book_file_url(&self, filename: &str) -> Result<Url, ReaderCoreError> {
 +        let (hash, extension) = filename.split_once('.').unwrap_or_default();
 +        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) ||
-+            !matches!(extension, "epub" | "txt" | "fb2" | "fbz" | "mobi" | "azw3" | "pdf" | "cbz" | "html" | "docx" | "rtf") {
++            !matches!(extension, "epub" | "txt" | "fb2" | "fbz" | "mobi" | "azw3" | "pdf" | "cbz" | "html" | "docx" | "rtf" | "ttf" | "otf" | "ttc" | "kld") {
 +            return Err(ReaderCoreError::Message("invalid WebDAV book file name".into()));
 +        }
 +        append_segments(&self.data_root_url()?, &["files_v1", filename], false)

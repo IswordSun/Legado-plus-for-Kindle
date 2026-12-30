@@ -2,6 +2,117 @@
 
 在已能编译 Legado plus for Kindle 的环境执行。浏览器与阅读器分开构建，测试不生成安装包。请勿把测试 CA、测试工作进程或浏览器根目录放到真机。
 
+## 安卓与 Kindle 共用的脚本表单
+
+在仓库根目录用 Bash 执行。先准备隔离的安卓模拟器 `LegadoLab`（`emulator-5576`，已安装安卓工程的 `--plus-lab` 构建），并启动限制外网访问的三台临时 Kindle 模拟器。按 PW2、KPW3、KV 的顺序填写本机 SSH 转发端口。测试会重置安卓测试应用 `org.legado.plus.lab` 的数据。所有站点和 WebDAV 响应都由本机提供，使用虚构账号。
+
+```bash
+bash scripts/build-worker.sh armv7-unknown-linux-musleabi
+KL_TEST_SOURCE_LOGIN=1 bash scripts/build-native.sh kindlepw2
+export KL_PLUS_LAB=1
+guests=(--ports 4872 4892 4890 --key ../eink-emulator/build/ssh/id_ed25519
+        --worker .build/device/kindle-legado/bin/kindlepw2/kindle-worker)
+python3 tests/android_source_engine.py "${guests[@]}"
+python3 tests/android_source_login_engine.py "${guests[@]}"
+python3 tests/android_search_templates.py "${guests[@]}"
+python3 tests/android_login_steps.py --android
+python3 tests/android_login_steps.py "${guests[@]}" \
+    --ui .build/native/kindlepw2/login-ui \
+    --font .build/device/fonts/AlibabaPuHuiTi-3-55-Regular.ttf
+```
+
+普通表单检查重新登录失败、取消、退出、重启和断网重读。分步表单在安卓界面和 Kindle 原生界面上验证验证码重试。模板用例核对站点收到的请求，包括分页、特殊字符、GBK、POST、动态请求头和显式加载登录脚本里的公共函数。
+
+另有一组聚合书源回放。将 `SAMPLE` 指向本机的单条书山聚合 JSON，再运行下列命令。脚本将规则里的站点地址换成本机回环地址，保留表单和解析逻辑。四台设备各自登录，安卓测试应用退出后再逐台验证 Kindle。检查同名版本选择、搜索翻页、详情、目录、正文、下载和离线重开。搜索、详情、目录和正文分别模拟 HTTP 401 与 HTTP 200 携带业务错误 401。测试不验证公网账号或第三方网站的可用性。
+
+```bash
+python3 tests/android_aggregate_engine.py --sample "$SAMPLE" "${guests[@]}"
+```
+
+## 外部脚本、连续请求与网页授权
+
+以下是虚构书源的配置片段。站点地址和校验值都需替换。授权流程由书源服务端发起并完成，客户端不代换授权码。已有的同站登录可以继续使用原来的 `loginUrl`。
+
+```json
+{
+  "bookSourceUrl": "https://reader.example.org",
+  "loginUrl": "/sign-in",
+  "enabledCookieJar": true,
+  "loginWebAuth": {
+    "providers": ["https://identity.example.org", "https://consent.example.org"],
+    "callback": "/callback",
+    "check": "/account"
+  },
+  "jsLib": [
+    {"url": "/assets/common.js"},
+    {"url": "https://cdn.example.org/tools.js", "sha256": "<脚本原始字节的 SHA-256，共 64 个十六进制字符>"}
+  ]
+}
+```
+
+### 脚本依赖
+
+- 需要脚本时才加载 `jsLib`。可用内联代码、单个 HTTPS 地址、旧式字典或按顺序执行的数组。依赖有先后顺序时请用数组。书源同步会保留 `jsLib` 和 `loginUi` 原有的数组、对象或字符串类型。`{"url":"/assets/common.js"}` 从书源站点根目录解析。跨站依赖须提供 SHA-256，也可写成 `https://cdn.example.org/tools.js#sha256=…`。
+- 只从可信来源导入规则。库文件单独匿名下载，不携带登录信息，不跟随重定向。最多 8 个外部文件，每个最多 256 KiB，合并后的脚本库最多 512 KiB。任一依赖失败时整段停止。缓存读取时重新核对内容摘要。更新已固定摘要的文件时，请同时更新规则里的摘要。
+- 搜索、详情、目录或正文脚本可连续调用 `java.get`、`java.post`、`java.head`、`java.connect`、`java.ajax` 或 `java.ajaxAll`。同一次调用中的局部变量和请求结果会保留。`ajaxAll` 按输入顺序返回响应对象，每一项单独计数。普通解析每次最多 8 个脚本请求，单次响应体最多 4 MiB。按解码后正文的 UTF-8 大小累计，每次解析最多 8 MiB。登录表单使用独立的交互流程。
+- 先用 `code()` 或 `isSuccessful()` 判断可选资源。批量请求里的 404 可以跳过。服务器返回 503 后停止后续请求，重试从新的一次操作开始。搜索地址的可选探测若未收到响应，可按 `code() === 0` 选择本地备用地址。中断的目录和章节不覆盖已保存的完整内容。
+
+### 网页授权
+
+1. 书源从自己的 HTTPS 登录页发起跳转。`providers` 提供一到四个精确的授权站点，包含非默认端口。首次跳转须带本次 `state`。如果使用 `redirect_uri`，它必须等于书源站的完整回调地址。
+2. 用户核对当前站点后确认。授权站之间各自使用临时会话。最后通过 GET 返回书源定义的 `callback`，查询参数须含授权码 `code` 和相同的 `state`。不接受令牌回传、通配站点或跨站转发登录表单。
+3. 书源服务端建立自己的会话。客户端随后访问同站的 `check`，须收到 HTTP 200 与 `{"authenticated":true}`。取消、拒绝、验证失败均保留已有登录。手机和 Kindle 分别登录，WebDAV 只同步书源规则。
+4. 安卓使用系统 WebView。Kindle 支持可呈现的登录表单和确认页。站点只有浏览器专用组件、缺少可用的回调或状态检查接口时，仍可能无法完成登录。
+
+### 登录过期和恢复
+
+搜索、详情、目录或正文的首次同站 GET 返回 HTTP 401，或 HTTP 200 携带明确的 401 错误对象时，客户端可以恢复本机登录。正常正文中的数字、提示语和带有效数据的响应不会触发这一步。
+
+- 普通书源须由原站替换本次请求已有的、仍适用于该地址的 Cookie。新增偏好设置或重复发送原值不能触发重试。
+- 声明 `loginWebAuth` 的书源，由客户端访问同站的 `check`。接口须直接返回 HTTP 200 和 `{"authenticated":true}`，可以随响应更新会话。登录页、回调和第三方授权页不会自动重开。
+- 满足恢复条件后只重新读取一次原地址。不会自动重填密码、重复提交 POST、跳过验证码，或把受限请求发到别的域名。状态检查否认登录或恢复后再次收到明确的 401 时，登录入口会重新出现。状态接口超时、服务故障或响应格式错误时，保留原登录供稍后重试。
+- 没有可用的续期方式时，仍需在当前设备完成登录。书源规则和登录状态分开管理，设备间不传递登录 Cookie。
+
+### 脚本编译
+
+程序只在当前进程中复用内置辅助脚本的 QuickJS 编译结果。每次执行都会在当前上下文重新初始化对象和变量。书源规则、外部脚本库和网页不能提供字节码，退出进程后缓存随之释放。
+
+Kindle 每次脚本求值的时限仍为 3 秒，同一组脚本请求中成功传输的等待时间最多可单独计 3 秒。额度在整组请求间共享。限速等待、失败请求和纯脚本执行不会增加额度。单次请求超时、8 次请求上限和 8 MiB 累计响应上限仍然有效。登录表单请求使用原有时限。
+
+### 本机回放
+
+`tests/android_source_corpus.py` 从测试人员已有的 JSON 导出目录中按摘要筛选 8 组目录字段和 5 段登录检查脚本。正文、URL 和账号用本机测试数据，回放核对章节名、链接和登录检查结果。格格党网另有一例带有效章节的限频响应，须停止解析且不能触发登录。测试不访问原站。缺少本地样本时可以仅使用 `--size` 跑脚本性能用例。该用例逐项比较章节名和链接，并验证脚本变量隔离。计时包含通信开销，不设置依赖宿主机速度的通过门槛。
+
+```bash
+python3 tests/android_source_corpus.py --corpus "$EXPORTS" --size 200 --repeat 5 --android \
+  --ports "$PW2_PORT" "$KPW3_PORT" "$KV_PORT" --key "$LAB_KEY" --worker "$SOFT_FLOAT_WORKER"
+```
+
+若只想检查一批书源的登录字段能否导入，可在上面的命令中添加 `--import-only`。它会清空专用安卓测试应用的数据，只取登录相关字段、脚本库和 Cookie 开关，用匿名名称和虚构站点建立停用的条目，核对导入数。导入过程中不执行脚本，也不能据此推断站点当前可以登录。
+
+使用三台临时 Kindle 模拟器和隔离的安卓测试应用。各端独立登录虚构书源，测试站点绑定本机回环地址。下面的工作进程仅用于测试，使用单独的测试证书。保持上面的模拟器端口顺序。
+
+```bash
+python3 tests/site_cookie_fixture.py host
+python3 tests/site_cookie_fixture.py armv7-unknown-linux-musleabi
+KL_TEST_SOURCE_LOGIN=1 bash scripts/build-native.sh kindlepw2
+export KL_PLUS_LAB=1
+for sample in "" "--chain" "--form"; do
+    python3 tests/android_source_authorization.py --host $sample
+    python3 tests/android_source_authorization.py --android $sample
+    python3 tests/android_source_authorization.py --ports 4872 4892 4890 $sample
+done
+python3 tests/android_source_authorization.py --ports 4872 4892 4890 --layout
+python3 tests/android_source_authorization.py --ports 4872 4892 4890 --sync
+```
+
+默认回放连续两个授权站、书源确认、授权失败保留原会话和独立取书。每章需要两次追加请求。最后一次返回 503 时，安卓应丢弃半章并允许重试，Kindle 刷新失败应保留原文。两端重新打开两章时都不应再访问站点。
+
+- `--sync` 需同时启动安卓和三台 Kindle 模拟器，使用标准的 ARM 工作进程同步。安卓先完成本机授权再退出。三台 Kindle 应保留规则原有的数据类型，登录状态为「未登录」。最后从 KV 停用该书源，安卓同步后复核配置和启用状态。
+- `--chain` 核对五次连续的延迟请求、可选地址探测、响应体累计超限、缓存内容损坏、脚本库下载中断和再次加载。只在本轮的临时测试环境里改动两个测试库的缓存，重新下载时必须复用已经恢复的那一个。
+- `--form` 使用依赖外部库的两步表单，第一次故意输入错误的虚构验证码，重试后检查两个连续的登录请求、会话更新及重新搜书。
+- `--layout` 在同三台 Kindle 模拟器上另外使用 600×800、1448×1072 和 1986×2648 的视口检查授权站点和确认按钮。追加 `--evidence <目录>` 可保存灰阶画面。
+
 ## 普通浏览器授权
 
 本路径直接使用 Kindle 的临时网页，无需安装 WPE 或电脑辅助程序。在本机启动使用临时磁盘和受限网络的 QEMU，SSH 端口只转发到回环地址。脚本会核对模拟器身份。下面以 PW2 的 4872 端口为例，第三方样本需自行提供。

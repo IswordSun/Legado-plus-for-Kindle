@@ -11,6 +11,7 @@ def toggle(expected):
     states = {n.get("text"): n.get("checked") for n, _ in nodes()}
     assert states["书源规则"] == expected
     assert states["书架分组和置顶"] == "false"
+    assert states["自备字体"] == states["离线词典"] == "false"
     assert states["阅读统计"] == ("true" if expected == "false" else "false")
 
 
@@ -27,8 +28,8 @@ def run(dav):
     tap("书源规则")
     control("保存并同步")
     snap("webdav")
+    # This fixture already approved its loopback address during connect.
     tap("保存并同步")
-    tap("继续")
     control("立即同步")
     assert manifest(dav)["sources"][rule["bookSourceUrl"]]["bookSourceName"] == "海风文库"
     adb("shell", "am", "force-stop", PACKAGE)

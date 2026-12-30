@@ -80,12 +80,16 @@ pub(super) fn library(state: &Path) -> PathBuf {
 // How many more bytes can be staged while retaining room for the
 // installed original, any converted copy and the reader's own state?
 pub(super) fn transfer_budget(path: &Path, filename: &Path, staged: u64) -> io::Result<u64> {
-    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
-    const STORAGE_RESERVE: u64 = 16 * 1024 * 1024;
     let copies = match Format::for_path(filename) {
         Some(Format::Epub | Format::Pdf | Format::Cbz) => 2,
         _ => 3,
     };
+    transfer_space(path, staged, copies)
+}
+
+pub(super) fn transfer_space(path: &Path, staged: u64, copies: u64) -> io::Result<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    const STORAGE_RESERVE: u64 = 16 * 1024 * 1024;
     let path = CString::new(path.as_os_str().as_bytes())?;
     let mut stat = MaybeUninit::<libc::statvfs>::uninit();
     // statvfs initializes the buffer on success. Both paths are on the book volume.

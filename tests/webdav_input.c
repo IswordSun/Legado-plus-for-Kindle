@@ -50,7 +50,8 @@ int main(void) {
     assert(!kl_dav_set(directory, KL_DAV_USER, "updated"));
     assert(!kl_dav_get(directory, KL_DAV_URL, loaded, sizeof(loaded)) && !strcmp(loaded, "https://dav.example/books/"));
     for (int field = KL_DAV_SYNC_LIBRARY; field < KL_DAV_FIELD_COUNT; ++field) {
-        assert(!kl_dav_get(directory, field, loaded, sizeof(loaded)) && !strcmp(loaded, "1"));
+        const char *expected = field >= KL_DAV_SYNC_FONTS ? "0" : "1";
+        assert(!kl_dav_get(directory, field, loaded, sizeof(loaded)) && !strcmp(loaded, expected));
         assert(!kl_dav_set(directory, field, "0"));
     }
     for (int field = KL_DAV_SYNC_LIBRARY; field < KL_DAV_FIELD_COUNT; ++field)
@@ -58,6 +59,17 @@ int main(void) {
     assert(!kl_dav_set(directory, KL_DAV_SYNC_SHELF_DATA, "1"));
     assert(!kl_dav_get(directory, KL_DAV_SYNC_SHELF_DATA, loaded, sizeof(loaded)) && !strcmp(loaded, "1"));
     assert(!kl_dav_get(directory, KL_DAV_SYNC_LIBRARY, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
+    assert(!kl_dav_set(directory, KL_DAV_SYNC_FONTS, "1"));
+    assert(!kl_dav_set(directory, KL_DAV_SYNC_DICTIONARIES, "1"));
+    assert(!kl_dav_set(directory, KL_DAV_USER, "updated"));
+    assert(!kl_dav_get(directory, KL_DAV_SYNC_FONTS, loaded, sizeof(loaded)) && !strcmp(loaded, "1"));
+    assert(!kl_dav_set(directory, KL_DAV_USER, "different"));
+    assert(!kl_dav_get(directory, KL_DAV_SYNC_FONTS, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
+    assert(!kl_dav_get(directory, KL_DAV_SYNC_DICTIONARIES, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
+    assert(!kl_dav_set(directory, KL_DAV_SYNC_DICTIONARIES, "1"));
+    assert(!kl_dav_set(directory, KL_DAV_URL, "https://other.example/"));
+    assert(!kl_dav_get(directory, KL_DAV_SYNC_DICTIONARIES, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
+    assert(!kl_dav_get(directory, KL_DAV_SYNC_SHELF_DATA, loaded, sizeof(loaded)) && !strcmp(loaded, "1"));
     legacy = fopen(config, "r");
     assert(legacy && fgets(loaded, sizeof(loaded), legacy));
     assert(strstr(loaded, legacy_fields));

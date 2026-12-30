@@ -342,6 +342,7 @@ enum Request {
         #[serde(default)] temporary: bool },
     KeepWebdavBook { id: String, binding: String },
     PublishWebdavBooks { config: PathBuf },
+    WebdavResources { config: PathBuf, kind: String, id: Option<String> },
     AndroidProgress { config: PathBuf, progress: PathBuf, id: String, binding: String, push: bool, confirm: Option<String>,
         pairing: Option<android_sync::Pairing>, #[serde(default)] auto_sync: bool, auto_profile: Option<String> },
     SyncPositions { id: String, binding: String, progress: PathBuf },
@@ -2211,7 +2212,8 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             guard.try_lock_shared()?;
             let text = core.read_source(json_source_name(&source)?, None).await?;
             let hash = sync::digest(text.as_bytes());
-            if action == "submit" && revision.as_deref() != Some(hash.as_str()) {
+            if (action == "submit" || (action == "open" && revision.is_some())) &&
+                revision.as_deref() != Some(hash.as_str()) {
                 return Err("login form changed".into());
             }
             let spec = serde_json::from_str(&text).map_err(|_| "invalid source")?;
@@ -2572,6 +2574,8 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             sync::transfer_book(state, &config, &progress, &id, &binding, upload, temporary).await,
         Request::KeepWebdavBook { id, binding } => local_books::keep_download(state, id, binding),
         Request::PublishWebdavBooks { config } => sync::publish_originals(state, &config).await,
+        Request::WebdavResources { config, kind, id } =>
+            sync::resources::browse(state, &config, kind, id).await,
         Request::AndroidProgress { config, progress, id, binding, push, confirm, pairing, auto_sync, auto_profile } =>
             match android_sync::transfer(core, state, &config, &progress, &id, &binding, push, confirm.as_deref(),
                                          pairing, auto_sync, auto_profile.as_deref()).await {
@@ -2732,6 +2736,9 @@ fn error_code(error: &ReaderCoreError) -> &'static str {
         }
         if source.is::<BookVerificationRequired>() {
             return "SOURCE_VERIFICATION_REQUIRED";
+        }
+        if source.is::<reader_core::parser::js::source_login::StatusUnavailable>() {
+            return "SOURCE_LOGIN_STATUS_UNAVAILABLE";
         }
         if source.is::<BookLoginCheckFailed>() {
             return "SOURCE_LOGIN_CHECK_FAILED";

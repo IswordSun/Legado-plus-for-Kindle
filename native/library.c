@@ -54,13 +54,25 @@ typedef struct {
 typedef enum { NAV_SHELF, NAV_SEARCH, NAV_SETTINGS, NAV_COUNT } library_tab;
 typedef enum { IDLE, GET_SHELF, GET_SOURCES, IMPORT, IMPORT_LOCAL, TOGGLE, DELETE_SOURCES, FIND, GET_DETAIL, ADD,
                FIND_SWITCH, PREPARE_SWITCH, APPLY_SWITCH, MANAGED_SOURCE, REMOVE, CLEAR_OFFLINE, EXPORT_CACHED_BOOK,
-               SYNC, SYNC_CHECK, SYNC_FILE, SYNC_POSITIONS, SYNC_PICK, OPEN_CLOUD, SHELF_EDIT,
+               SYNC, SYNC_CHECK, SYNC_FILE, SYNC_RESOURCES, SYNC_POSITIONS, SYNC_PICK, OPEN_CLOUD, SHELF_EDIT,
                SHELF_DETAILS, SHELF_DETAIL_INTRO, SCAN_ART, REPAIR_ART, RESTORE_POSITION, SET_SHELF_REFRESH, BATCH_SOURCES, BATCH_SWITCH, LINK_DETAIL,
                ANDROID_BOOKS_LIST, ANDROID_BOOKS_IMPORT, CLOUD_BOOKS_DOWNLOAD_ALL, TEST_SOURCE, READ_STATISTICS, TOOL_JOB } operation;
 typedef enum { READING_UNCHECKED, READING_UNOPENED, READING_ACTIVE, READING_FINISHED } shelf_reading;
 typedef enum { IMPORT_HIDDEN, IMPORT_METHODS, IMPORT_WIFI, IMPORT_LINK, IMPORT_ANDROID_BOOKS } import_panel;
 typedef enum { APP_CLOSED, APP_SETTINGS, APP_WALLPAPER, APP_STATISTICS, APP_WEBDAV, APP_WALLPAPER_PICK,
-               APP_DAV_CONTENT } app_page;
+               APP_DAV_CONTENT, APP_DAV_RESOURCES } app_page;
+enum { RESOURCE_ROWS = 7, RESOURCE_LIMIT = 256 };
+typedef struct {
+    char name[121], id[65];
+    long bytes;
+    int installed;
+} cloud_resource;
+typedef struct {
+    cloud_resource *rows;
+    size_t count, page, active;
+    int dictionary;
+    const char *notice;
+} resource_browser;
 typedef enum { BARS_WEEK, BARS_MONTH, BARS_YEAR, BARS_TOTAL, BARS_COUNT } bar_range;
 typedef enum { GROUP_CLOSED, GROUP_FILTER, GROUP_ASSIGN, GROUP_ACTIONS, GROUP_EDITOR, GROUP_DELETE, GROUP_REMOVE } group_panel_mode;
 typedef enum { SHELF_PANEL_CLOSED, SHELF_PANEL_FILTER, SHELF_PANEL_MORE } shelf_panel_mode;
@@ -314,6 +326,7 @@ typedef struct {
     sync_choice sync_choices[SYNC_CHOICES];
     size_t sync_count, sync_page;
     char sync_message[384];
+    resource_browser resources;
     size_t page, suggested, switch_choices_page;
     int search_page, search_requested, search_retry, search_end, search_page_has_new;
     int search_batch_failed, search_remaining, search_offer_login;
@@ -609,7 +622,7 @@ static void enqueue(library *ui, operation op, const char *message, const char *
     }
     ui->pending = op;
     ui->removing_from_group = 0;
-    ui->deadline = now.tv_sec + (op == SYNC_FILE || op == OPEN_CLOUD || op == ANDROID_BOOKS_IMPORT ? 1860 :
+    ui->deadline = now.tv_sec + (op == SYNC_FILE || op == SYNC_RESOURCES || op == OPEN_CLOUD || op == ANDROID_BOOKS_IMPORT ? 1860 :
                                 op == IMPORT_LOCAL || op == EXPORT_CACHED_BOOK ||
                                 (op == TOOL_JOB && (ui->tools.job == JOB_DICTIONARY || ui->tools.job == JOB_UPGRADE)) ? 900 :
                                 op == IMPORT || op == DELETE_SOURCES ||
@@ -877,7 +890,14 @@ static void restore_search_scope(library *ui) {
     enqueue(ui, GET_SOURCES, NULL, "{\"op\":\"source_view\"}");
 }
 
+static void close_resources(library *ui) {
+    if (ui->pending == SYNC_RESOURCES) cancel(ui);
+    free(ui->resources.rows);
+    ui->resources = (resource_browser){0};
+}
+
 static void open_tab(library *ui, library_tab tab) {
+    if (ui->settings_page == APP_DAV_RESOURCES) close_resources(ui);
     if (tab == NAV_SETTINGS) {
         if (ui->pending == TEST_SOURCE) {
             cancel(ui);
@@ -1300,6 +1320,12 @@ static void cancel_background_sync(kl_auto_sync *sync) {
     kl_worker_close(&sync->worker);
 }
 
+static int reading_resources_enabled(const char *inbox) {
+    char value[2];
+    return (!kl_dav_get(inbox, KL_DAV_SYNC_FONTS, value, sizeof(value)) && value[0] == '1') ||
+           (!kl_dav_get(inbox, KL_DAV_SYNC_DICTIONARIES, value, sizeof(value)) && value[0] == '1');
+}
+
 static int cloud_sync_enabled(const char *inbox, int include_shelf) {
     char address[KL_DAV_VALUE_MAX_BYTES + 1], enabled[2], library[2], annotations[2], shelf_data[2];
     return !kl_dav_get(inbox, KL_DAV_URL, address, sizeof(address)) && address[0] &&
@@ -1307,7 +1333,7 @@ static int cloud_sync_enabled(const char *inbox, int include_shelf) {
         ((!kl_dav_get(inbox, KL_DAV_SYNC_LIBRARY, library, sizeof(library)) && library[0] == '1') ||
          (!kl_dav_get(inbox, KL_DAV_SYNC_ANNOTATIONS, annotations, sizeof(annotations)) && annotations[0] == '1') ||
          (include_shelf && !kl_dav_get(inbox, KL_DAV_SYNC_SHELF_DATA, shelf_data, sizeof(shelf_data)) &&
-          shelf_data[0] == '1'));
+          shelf_data[0] == '1') || (include_shelf && reading_resources_enabled(inbox)));
 }
 
 int kl_auto_sync_open(kl_auto_sync *sync, const kl_selection *book, kl_worker *worker) {
@@ -1339,6 +1365,8 @@ static const char *sync_partial_failure(const char *json, size_t size) {
     if (!kl_core_json_bool(json, size, "result.coversFailed", &failed) && failed) return "封面同步未完成，可重试";
     if (!kl_core_json_bool(json, size, "result.orderFailed", &failed) && failed) return "排序同步未完成，可重试";
     if (!kl_core_json_bool(json, size, "result.editionsFailed", &failed) && failed) return "换源记录未同步，已保留本机版本";
+    if (!kl_core_json_str(json, size, "result.resources.status", status, sizeof(status)) &&
+        !strcmp(status, "failed")) return "字体或词典同步未完成，可重试";
     if (!kl_core_json_str(json, size, "result.readingStats.status", status, sizeof(status)) &&
         !strcmp(status, "failed")) return "阅读统计同步未完成，可重试";
     return NULL;
@@ -1432,7 +1460,8 @@ void kl_auto_sync_poll(kl_auto_sync *sync, int idle) {
         }
         if (!strcmp(status, "synced")) {
             sync->refresh |= changed;
-            sync->publish_originals = kl_core_json_has(json, size, "result.added");
+            sync->publish_originals = kl_core_json_has(json, size, "result.added") ||
+                                      kl_core_json_has(json, size, "result.resourcesPending");
             printf("webdav_background=synced changed=%d\n", changed);
         } else if (!ok) {
             puts("webdav_background=retry");
@@ -1455,6 +1484,10 @@ void kl_auto_sync_poll(kl_auto_sync *sync, int idle) {
             long uploaded = 0;
             if (result == 1) (void)kl_core_json_int(sync->originals_worker.reply, sync->originals_worker.length,
                                                "result.uploaded", &uploaded);
+            if (result == 1 && sync_partial_failure(sync->originals_worker.reply, sync->originals_worker.length)) {
+                sync->last_synced = 0;
+                puts("webdav_resources=retry");
+            }
             if (uploaded) printf("webdav_originals_uploaded=%ld\n", uploaded);
             kl_worker_close(&sync->originals_worker);
         }
@@ -1502,8 +1535,80 @@ static void run_sync(library *ui, int check) {
     cancel_background_sync(ui->auto_sync);
     operation op = check ? SYNC_CHECK : SYNC;
     enqueue(ui, op, NULL, request);
+    // Match the file transfer budget only for manual sync with large resources.
+    if (ui->pending == SYNC && reading_resources_enabled(ui->inbox)) ui->deadline += 1860 - 180;
     snprintf(ui->sync_message, sizeof(ui->sync_message), "%s",
              ui->pending != op ? "WebDAV 任务无法启动" : check ? "正在测试连接" : "正在同步");
+}
+
+static void request_resources(library *ui, size_t active) {
+    resource_browser *browser = &ui->resources;
+    char config[DAV_PATH_CAP], progress[DAV_PATH_CAP], request[DAV_PATH_CAP + 192];
+    if (ui->pending != IDLE || active > browser->count) return;
+    if (!sync_paths(ui->auto_sync, config, progress)) {
+        browser->notice = "WebDAV 配置路径无效";
+        return;
+    }
+    const char *kind = browser->dictionary ? "dictionaries" : "fonts";
+    if (active) {
+        const cloud_resource *row = &browser->rows[active - 1];
+        if (row->installed) return;
+        snprintf(request, sizeof(request), "{\"op\":\"webdav_resources\",\"config\":%s,"
+                 "\"kind\":\"%s\",\"id\":\"%s\"}", config, kind, row->id);
+    } else {
+        snprintf(request, sizeof(request), "{\"op\":\"webdav_resources\",\"config\":%s,\"kind\":\"%s\"}", config, kind);
+    }
+    cancel_background_sync(ui->auto_sync);
+    enqueue(ui, SYNC_RESOURCES, NULL, request);
+    browser->active = ui->pending == SYNC_RESOURCES ? active : 0;
+    browser->notice = ui->pending != SYNC_RESOURCES ? "任务未启动，请重试" :
+                      active ? "正在下载并校验文件" : "正在读取云端清单";
+}
+
+static int parse_resource(const char *json, size_t length, void *context) {
+    resource_browser *list = context;
+    if (list->count >= RESOURCE_LIMIT) return -1;
+    cloud_resource *row = &list->rows[list->count];
+    char kind[16];
+    if (kl_core_json_str(json, length, "id", row->id, sizeof(row->id)) ||
+        strlen(row->id) != 64 || strspn(row->id, "0123456789abcdef") != 64 ||
+        kl_core_json_str(json, length, "name", row->name, sizeof(row->name)) || !*row->name ||
+        kl_core_json_str(json, length, "kind", kind, sizeof(kind)) ||
+        strcmp(kind, list->dictionary ? "dictionaries" : "fonts") ||
+        kl_core_json_int(json, length, "bytes", &row->bytes) || row->bytes < 12 ||
+        kl_core_json_bool(json, length, "installed", &row->installed)) return -1;
+    list->count++;
+    return 0;
+}
+
+static void resources_receipt(library *ui, const char *json, size_t size, int valid) {
+    resource_browser *list = &ui->resources;
+    char status[24] = "", id[65];
+    if (valid) (void)kl_core_json_str(json, size, "result.status", status, sizeof(status));
+    if (!strcmp(status, "disabled")) list->notice = list->dictionary ? "请先开启离线词典同步" : "请先开启自备字体同步";
+    else if (!strcmp(status, "unconfigured")) list->notice = "请先设置 WebDAV 账号";
+    else if (list->active) {
+        cloud_resource *row = &list->rows[list->active - 1];
+        if (!strcmp(status, "installed") && !kl_core_json_str(json, size, "result.id", id, sizeof(id)) &&
+            !strcmp(row->id, id)) {
+            row->installed = 1;
+            list->notice = list->dictionary ? "已下载，可在词典与生词本中管理" : "已下载，可在排版设置中选择";
+        } else list->notice = "下载或校验失败，点选文件重试";
+    } else {
+        resource_browser next = {.dictionary = list->dictionary};
+        if (!strcmp(status, "ready") && (next.rows = calloc(RESOURCE_LIMIT, sizeof(cloud_resource))) &&
+            !kl_core_json_array_view(json, size, "result.items", parse_resource, &next)) {
+            if (list->page * RESOURCE_ROWS < next.count) next.page = list->page;
+            free(list->rows);
+            *list = next;
+            if (!list->count) list->notice = list->dictionary ? "暂无词典，请在原设备开启词典同步" : "暂无字体，请在原设备开启字体同步";
+        } else {
+            free(next.rows);
+            list->notice = "清单读取失败，请点刷新重试";
+        }
+    }
+    list->active = 0;
+    cancel(ui);
 }
 
 static void transfer_book(library *ui, const item *book) {
@@ -2840,6 +2945,10 @@ static int receipt(library *ui) {
         printf("source_delete removed=%ld failed=%ld valid=%d\n", removed, failed, valid);
         return 1;
     }
+    if (op == SYNC_RESOURCES) {
+        resources_receipt(ui, json, size, valid);
+        return 1;
+    }
     if (op == ANDROID_BOOKS_LIST || op == ANDROID_BOOKS_IMPORT || op == CLOUD_BOOKS_DOWNLOAD_ALL) {
         // Parse the reply while it is still owned by the worker.
         android_books_receipt(ui, op, json, size, valid);
@@ -3041,6 +3150,7 @@ static int receipt(library *ui) {
         break;
     }
     case TOOL_JOB:
+    case SYNC_RESOURCES:
     case ANDROID_BOOKS_LIST:
     case ANDROID_BOOKS_IMPORT:
     case CLOUD_BOOKS_DOWNLOAD_ALL:
@@ -3192,6 +3302,15 @@ static int receipt(library *ui) {
             if (partial) {
                 used = strlen(ui->sync_message);
                 snprintf(ui->sync_message + used, sizeof(ui->sync_message) - used, "%s%s", used ? "\n" : "", partial);
+            }
+            if (!partial && kl_core_json_has(json, size, "result.resources.status")) {
+                long fonts = 0, dictionaries = 0;
+                (void)kl_core_json_int(json, size, "result.resources.fonts.uploaded", &fonts);
+                (void)kl_core_json_int(json, size, "result.resources.dictionaries.uploaded", &dictionaries);
+                used = strlen(ui->sync_message);
+                if (fonts || dictionaries)
+                    snprintf(ui->sync_message + used, sizeof(ui->sync_message) - used, "%s已上传字体 %ld 款 · 词典 %ld 本",
+                             used ? "\n" : "", fonts, dictionaries);
             }
             if (!ui->sync_message[0]) snprintf(ui->sync_message, sizeof(ui->sync_message), "同步完成");
             break;
@@ -3559,23 +3678,61 @@ static int hit(kl_core_ui_box box, int x, int y) {
 }
 
 typedef struct {
+    kl_core_ui_box tabs[NAV_COUNT], previous, number, next;
+    kl_core_ui_box back, reviews;
+    int top;
+} library_navigation;
+
+/* Root pages share a bottom bar. Dialogs with their own header keep their
+   independent controls and never have live navigation underneath them. */
+static library_navigation arrange_navigation(int w, int h, int header) {
+    int height = kl_core_ui_library_nav_height(w), top = h - height;
+    int inset = kl_core_ui_unit(w, 32), gap = kl_core_ui_unit(w, 24);
+    int pager = kl_core_ui_unit(w, 316), arrow = kl_core_ui_unit(w, 86);
+    int action = kl_core_ui_unit(w, 206), x = w - inset - pager;
+    int tab = (x - gap - inset) / NAV_COUNT;
+    if (tab > kl_core_ui_unit(w, 306)) tab = kl_core_ui_unit(w, 306);
+    library_navigation nav = {
+        .top = top,
+        .previous = {x, top, arrow, height},
+        .number = {x + arrow, top, pager - 2 * arrow, height},
+        .next = {w - inset - arrow, top, arrow, height},
+        .back = {inset, 0, action, header},
+        .reviews = {w - inset - action, 0, action, header},
+    };
+    for (int i = 0; i < NAV_COUNT; ++i)
+        nav.tabs[i] = (kl_core_ui_box){inset + i * tab, top, tab, height};
+    return nav;
+}
+
+typedef struct {
     int width, height, header, row, top, status;
     kl_core_ui_box previous, next, back, retry;
+    library_navigation nav;
 } geometry;
 
-static library_tab tab_at(geometry g, int x) {
-    if (x < g.width / NAV_COUNT) return NAV_SHELF;
-    return x < NAV_SETTINGS * g.width / NAV_COUNT ? NAV_SEARCH : NAV_SETTINGS;
+static library_tab tab_at(const library_navigation *nav, int x, int y) {
+    for (int i = 0; i < NAV_COUNT; ++i)
+        if (hit(nav->tabs[i], x, y)) return (library_tab)i;
+    return NAV_COUNT;
+}
+
+/* With no results, the retry or login action can use the page-number space. */
+static kl_core_ui_box next_page_button(const library_navigation *nav, int empty) {
+    kl_core_ui_box button = nav->next;
+    if (empty) { button.x = nav->number.x; button.w += nav->number.w; }
+    return button;
 }
 
 static geometry layout(const kl_core_eink *display) {
     int w = display->xres, h = display->yres - kl_shelf_bar_height(w);
     int header = kl_core_ui_unit(w, 86), status = kl_core_ui_unit(w, 64), top = header + status;
-    int row = (h - top - header) / ROWS_PER_PAGE;
+    library_navigation nav = arrange_navigation(w, h, header);
+    int row = (nav.top - top) / ROWS_PER_PAGE;
     int desired = kl_core_ui_unit(w, 138), retry = kl_core_ui_unit(w, 224);
     if (row > desired) row = desired;
     return (geometry){.width = w, .height = h, .header = header, .status = status, .top = top,
-        .row = row, .previous = {0, h - header, w / 3, header},
+        .row = row, .nav = nav, .previous = {0, h - header, w / 3, header},
         .next = {2 * w / 3, h - header, w - 2 * w / 3, header},
         .back = {w / 3, h - header, 2 * w / 3 - w / 3, header},
         .retry = {w - retry - kl_core_ui_unit(w, 44), header + kl_core_ui_unit(w, 8), retry, status - kl_core_ui_unit(w, 16)}};
@@ -3744,13 +3901,13 @@ static shelf_grid arrange_shelf(geometry g, const library *ui) {
     int list_view = ui->shelf_cache->list_view;
     int w = g.width, columns = list_view ? 1 : ui->columns, inset = kl_core_ui_unit(w, 48), gap = kl_core_ui_unit(w, 24);
     int span = w - 2 * inset + gap;
-    int recent_y = g.header + kl_core_ui_unit(w, 20);
+    int recent_y = kl_core_ui_unit(w, 20);
     int recent_height = list_view ? kl_core_ui_unit(w, 296)
-        : (g.height - 2 * g.header) * recent_percent[columns - KL_SHELF_MIN_COLUMNS] / 100;
-    int recent_limit = (g.height - g.header) / 3;
+        : g.nav.top * recent_percent[columns - KL_SHELF_MIN_COLUMNS] / 100;
+    int recent_limit = g.nav.top / 3;
     if (recent_height > recent_limit) recent_height = recent_limit;
     int recent_space = recent_height + kl_core_ui_unit(w, 20);
-    int toolbar = kl_core_ui_unit(w, 64), footer = g.height - g.header;
+    int toolbar = kl_core_ui_unit(w, 64), footer = g.nav.top;
     int has_recent = shelf_has_recent(ui);
     int tools_y = recent_y + (has_recent ? recent_space : 0);
     int extra = ui->managing || (!ui->moving && shelf_is_filtered(ui->shelf_cache)) ? kl_core_ui_unit(w, 66) : 0;
@@ -4397,6 +4554,37 @@ static int draw_group_card(painter *p, shelf_card card, kl_core_ui_box more, con
            kl_ellipsized_label(p, card.title, group->name, 0, 20);
 }
 
+static void draw_nav_arrow(painter *p, kl_core_ui_box target, library_icon arrow, int enabled) {
+    int size = kl_core_ui_unit(p->w, 37);
+    int width = kl_core_ui_unit(p->w, 74), height = kl_core_ui_unit(p->w, 66);
+    int cx = target.x + target.w / 2, cy = target.y + target.h / 2;
+    rounded(p, (kl_core_ui_box){cx - width / 2, cy - height / 2, width, height}, height / 2, enabled ? 232 : 246);
+    draw_library_icon(p, (kl_core_ui_box){cx - size / 2, cy - size / 2, size, size}, arrow, enabled ? 0 : 164);
+}
+
+static int draw_library_pager(painter *p, const library_navigation *nav, size_t page, size_t pages,
+                              const char *more) {
+    if (!pages && !more) return 0;
+    if (pages) {
+        char number[32];
+        snprintf(number, sizeof(number), pages >= 100 ? "%zu/%zu" : "%zu / %zu", page + 1, pages);
+        draw_nav_arrow(p, nav->previous, ICON_BACK, page > 0);
+        int size = kl_core_ui_text_size(p->w, 31);
+        if (kl_core_font_size(p->font, size)) return -1;
+        if (pages >= 1000) {
+            while (size > kl_core_ui_unit(p->w, 20) && kl_reader_text_width(p->font, number) > nav->number.w - 2)
+                if (kl_core_font_size(p->font, --size)) return -1;
+        }
+        if (label(p, nav->number, number, 1, 0)) return -1;
+    }
+    if (more && page + 1 >= pages) {
+        kl_core_ui_box button = next_page_button(nav, !pages);
+        return kl_core_font_size(p->font, kl_core_ui_text_size(p->w, 29)) || label(p, button, more, 1, 0);
+    }
+    draw_nav_arrow(p, nav->next, ICON_FORWARD, page + 1 < pages);
+    return 0;
+}
+
 static int draw_shelf(library *ui, painter *p, geometry g) {
     if (prepare_shelf_view(ui)) return -1;
     shelf_grid grid = arrange_shelf(g, ui);
@@ -4506,15 +4694,7 @@ static int draw_shelf(library *ui, painter *p, geometry g) {
                        label(p, tag, ui->managing ? "□" : "置顶", 1, marked ? 255 : 32)) return -1;
         }
     }
-    int has_next = grid.offset + grid.capacity < ui->visible_count;
-    if (ui->page || has_next) {
-        char number[64];
-        snprintf(number, sizeof(number), "%zu / %zu", ui->page + 1, grid.pages);
-        fill(p, (kl_core_ui_box){grid.left, g.previous.y, p->w - 2 * grid.left, 1}, 215);
-        if ((ui->page && label(p, g.previous, "‹ 上一页", 1, 32)) ||
-            (has_next && label(p, g.next, "下一页 ›", 1, 32)) ||
-            label(p, g.back, number, 1, 81)) return -1;
-    }
+    if (ui->visible_count && draw_library_pager(p, &g.nav, ui->page, grid.pages, NULL)) return -1;
     if (ui->pending == IDLE && !ui->visible_count &&
         label(p, (kl_core_ui_box){grid.left, grid.top, g.width - 2 * grid.left, g.row},
               query_active ? "没有找到符合条件的书" : cache->group_filter[0] && !cache->reading_filter && !cache->origin_filter ? "分组里还没有书" : ui->rows.count ? "没有符合当前筛选的书" :
@@ -5103,7 +5283,7 @@ typedef struct { kl_core_ui_box add, download, read, intro, retry, login; } sear
 static search_book_panel arrange_search_book(geometry g, const library *ui) {
     int margin = kl_core_ui_unit(g.width, 44), gap = kl_core_ui_unit(g.width, 14);
     int width = (g.width - 2 * margin - 2 * gap) / 3;
-    int height = kl_core_ui_unit(g.width, 76), y = g.back.y - height - gap;
+    int height = kl_core_ui_unit(g.width, 76), y = g.nav.top - height - gap;
     int top = g.top + 2 * g.row;
     search_book_panel panel = {
         .add = {margin, y, width, height},
@@ -5135,17 +5315,50 @@ static int draw_library_tabs(painter *p, geometry g, screen view, int settings) 
         [NAV_SETTINGS] = {ICON_SETTINGS, "设置"},
     };
     int active = settings ? NAV_SETTINGS : in_search_section(view) ? NAV_SEARCH : NAV_SHELF;
-    int inset = kl_core_ui_unit(g.width, 17), top = kl_core_ui_unit(g.width, 12);
-    int icon = kl_core_ui_unit(g.width, 33);
-    fill(p, (kl_core_ui_box){0, g.header - 1, g.width, 1}, 205);
-    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 34))) return -1;
+    int width = kl_core_ui_unit(g.width, 128), height = kl_core_ui_unit(g.width, 60);
+    int icon = kl_core_ui_unit(g.width, 46), top = g.nav.top + kl_core_ui_unit(g.width, 12);
+    int text_y = top + height + kl_core_ui_unit(g.width, 2);
+    fill(p, (kl_core_ui_box){0, g.nav.top, g.width, 1}, 199);
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 33))) return -1;
     for (int i = 0; i < NAV_COUNT; i++) {
-        int left = i * g.width / NAV_COUNT, right = (i + 1) * g.width / NAV_COUNT;
-        kl_core_ui_box tab = {left + inset, top, right - left - 2 * inset, g.header - 2 * top};
-        if (i == active) rounded(p, tab, kl_core_ui_unit(g.width, 14), 225);
-        if (icon_label(p, tab, tabs[i].icon, icon, tabs[i].text, 0)) return -1;
+        kl_core_ui_box tab = g.nav.tabs[i];
+        int center = tab.x + tab.w / 2;
+        if (i == active)
+            rounded(p, (kl_core_ui_box){center - width / 2, top, width, height}, height / 2, 20);
+        draw_library_icon(p, (kl_core_ui_box){center - icon / 2, top + (height - icon) / 2, icon, icon},
+                          tabs[i].icon, i == active ? 255 : 0);
+        kl_core_ui_box text = {tab.x, text_y, tab.w, kl_core_ui_unit(g.width, 42)};
+        if (label(p, text, tabs[i].text, 1, 0)) return -1;
     }
     return 0;
+}
+
+static const char *library_back_title(const library *ui) {
+    if (ui->view == SOURCES) return ui->source_mode == SOURCE_BROWSE ? "返回搜书" : "退出多选";
+    if (ui->view == DETAIL) return "返回结果";
+    if (ui->view == RESULTS) {
+        if (ui->pending != FIND) return "返回搜书";
+        if (ui->search_personal) return "取消加载";
+        if (ui->search_preview) return "停止搜索";
+        return ui->search_page || ui->search_remaining ? "取消加载" : "取消搜索";
+    }
+    if (ui->pending != IDLE) return "取消";
+    return ui->view == SWITCH_TOC ? "返回选源" : "返回书架";
+}
+
+static int draw_library_heading(painter *p, geometry g, const library *ui) {
+    static const char *const titles[] = {
+        [SEARCH] = "搜书", [RESULTS] = "搜索结果", [DETAIL] = "图书详情", [SOURCES] = "书源管理",
+        [SWITCH_SOURCES] = "更换书源", [SWITCH_TOC] = "选择章节",
+    };
+    const char *title = ui->view == RESULTS && ui->search_personal ? "个人书架" : titles[ui->view];
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 36)) ||
+        label(p, (kl_core_ui_box){0, 0, g.width, g.header}, title, 1, 0)) return -1;
+    if (ui->view == SEARCH) return 0;
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 30)) ||
+        icon_label(p, g.nav.back, ICON_BACK, kl_core_ui_unit(g.width, 32), library_back_title(ui), 0)) return -1;
+    return ui->view == DETAIL && ui->pending == IDLE && kl_review_supported(ui->book_url) &&
+           label(p, g.nav.reviews, "查看书评", 1, 0);
 }
 
 typedef struct { kl_core_ui_box query, scope, reset, manage, test, link, personal; } search_geometry;
@@ -5181,7 +5394,7 @@ static int draw_source_test(painter *p, geometry g, search_geometry search, cons
     int row = kl_core_ui_unit(g.width, 60), inset = kl_core_ui_unit(g.width, 22);
     int stages = sizeof(source_rule_fields) / sizeof(*source_rule_fields);
     int lines = stages + !!ui->source_test.book[0] + !!ui->source_test.chapter[0];
-    if (top + lines * row + gap > g.height) row = (g.height - top - gap) / lines;
+    if (top + lines * row + gap > g.nav.top) row = (g.nav.top - top - gap) / lines;
     if (row < 1) return 0;
     rounded(p, (kl_core_ui_box){x, top, width, lines * row}, kl_core_ui_unit(g.width, 12), 242);
     x += inset;
@@ -5234,7 +5447,7 @@ static int draw_source_toolbar(painter *p, geometry g, const library *ui, int ma
     rounded(p, bar.primary, radius, enabled ? 34 : 239);
     if (active && ui->rows.count) rounded(p, bar.manage, radius, 239);
     else outline(p, bar.manage, radius, 216);
-    char title[64] = "书源管理";
+    char title[64];
     if (selecting) {
         snprintf(title, sizeof(title), "已选 %zu", ui->source_selected);
         if (enabled) rounded(p, bar.group, radius, 239);
@@ -5246,6 +5459,7 @@ static int draw_source_toolbar(painter *p, geometry g, const library *ui, int ma
             return -1;
     }
     else {
+        snprintf(title, sizeof(title), "共 %zu 个书源", ui->rows.count);
         rounded(p, bar.all, radius, *ui->tools.filter ? 40 : 239);
         if (label(p, bar.all, *ui->tools.filter ? "清除筛选" : "筛选书源", 1, *ui->tools.filter ? 255 : 26)) return -1;
     }
@@ -5279,8 +5493,14 @@ enum { WALLPAPER_ROWS = 5 };
 static const kl_wallpaper_mode wallpaper_modes[] = {KL_WALLPAPER_CUSTOM, KL_WALLPAPER_SYSTEM, KL_WALLPAPER_COVER};
 static const char *const dav_fields[KL_DAV_FIELD_COUNT] = {
     "服务器地址", "账号", "密码", "自动同步", "允许 HTTP",
-    "书架、原书与进度", "分组与书源", "书签、划线与笔记",
+    "书架、原书与进度", "分组与书源", "书签、划线与笔记", "自备字体", "离线词典",
 };
+static geometry settings_viewport(geometry g) {
+    g.height = g.nav.top;
+    g.header = 0;
+    return g;
+}
+
 static app_geometry arrange_app(geometry g) {
     int margin = kl_core_ui_unit(g.width, 48), width = g.width - 2 * margin;
     int top = g.header + kl_core_ui_unit(g.width, 34), row = kl_core_ui_unit(g.width, 92);
@@ -5482,6 +5702,15 @@ static int settings_toggle(painter *p, kl_core_ui_box box, const char *name, int
     return 0;
 }
 
+static int settings_link(painter *p, kl_core_ui_box box, const char *name, const char *action) {
+    if (app_row(p, box, name, "", 0)) return -1;
+    int width = kl_reader_text_width(p->font, action);
+    if (width <= 0 || width > box.w / 2) return -1;
+    box.x += box.w - kl_core_ui_unit(p->w, 25) - width;
+    box.w = width;
+    return label(p, box, action, 0, 0);
+}
+
 static int wallpaper_pager(painter *p, kl_core_ui_box box, size_t page, size_t count) {
     if (count <= WALLPAPER_ROWS) return 0;
     size_t pages = (count + WALLPAPER_ROWS - 1) / WALLPAPER_ROWS;
@@ -5514,7 +5743,7 @@ static int draw_wallpaper_settings(painter *p, const app_geometry *panel, const 
                 label(p, (kl_core_ui_box){box.x + box.w - status - pad, box.y, status, box.h},
                       checked ? "已选" : "未选", 1, checked ? 32 : 92)) return -1;
         }
-        return wallpaper_pager(p, panel->rows[5], ui->wallpaper_page, list->count);
+        return 0;
     }
     static const char *const names[] = {"自定义壁纸", "系统壁纸", "当前书籍封面"};
     for (size_t i = 0; i < sizeof(wallpaper_modes) / sizeof(*wallpaper_modes); i++) {
@@ -5544,28 +5773,40 @@ static void app_duration(char text[64], uint64_t seconds) {
     else snprintf(text, 64, "%" PRIu64 " 秒", seconds);
 }
 
-typedef struct { kl_core_ui_box tabs, summary, calendar, grid, chart; int columns, pitch, month_height; } statistics_geometry;
+typedef struct {
+    kl_core_ui_box tabs, summary, calendar, grid, chart;
+    int columns, pitch, month_height, card_scale, compact_summary;
+} statistics_geometry;
 
 static statistics_geometry arrange_statistics(geometry g, const app_geometry *panel, const kl_read_time *reading) {
     kl_core_ui_box tabs = panel->rows[0];
-    int w = g.width, inset = kl_core_ui_unit(w, 30), section_gap = kl_core_ui_unit(w, 20);
+    int w = g.width, section_gap = kl_core_ui_unit(w, 20);
     int columns = reading ? (reading->half_year_count + reading->half_year_weekday + 6) / 7 : 28;
+    /* Keep both graphs on screen when the height left above navigation
+       cannot fit the stacked cards and seven usable rows of days. */
+    int beside = g.height < kl_core_ui_unit(w, 1120);
+    int compact = g.height < kl_core_ui_unit(w, 880);
     tabs.h = kl_core_ui_unit(w, 57);
-    kl_core_ui_box summary = {tabs.x, tabs.y + tabs.h + kl_core_ui_unit(w, 16), tabs.w, kl_core_ui_unit(w, 248)};
-    kl_core_ui_box calendar = {summary.x, summary.y + summary.h + section_gap, summary.w, 0};
+    kl_core_ui_box summary = {tabs.x, tabs.y + tabs.h + kl_core_ui_unit(w, 16), tabs.w, kl_core_ui_unit(w, compact ? 110 : 248)};
+    int card_width = beside ? (summary.w - section_gap) / 2 : summary.w;
+    kl_core_ui_box calendar = {summary.x, summary.y + summary.h + section_gap, card_width, 0};
+    int end = g.height - kl_core_ui_unit(w, beside ? 20 : 30);
+    if (beside) w = card_width * 4 / 3;
+    int inset = kl_core_ui_unit(w, 30);
     int heading = kl_core_ui_unit(w, 63), footer = kl_core_ui_unit(w, 86), month_height = kl_core_ui_unit(w, 34);
     int axis = kl_core_ui_unit(w, 40);
     int width = calendar.w - 2 * inset - axis, minimum_chart = kl_core_ui_unit(w, 268);
     int rows = 7, pitch = width / columns;
-    int height_pitch = (g.height - calendar.y - inset - section_gap - minimum_chart - heading - footer -
-                        month_height) / rows;
-    if (pitch > height_pitch) pitch = height_pitch;
+    int calendar_limit = end - calendar.y - (beside ? 0 : section_gap + minimum_chart);
+    int height_pitch = (calendar_limit - heading - footer - month_height) / rows;
+    if (beside || pitch > height_pitch) pitch = height_pitch;
     if (pitch < 1) pitch = 1;
     kl_core_ui_box grid = {calendar.x + inset + axis, calendar.y + heading + month_height, width, rows * pitch};
     calendar.h = heading + month_height + grid.h + footer;
     int chart_y = calendar.y + calendar.h + section_gap;
-    kl_core_ui_box chart = {calendar.x, chart_y, calendar.w, g.height - inset - chart_y};
-    return (statistics_geometry){tabs, summary, calendar, grid, chart, columns, pitch, month_height};
+    kl_core_ui_box chart = {calendar.x, chart_y, calendar.w, end - chart_y};
+    if (beside) chart = (kl_core_ui_box){summary.x + summary.w - card_width, calendar.y, card_width, calendar.h};
+    return (statistics_geometry){tabs, summary, calendar, grid, chart, columns, pitch, month_height, w, compact};
 }
 
 static const char *const bar_labels[BARS_COUNT] = {"周", "月", "年", "累计"};
@@ -5577,11 +5818,11 @@ static kl_core_ui_box statistics_filter(kl_core_ui_box box, int width, int unit,
                        box.y + kl_core_ui_unit(width, 11), button, kl_core_ui_unit(width, 43)};
 }
 
-static int draw_statistics_filters(painter *p, kl_core_ui_box box, const char *const *labels, int unit, int count, int active) {
-    for (int i = 0; i < count; ++i) {
-        kl_core_ui_box button = statistics_filter(box, p->w, unit, count, i);
-        rounded(p, button, kl_core_ui_unit(p->w, 10), i == active ? 37 : 225);
-        if (label(p, button, labels[i], 1, i == active ? 255 : 44)) return -1;
+static int draw_statistics_filters(painter *p, kl_core_ui_box box, int width, int active) {
+    for (int i = 0; i < BARS_COUNT; ++i) {
+        kl_core_ui_box button = statistics_filter(box, width, BAR_FILTER_WIDTH, BARS_COUNT, i);
+        rounded(p, button, kl_core_ui_unit(width, 10), i == active ? 37 : 225);
+        if (label(p, button, bar_labels[i], 1, i == active ? 255 : 44)) return -1;
     }
     return 0;
 }
@@ -5590,10 +5831,12 @@ static int statistic_value(painter *p, kl_core_ui_box box, const char *title, ui
     char duration[64];
     app_duration(duration, seconds);
     int heading = kl_core_ui_unit(p->w, 43);
-    return kl_core_font_size(p->font, kl_core_ui_text_size(p->w, 28)) ||
-           label(p, (kl_core_ui_box){box.x, box.y, box.w, heading}, title, 0, 72) ||
-           kl_core_font_size(p->font, kl_core_ui_text_size(p->w, size)) ||
-           kl_ellipsized_label(p, (kl_core_ui_box){box.x, box.y + heading, box.w, box.h - heading}, duration, 0, 20);
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(p->w, 28)) ||
+        label(p, (kl_core_ui_box){box.x, box.y, box.w, heading}, title, 0, 72) ||
+        kl_core_font_size(p->font, kl_core_ui_text_size(p->w, size))) return -1;
+    if (seconds >= 3600 && kl_reader_text_width(p->font, duration) > box.w)
+        snprintf(duration, sizeof(duration), "%" PRIu64 "时%" PRIu64 "分", seconds / 3600, seconds / 60 % 60);
+    return kl_ellipsized_label(p, (kl_core_ui_box){box.x, box.y + heading, box.w, box.h - heading}, duration, 0, 20);
 }
 
 static kl_core_ui_box ranking_period(kl_core_ui_box area, int width, int all_time) {
@@ -5688,17 +5931,18 @@ static kl_core_ui_box statistics_plot(kl_core_ui_box box, int width) {
     return (kl_core_ui_box){box.x + inset + scale, box.y + top, box.w - 2 * inset - scale, box.h - top - bottom};
 }
 
-static int draw_read_chart(painter *p, kl_core_ui_box box, const kl_read_time *reading, const library *ui) {
+static int draw_read_chart(painter *p, const statistics_geometry *stats, const kl_read_time *reading, const library *ui) {
     read_column columns[31];
     bar_range range = ui->statistics_bars;
     int count = read_chart_columns(reading, range, columns);
-    int w = p->w, inset = kl_core_ui_unit(w, 28), x = box.x + inset;
+    kl_core_ui_box box = stats->chart;
+    int w = stats->card_scale, inset = kl_core_ui_unit(w, 28), x = box.x + inset;
     rounded(p, box, kl_core_ui_unit(w, 18), 241);
     kl_core_ui_box header = {x, box.y + kl_core_ui_unit(w, 8), kl_core_ui_unit(w, 280), kl_core_ui_unit(w, 52)};
     if (kl_core_font_size(p->font, kl_core_ui_text_size(w, 31)) ||
         label(p, header, "阅读时长分布", 0, 20) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(w, 28)) ||
-        draw_statistics_filters(p, box, bar_labels, BAR_FILTER_WIDTH, BARS_COUNT, range)) return -1;
+        draw_statistics_filters(p, box, w, range)) return -1;
     int largest = 0;
     for (int i = 1; i < count; ++i)
         if (columns[i].seconds > columns[largest].seconds) largest = i;
@@ -5720,9 +5964,12 @@ static int draw_read_chart(painter *p, kl_core_ui_box box, const kl_read_time *r
         if (kl_ellipsized_label(p, (kl_core_ui_box){x, y - h / 2, plot.x - x - kl_core_ui_unit(w, 8), h},
                                scale, 0, 76)) return -1;
     }
+    /* Cap sparse series at 1/16 of the plot and keep short, wide plots slim.
+       The whole interval remains a touch target, including its gaps. */
+    int bar = plot.w / (2 * (count < 8 ? 8 : count));
+    if (bar > plot.h * 2 / 5) bar = plot.h * 2 / 5;
     for (int i = 0; i < count; ++i) {
         int left = plot.x + i * plot.w / count, right = plot.x + (i + 1) * plot.w / count;
-        int bar = (right - left) * 2 / 3;
         uint64_t seconds = columns[i].seconds;
         double ratio = (double)seconds / (double)(3 * tick);
         int height = seconds ? 1 + (int)((plot.h - 1) * (ratio > 1 ? 1 : ratio)) : 0;
@@ -5732,7 +5979,7 @@ static int draw_read_chart(painter *p, kl_core_ui_box box, const kl_read_time *r
             kl_core_ui_box category = {left, bottom + 2, right - left, kl_core_ui_unit(w, 36)};
             const char *name = columns[i].name;
             char day[12];
-            if (range == BARS_MONTH) {
+            if (range == BARS_MONTH || (range == BARS_YEAR && plot.w / count < kl_core_ui_unit(w, 64))) {
                 snprintf(day, sizeof(day), "%d", i + 1);
                 name = day;
             }
@@ -5771,7 +6018,7 @@ static void draw_calendar_cell(painter *p, kl_core_ui_box box, int level, int kn
 
 static int draw_heat_detail(painter *p, const statistics_geometry *stats, const char *detail) {
     static const char *const daily[] = {"0", "<10", "10–29", "30–59", "60+"};
-    int w = p->w, inset = kl_core_ui_unit(w, 30), x = stats->calendar.x + inset;
+    int w = stats->card_scale, inset = kl_core_ui_unit(w, 30), x = stats->calendar.x + inset;
     int width = stats->calendar.w - 2 * inset, key_w = kl_core_ui_unit(w, 150);
     int legend_y = stats->grid.y + stats->grid.h + kl_core_ui_unit(w, 5), legend_h = kl_core_ui_unit(w, 34);
     int legend_step = (width - key_w) / 5, swatch = kl_core_ui_unit(w, 14);
@@ -5788,7 +6035,7 @@ static int draw_heat_detail(painter *p, const statistics_geometry *stats, const 
 
 static int draw_read_calendar(painter *p, const statistics_geometry *stats, const kl_read_time *reading, const library *ui) {
     kl_core_ui_box calendar = stats->calendar, grid = stats->grid;
-    int w = p->w, inset = kl_core_ui_unit(w, 30), radius = kl_core_ui_unit(w, 18), pitch = stats->pitch;
+    int w = stats->card_scale, inset = kl_core_ui_unit(w, 30), radius = kl_core_ui_unit(w, 18), pitch = stats->pitch;
     int x = calendar.x + inset;
     rounded(p, calendar, radius, 213);
     rounded(p, (kl_core_ui_box){calendar.x + 1, calendar.y + 1, calendar.w - 2, calendar.h - 2}, radius, 255);
@@ -5858,27 +6105,31 @@ static int draw_statistics(painter *p, geometry g, const app_geometry *panel, co
     kl_core_ui_box summary = stats.summary;
     int w = g.width, inset = kl_core_ui_unit(w, 30), radius = kl_core_ui_unit(w, 18);
     int x = summary.x + inset, y = summary.y + kl_core_ui_unit(w, 12), width = summary.w - 2 * inset;
-    int divider = summary.y + kl_core_ui_unit(w, 143);
     rounded(p, summary, radius, 242);
-    if (statistic_value(p, (kl_core_ui_box){x, y, width, divider - y - kl_core_ui_unit(w, 8)}, "今日阅读", reading.today, 64))
-        return -1;
-    fill(p, (kl_core_ui_box){x, divider, width, 1}, 199);
-    y = divider + kl_core_ui_unit(w, 5);
+    if (!stats.compact_summary) {
+        int divider = summary.y + kl_core_ui_unit(w, 143);
+        if (statistic_value(p, (kl_core_ui_box){x, y, width, divider - y - kl_core_ui_unit(w, 8)}, "今日阅读", reading.today, 64))
+            return -1;
+        fill(p, (kl_core_ui_box){x, divider, width, 1}, 199);
+        y = divider + kl_core_ui_unit(w, 5);
+    }
     int height = summary.y + summary.h - y - kl_core_ui_unit(w, 8);
-    const char *periods[] = {"本周", "本月", "今年", "累计"};
+    const char *periods[] = {"今日", "本周", "本月", "今年", "累计"};
     if (ui->reading_history.loaded > 0) {
         uint64_t imported = ui->reading_history.imported;
         reading.total = UINT64_MAX - imported < reading.total ? UINT64_MAX : reading.total + imported;
     }
-    uint64_t durations[] = {reading.week, reading.month, reading.years[KL_READ_YEARS - 1].seconds, reading.total};
-    for (int i = 0; i < 4; ++i) {
-        int left = x + i * width / 4, right = x + (i + 1) * width / 4;
-        if (statistic_value(p, (kl_core_ui_box){left, y, right - left - inset / 2, height}, periods[i], durations[i], 31))
+    uint64_t durations[] = {reading.today, reading.week, reading.month, reading.years[KL_READ_YEARS - 1].seconds, reading.total};
+    int start = stats.compact_summary ? 0 : 1;
+    for (int i = start; i < 5; ++i) {
+        int left = x + (i - start) * width / (5 - start), right = x + (i + 1 - start) * width / (5 - start);
+        if (statistic_value(p, (kl_core_ui_box){left, y, right - left - inset / 2, height}, periods[i], durations[i],
+                            stats.compact_summary ? 28 : 31))
             return -1;
     }
 
     return draw_read_calendar(p, &stats, &reading, ui) ||
-           draw_read_chart(p, stats.chart, &reading, ui);
+           draw_read_chart(p, &stats, &reading, ui);
 }
 
 static void tap_statistics(library *ui, geometry g, const app_geometry *panel, int x, int y) {
@@ -5896,17 +6147,17 @@ static void tap_statistics(library *ui, geometry g, const app_geometry *panel, i
     if (kl_read_time_get(ui->state, &reading)) return;
     stats = arrange_statistics(g, panel, &reading);
     for (int i = 0; i < BARS_COUNT; ++i) {
-        if (!hit(statistics_filter(stats.chart, g.width, BAR_FILTER_WIDTH, BARS_COUNT, i), x, y)) continue;
+        if (!hit(statistics_filter(stats.chart, stats.card_scale, BAR_FILTER_WIDTH, BARS_COUNT, i), x, y)) continue;
         ui->statistics_bars = (bar_range)i;
         ui->statistics_bar = -1;
         return;
     }
-    kl_core_ui_box plot = statistics_plot(stats.chart, g.width);
-    plot.h += kl_core_ui_unit(g.width, 33);
+    kl_core_ui_box plot = statistics_plot(stats.chart, stats.card_scale);
+    plot.h += kl_core_ui_unit(stats.card_scale, 33);
     if (hit(plot, x, y)) {
         read_column columns[31];
         int count = read_chart_columns(&reading, ui->statistics_bars, columns);
-        ui->statistics_bar = (x - plot.x) * count / plot.w;
+        ui->statistics_bar = ((x - plot.x + 1) * count - 1) / plot.w;
         return;
     }
     kl_core_ui_box grid = stats.grid;
@@ -5932,14 +6183,65 @@ static const char *cloud_sync_status(const library *ui, char text[64]) {
     return "已同步";
 }
 
+_Static_assert(RESOURCE_ROWS + 1 == APP_ROWS, "resource list must fit settings panel");
+_Static_assert(KL_DAV_FIELD_COUNT - KL_DAV_SYNC_LIBRARY + 3 <= APP_ROWS, "sync options exceed panel");
+
+static kl_core_ui_box resource_refresh(const app_geometry *panel) {
+    kl_core_ui_box box = panel->rows[0];
+    box.x += box.w * 4 / 5;
+    box.w /= 5;
+    box.y += box.h / 6;
+    box.h = box.h * 2 / 3;
+    return box;
+}
+
+static int draw_resources(painter *p, geometry g, app_geometry *panel, const resource_browser *list) {
+    arrange_settings_home(g, panel);
+    kl_core_ui_box action = resource_refresh(panel), caption = panel->rows[0];
+    caption.w -= action.w;
+    char summary[80];
+    snprintf(summary, sizeof(summary), "共 %zu %s · 点选下载到本机", list->count, list->dictionary ? "本词典" : "款字体");
+    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 29)) ||
+        kl_ellipsized_label(p, caption, list->notice ? list->notice : summary, 0, 0) ||
+        app_row(p, action, "刷新", NULL, 0)) return -1;
+    size_t start = list->page * RESOURCE_ROWS;
+    for (size_t i = 0; i < RESOURCE_ROWS && start + i < list->count; i++) {
+        const cloud_resource *row = &list->rows[start + i];
+        kl_core_ui_box box = panel->rows[i + 1], title = box, size = box;
+        rounded(p, box, kl_core_ui_unit(g.width, 14), 244);
+        title.x += box.w * 3 / 100;
+        title.w = box.w * 52 / 100;
+        size.x += box.w * 56 / 100;
+        size.w = box.w * 23 / 100;
+        action.y = box.y + box.h / 6;
+        action.h = box.h * 2 / 3;
+        action.x = box.x + box.w * 81 / 100;
+        action.w = box.w * 17 / 100;
+        char value[32];
+        if (row->bytes >= 1048576) snprintf(value, sizeof(value), "%.1f MiB", row->bytes / 1048576.0);
+        else if (row->bytes >= 1024) snprintf(value, sizeof(value), "%.1f KiB", row->bytes / 1024.0);
+        else snprintf(value, sizeof(value), "%ld B", row->bytes);
+        if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 31)) ||
+            kl_ellipsized_label(p, title, row->name, 0, 0) ||
+            kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 27)) ||
+            label(p, size, value, 1, 0)) return -1;
+        if (row->installed) {
+            if (label(p, action, "已下载", 1, 0)) return -1;
+        } else if (app_row(p, action, list->active == start + i + 1 ? "下载中" : "下载", NULL, 1)) return -1;
+    }
+    return 0;
+}
+
 static int draw_app_settings(painter *p, geometry g, const library *ui) {
     static const char *const titles[] = {"", "应用设置", "休眠壁纸", "阅读统计", "云端同步", "选择自定义图片",
-                                        "同步内容"};
+                                        "同步内容", "云端字体"};
+    const char *title = titles[ui->settings_page];
+    if (ui->settings_page == APP_DAV_RESOURCES && ui->resources.dictionary) title = "云端词典";
     app_geometry panel = arrange_app(g);
     int show_back = ui->settings_page != APP_SETTINGS;
     if (show_back) rounded(p, panel.back, panel.back.h / 2, 231);
     if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 46)) ||
-        label(p, panel.title, ui->dav_field >= 0 ? dav_fields[ui->dav_field] : titles[ui->settings_page], 0, 17) ||
+        label(p, panel.title, ui->dav_field >= 0 ? dav_fields[ui->dav_field] : title, 0, 17) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 31)) ||
         (show_back && label(p, panel.back, ui->dav_field >= 0 ? "取消" : "返回", 1, 32))) return -1;
     if (ui->settings_notice) {
@@ -5966,8 +6268,9 @@ static int draw_app_settings(painter *p, geometry g, const library *ui) {
         return draw_wallpaper_settings(p, &panel, ui);
     if (ui->settings_page == APP_STATISTICS) return draw_statistics(p, g, &panel, ui);
     if (ui->dav_field >= 0) return draw_dav_editor(p, &panel, ui);
+    if (ui->settings_page == APP_DAV_RESOURCES) return draw_resources(p, g, &panel, &ui->resources);
     int content = ui->settings_page == APP_DAV_CONTENT;
-    if (!content) fit_dav_settings(g, &panel);
+    fit_dav_settings(g, &panel);
     int end, first = dav_settings_fields(ui->settings_page, &end);
     for (int i = first; i < end; i++) {
         char value[KL_DAV_VALUE_MAX_BYTES + 1] = "";
@@ -5978,20 +6281,20 @@ static int draw_app_settings(painter *p, geometry g, const library *ui) {
         } else if (invalid) {
             shown = "读取失败";
         } else if (kl_dav_is_toggle((kl_dav_field)i)) {
-            shown = value[0] == '1' ? "开" : "关";
+            if (settings_toggle(p, panel.rows[i - first], dav_fields[i], value[0] == '1')) return -1;
+            continue;
         } else if (i == KL_DAV_PASSWORD && *shown) shown = "••••••••";
         if (app_row(p, panel.rows[i - first], dav_fields[i], *shown ? shown : "未填写", 0)) return -1;
     }
     if (content) {
-        kl_core_ui_box help = panel.rows[end - first];
-        help.h /= 2;
-        if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 28)) ||
-            label(p, help, "打开应用时同步已选内容", 0, 68)) return -1;
-        help.y += help.h;
-        return label(p, help, "原书会在书架空闲时上传", 0, 68);
+        int n = end - first;
+        return settings_link(p, panel.rows[n], "云端字体", "按需下载 ›") ||
+               settings_link(p, panel.rows[n + 1], "云端词典", "按需下载 ›") ||
+               kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 27)) ||
+               label(p, panel.rows[n + 2], "开启后会上传对应文件，生词本仅保存在本机。", 0, 0);
     }
     char status[64];
-    return app_row(p, panel.rows[DAV_CONTENT_ROW], "同步内容", "›", 0) ||
+    return settings_link(p, panel.rows[DAV_CONTENT_ROW], "同步内容", "›") ||
            app_row(p, panel.rows[DAV_STATUS_ROW], "书架同步", cloud_sync_status(ui, status), 0) ||
            app_row(p, dav_action(&panel, g.width, 1), "测试连接", NULL, 0) ||
            app_row(p, dav_action(&panel, g.width, 0), "立即同步", NULL, 0);
@@ -6033,7 +6336,8 @@ static int draw_search_edit(int update, const library *ui, kl_core_eink *display
         if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 30)) ||
             draw_search_field(p, field, entry->text, ui->shelf_search ? "输入书名或作者" : "输入书名")) return -1;
     }
-    if (kl_core_text_keyboard_render_input(entry, p->font, p->c, p->w, p->h, p->s) ||
+    int height = entry == &ui->entry ? g.nav.top : p->h;
+    if (kl_core_text_keyboard_render_input(entry, p->font, p->c, p->w, height, p->s) ||
         kl_core_eink_present(display, KL_CORE_EINK_UI | KL_CORE_EINK_TEXT_ENTRY, 0)) return -1;
     puts("search_input=updated");
     return 0;
@@ -6928,7 +7232,15 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
     if (ui->settings_page != APP_CLOSED) {
         if (ui->dav_refresh) intent |= KL_CORE_EINK_CLEAR_UI;
         else if (ui->dav_field >= 0) intent |= KL_CORE_EINK_TEXT_ENTRY;
-        if (draw_app_settings(&p, g, ui) ||
+        if (ui->settings_page == APP_WALLPAPER_PICK &&
+            draw_library_pager(&p, &g.nav, ui->wallpaper_page,
+                               (ui->wallpaper_files.count + WALLPAPER_ROWS - 1) / WALLPAPER_ROWS, NULL)) return -1;
+        if (ui->settings_page == APP_DAV_RESOURCES &&
+            draw_library_pager(&p, &g.nav, ui->resources.page,
+                               (ui->resources.count + RESOURCE_ROWS - 1) / RESOURCE_ROWS, NULL)) return -1;
+        painter settings = p;
+        settings.h = g.nav.top;
+        if (draw_app_settings(&settings, settings_viewport(g), ui) ||
             (ui->sync_message[0] && draw_sync_panel(&p, g, ui)) ||
             present_library(ui, display, &full, intent)) return -1;
         ui->dav_refresh = 0;
@@ -6936,6 +7248,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
         return 0;
     }
     int margin = kl_core_ui_unit(g.width, 44);
+    if (ui->view != SHELF && draw_library_heading(&p, g, ui)) return -1;
     kl_core_ui_box status = {margin, g.header, g.width - 2 * margin, g.status};
     if (can_retry_batch(ui)) {
         status.w = g.retry.x - 2 * margin;
@@ -6991,7 +7304,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             label(&p, search.link, "书籍链接", 1, 26) ||
             icon_label(&p, search.manage, ICON_SOURCES, kl_core_ui_unit(g.width, 28), "书源管理", 26)) return -1;
         if (!ui->keyboard && ui->source_test.visible && draw_source_test(&p, g, search, ui)) return -1;
-        if (ui->keyboard && kl_core_text_keyboard_render(&ui->entry, font, p.c, p.w, p.h, p.s, "搜索")) return -1;
+        if (ui->keyboard && kl_core_text_keyboard_render(&ui->entry, font, p.c, p.w, g.nav.top, p.s, "搜索")) return -1;
     } else if (ui->view == DETAIL) {
         char subtitle[528];
         search_book_panel panel = arrange_search_book(g, ui);
@@ -7008,15 +7321,12 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             (panel.intro.h > 0 && wrapped(&p, panel.intro,
                 panel.login.w ? "登录后会重新读取这本书的详情。" : intro, 12, 0)) ||
             (panel.retry.w && app_row(&p, panel.retry, "重试", NULL, !panel.login.w)) ||
-            (panel.login.w && app_row(&p, panel.login, "登录书源", NULL, 1)) ||
-            label(&p, g.back, "返回结果", 1, 0)) return -1;
+            (panel.login.w && app_row(&p, panel.login, "登录书源", NULL, 1))) return -1;
         const char *add = !added ? "加入书架" : ui->detail_offer_login ? "登录书源" : "查看简介";
         if (ui->book_toc[0] && ((added && ui->book_intro[0] ? label(&p, panel.add, "已在书架", 1, 0) :
                                 app_row(&p, panel.add, add, NULL, 0)) ||
                                app_row(&p, panel.download, download, NULL, 0) ||
                                app_row(&p, panel.read, !added ? "加入并阅读" : ui->book_opened ? "继续阅读" : "阅读", NULL, 1))) return -1;
-        if (ui->pending == IDLE && kl_review_supported(ui->book_url) &&
-            label(&p, g.previous, "查看书评", 1, 0)) return -1;
     } else {
         int start = g.top;
         if (search_login_action(ui) && !ui->rows.count) {
@@ -7102,7 +7412,7 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
                          label(&p, subline, subtitle, 0, 95);
             if (detail) return -1;
             if (ui->view == SOURCES) {
-                kl_core_ui_box button = {body + margin / 4, subline.y, g.width - body - margin, subline.h - 3};
+                kl_core_ui_box button = {body + margin / 4, y + g.row / 4, g.width - body - margin, g.row / 2};
                 if (ui->source_mode != SOURCE_BROWSE) {
                     int size = kl_core_ui_unit(g.width, 39);
                     kl_core_ui_box box = {button.x + (button.w - size) / 2, y + (g.row - size) / 2, size, size};
@@ -7115,29 +7425,19 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
                     }
                 } else {
                     outline(&p, button, button.h / 2, 185);
-                    if (label(&p, (kl_core_ui_box){button.x, y, button.w, g.row / 2},
-                          "编辑规则", 1, 42) ||
-                        label(&p, button, entry->enabled ? "停用" : "启用", 1, 0)) return -1;
+                    if (label(&p, button, entry->enabled ? "停用" : "启用", 1, 0)) return -1;
                 }
             }
             fill(&p, (kl_core_ui_box){margin, y + g.row - 1, g.width - 2 * margin, 1}, 195);
         }
-        if (ui->page && label(&p, g.previous, "上一页", 1, 0)) return -1;
         int retry = ui->search_retry > ui->search_page && !ui->search_preview;
-        const char *more = ui->search_personal ? (retry ? "重新加载" : "加载更多") :
-                                               (retry ? "重试搜索" : "继续搜索");
-        const char *next = personal_login_action(ui) ? "书源登录" :
-                           (ui->page + 1) * visible < ui->rows.count ? "下一页" : can_search_more(ui) ? more : NULL;
-        if (next && label(&p, g.next, next, 1, 0)) return -1;
-        if (ui->view == RESULTS) {
-            const char *back = ui->pending != FIND ? "返回搜书" : ui->search_personal ? "取消加载" : ui->search_preview ? "停止搜索" :
-                               ui->search_page || ui->search_remaining ? "取消加载" : "取消搜索";
-            if (label(&p, g.back, back, 1, 0)) return -1;
-        }
-        if (ui->view == SOURCES && (label(&p, g.back, ui->source_mode == SOURCE_BROWSE ? "返回搜书" : "退出多选", 1, 0) ||
-            (ui->source_mode == SOURCE_CONFIRM && draw_source_delete(&p, g, ui)))) return -1;
-        if (ui->view >= SWITCH_SOURCES &&
-            label(&p, g.back, ui->pending != IDLE ? "取消" : ui->view == SWITCH_TOC ? "返回选源" : "返回书架", 1, 0)) return -1;
+        const char *more = ui->rows.count ? (retry ? "重试" : "更多") :
+                           ui->search_personal ? (retry ? "重新加载" : "加载更多") :
+                           (retry ? "重试搜索" : "继续搜索");
+        const char *next = personal_login_action(ui) ? "书源登录" : can_search_more(ui) ? more : NULL;
+        size_t pages = (ui->rows.count + visible - 1) / visible;
+        if (draw_library_pager(&p, &g.nav, ui->page, pages, next)) return -1;
+        if (ui->view == SOURCES && ui->source_mode == SOURCE_CONFIRM && draw_source_delete(&p, g, ui)) return -1;
         if (!ui->rows.count && !ui->notice &&
             label(&p, (kl_core_ui_box){margin, start, g.width - 2 * margin, g.row},
                   ui->view == SOURCES ? "暂无书源" :
@@ -7149,8 +7449,9 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
     if (ui->refresh_shelf_footer) {
         ui->refresh_shelf_footer = 0;
         if (ui->view == SHELF && display->driver == KL_CORE_DRIVER_MTK) {
-            // The old switch-page label can linger after the fast waveform.
-            kl_core_rect footer = {.top = kl_shelf_bar_height(g.width) + g.back.y, .left = g.back.x, .width = g.back.w, .height = g.back.h};
+            // Refresh the full navigation strip after a source switch on MTK.
+            kl_core_rect footer = {.top = kl_shelf_bar_height(g.width) + g.nav.top, .left = 0,
+                                   .width = g.width, .height = g.height - g.nav.top};
             if (kl_core_eink_refresh_now(display, &footer, KL_CORE_WF_GC16)) return -1;
         }
     }
@@ -7205,6 +7506,12 @@ static void page(library *ui, geometry g, int direction) {
             if (direction < 0 && ui->detail_page) ui->detail_page--;
             if (direction > 0 && ui->detail_page + 1 < ui->detail_pages) ui->detail_page++;
         }
+        return;
+    }
+    if (ui->settings_page == APP_DAV_RESOURCES) {
+        if (direction < 0 && ui->resources.page) ui->resources.page--;
+        if (direction > 0 && (ui->resources.page + 1) * RESOURCE_ROWS < ui->resources.count)
+            ui->resources.page++;
         return;
     }
     if (ui->settings_page == APP_WALLPAPER_PICK) {
@@ -7680,6 +7987,9 @@ static void back_settings(library *ui) {
     } else if (ui->settings_page == APP_WALLPAPER_PICK) {
         ui->settings_page = APP_WALLPAPER;
         kl_wallpaper_list_close(&ui->wallpaper_files);
+    } else if (ui->settings_page == APP_DAV_RESOURCES) {
+        close_resources(ui);
+        ui->settings_page = APP_DAV_CONTENT;
     } else if (ui->settings_page == APP_DAV_CONTENT) {
         ui->settings_page = APP_WEBDAV;
     } else {
@@ -7704,12 +8014,6 @@ static void tap_wallpaper_settings(library *ui, const app_geometry *panel, int x
             strcpy(settings->fixed, name);
             save_wallpaper_settings(ui);
             return;
-        }
-        kl_core_ui_box pages = panel->rows[5];
-        if (hit(pages, x, y)) {
-            int third = pages.w / 3;
-            if (x < pages.x + third && ui->wallpaper_page) ui->wallpaper_page--;
-            else if (x >= pages.x + 2 * third && offset + WALLPAPER_ROWS < ui->wallpaper_files.count) ui->wallpaper_page++;
         }
         return;
     }
@@ -7883,13 +8187,25 @@ static void dav_keyboard(library *ui, kl_core_text_keyboard_action action) {
 }
 
 static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, int y) {
+    if (y >= g.nav.top) {
+        if (ui->dav_field >= 0) return 1;
+        library_tab tab = tab_at(&g.nav, x, y);
+        if (tab == NAV_SETTINGS) {
+            if (ui->settings_page != APP_SETTINGS) back_settings(ui);
+        } else if (tab != NAV_COUNT) open_tab(ui, tab);
+        else if (ui->settings_page == APP_WALLPAPER_PICK || ui->settings_page == APP_DAV_RESOURCES) {
+            if (hit(g.nav.previous, x, y)) page(ui, g, -1);
+            if (hit(g.nav.next, x, y)) page(ui, g, 1);
+        }
+        return 1;
+    }
+    g = settings_viewport(g);
     app_geometry panel = arrange_app(g);
     if (ui->settings_page != APP_SETTINGS && hit(panel.back, x, y)) {
         back_settings(ui);
         return 1;
     }
     if (ui->dav_field >= 0) {
-        if (y < g.header) return 1;
         for (int i = 0; i < 3; i++) {
             if (!hit(dav_edit_button(&panel, g.width, i), x, y)) continue;
             if (i < 2) dav_move_cursor(ui, i == 0 ? -1 : 1);
@@ -7905,12 +8221,6 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
                                                                            dav_keyboard_options(ui));
         if (action.kind == KL_CORE_TEXT_KEYBOARD_NONE) dav_tap_preview(ui, &panel, font, g, x, y);
         else dav_keyboard(ui, action);
-        return 1;
-    }
-    if (y < g.header) {
-        library_tab tab = tab_at(g, x);
-        if (tab == NAV_SETTINGS) back_settings(ui);
-        else open_tab(ui, tab);
         return 1;
     }
     if (ui->settings_page == APP_SETTINGS) {
@@ -7954,9 +8264,17 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
     }
     if (ui->settings_page == APP_WALLPAPER || ui->settings_page == APP_WALLPAPER_PICK)
         tap_wallpaper_settings(ui, &panel, x, y);
+    if (ui->settings_page == APP_DAV_RESOURCES) {
+        arrange_settings_home(g, &panel);
+        if (hit(resource_refresh(&panel), x, y)) request_resources(ui, 0);
+        size_t start = ui->resources.page * RESOURCE_ROWS;
+        for (size_t i = 0; i < RESOURCE_ROWS && start + i < ui->resources.count; i++)
+            if (hit(panel.rows[i + 1], x, y)) request_resources(ui, start + i + 1);
+        return 1;
+    }
     if (ui->settings_page == APP_WEBDAV || ui->settings_page == APP_DAV_CONTENT) {
         int content = ui->settings_page == APP_DAV_CONTENT;
-        if (!content) fit_dav_settings(g, &panel);
+        fit_dav_settings(g, &panel);
         int end, first = dav_settings_fields(ui->settings_page, &end);
         for (int i = first; i < end; i++) {
             if (!hit(panel.rows[i - first], x, y)) continue;
@@ -7985,7 +8303,24 @@ static int tap_app_settings(library *ui, kl_core_font *font, geometry g, int x, 
             }
             return 1;
         }
-        if (content) return 1;
+        if (content) {
+            int dictionary = hit(panel.rows[end - first + 1], x, y);
+            if (dictionary || hit(panel.rows[end - first], x, y)) {
+                char enabled[2];
+                kl_dav_field field = dictionary ? KL_DAV_SYNC_DICTIONARIES : KL_DAV_SYNC_FONTS;
+                if (kl_dav_get(ui->inbox, field, enabled, sizeof(enabled)))
+                    ui->settings_notice = "同步内容设置读取失败";
+                else if (enabled[0] != '1')
+                    ui->settings_notice = dictionary ? "请先开启「离线词典」" : "请先开启「自备字体」";
+                else {
+                    ui->settings_page = APP_DAV_RESOURCES;
+                    ui->settings_notice = NULL;
+                    ui->resources.dictionary = dictionary;
+                    request_resources(ui, 0);
+                }
+            }
+            return 1;
+        }
         if (hit(panel.rows[DAV_CONTENT_ROW], x, y)) {
             ui->settings_page = APP_DAV_CONTENT;
             ui->settings_notice = NULL;
@@ -8237,11 +8572,12 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
         return 1;
     }
     if (ui->settings_page != APP_CLOSED) return tap_app_settings(ui, font, g, x, y);
-    if (y < g.header) {
-        open_tab(ui, tab_at(g, x));
+    library_tab tab = tab_at(&g.nav, x, y);
+    if (tab != NAV_COUNT) {
+        open_tab(ui, tab);
     } else if (ui->view == SEARCH) {
         search_geometry search = arrange_search(g, ui);
-        kl_core_text_keyboard_action action = kl_core_text_keyboard_hit(&ui->entry, g.width, g.height, x, y);
+        kl_core_text_keyboard_action action = kl_core_text_keyboard_hit(&ui->entry, g.width, g.nav.top, x, y);
         if (ui->keyboard && action.kind != KL_CORE_TEXT_KEYBOARD_NONE) key(ui, action);
         else if (hit(search.manage, x, y)) show(ui, SOURCES);
         else if (hit(search.link, x, y)) open_link_import(ui);
@@ -8256,12 +8592,12 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
             ui->source_test.visible = 0;
             ui->notice = save_search_scope(ui) ? "未能清除上次的书源选择" : NULL;
         } else if (ui->pending != TEST_SOURCE && hit(search.query, x, y)) ui->keyboard = 1;
-    } else if (ui->view != SHELF && hit(g.back, x, y)) {
+    } else if (ui->view != SHELF && hit(g.nav.back, x, y)) {
         back(ui);
     } else if (can_login_results(ui) && hit(accounts_button(g),x,y)) {
         if (ui->accounts.total == 1) open_search_account(ui,0);
         else { ui->accounts.open = 1; ui->notice = ui->results_notice; }
-    } else if ((personal_login_action(ui) && hit(g.next, x, y)) ||
+    } else if ((personal_login_action(ui) && hit(next_page_button(&g.nav, 1), x, y)) ||
                (search_login_action(ui) && hit(search_login_button(ui, g), x, y))) {
         ui->login = kl_login_open(ui->program, ui->state, ui->source, ui->source_name);
         if (!ui->login) { ui->shelf_issue = PERSONAL_OK; ui->notice = "无法打开书源登录"; }
@@ -8276,7 +8612,7 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                 ui->login = kl_login_open(ui->program, ui->state, ui->book_source, ui->book_source_name);
                 if (!ui->login) ui->notice = "无法打开书源登录";
             } else if (hit(panel.retry, x, y)) request_search_detail(ui, 0);
-            else if (kl_review_supported(ui->book_url) && hit(g.previous, x, y))
+            else if (kl_review_supported(ui->book_url) && hit(g.nav.reviews, x, y))
                 kl_comments_open(&ui->comments, ui->program, ui->state, ui->book_url, "书评", NULL, NULL, NULL);
             else if (!ui->book_toc[0]) return 1;
             else if (hit(panel.add, x, y)) {
@@ -8310,9 +8646,9 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                 else if (ui->tools.filter[0]) { ui->tools.filter[0] = 0; show(ui,SOURCES); }
                 else { ui->tools.page = SOURCE_FILTER_MENU; ui->notice = NULL; }
             }
-        } else if (hit(g.previous, x, y)) {
+        } else if (hit(g.nav.previous, x, y)) {
             page(ui, g, -1);
-        } else if (hit(g.next, x, y)) {
+        } else if (hit(next_page_button(&g.nav, ui->view == RESULTS && !ui->rows.count), x, y)) {
             page(ui, g, 1);
         } else if (ui->view == SHELF) {
             shelf_grid grid = arrange_shelf(g, ui);
@@ -8425,12 +8761,10 @@ static int tap(library *ui, kl_core_eink *display, kl_core_font *font, geometry 
                         entry->selected = !entry->selected;
                         if (entry->selected) ui->source_selected++;
                         else ui->source_selected--;
-                    } else if (ui->view == SOURCES && x >= 3*g.width/4 && (y-top)%g.row < g.row/2) {
-                        strcpy(ui->tools.source, entry->source);
-                        ui->tools.rules = entry->source_rules;
-                        ui->tools.page = SOURCE_FIELDS;
-                        ui->tools.offset = 0;
-                        ui->notice = NULL;
+                    } else if (ui->view == SOURCES && x >= 3*g.width/4) {
+                        // Only the centered switch is active. Leave the old editor's outer space inert.
+                        int dy = (y - top) % g.row;
+                        if (dy >= g.row / 4 && dy < g.row / 4 + g.row / 2) open_row(ui, entry, 1);
                     } else if (ui->view == SOURCES && entry->account &&
                                x >= 3*g.width/4 - g.width/5 && x < 3*g.width/4) {
                         if (!entry->enabled) { ui->notice = "请先启用该书源"; return 1; }
@@ -8892,6 +9226,7 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
         nanosleep(&(struct timespec){.tv_nsec = 40000000}, NULL);
     }
     kl_worker_close(&ui.uploader);
+    close_resources(&ui);
     kl_wallpaper_list_close(&ui.wallpaper_files);
     kl_wallpaper_list_close(&ui.cover_files);
     if (opening_book(ui.pending)) selection->id[0] = '\0';

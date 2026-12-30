@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from book_export_replay import export_routes, seed
+from continued_epub import continued_epub
 from epub_footnotes_replay import make_book
 from footnotes_replay import FootnotePages
 from local_epub_replay import make_epub
@@ -34,7 +35,14 @@ def verify(reader, worker, root):
                              for i in range(1, 521)))
     make_epub(images, publisher_size=1, inline_size=1, repeated_images=2, illustrated_nav=True)
     make_book(notes)
-    assert call("import_local_books", inbox=str(inbox.parent))["added"] == 3
+    split = inbox / "续页.epub"
+    split.write_bytes(continued_epub())
+    assert call("import_local_books", inbox=str(inbox.parent))["added"] == 4
+    key = "local://" + sha256(continued_epub()).hexdigest()
+    for current in (1, 2):
+        run([reader, worker, state, "local-book", key, key, "Harbour", "3", "0", "0",
+             "--section", str(current), "0", "3"], check=True, timeout=30)
+    print("PASS bounded chapter scan across two continuations, shared starting file, pause and resume")
     for file in (novel, images, notes):
         url = "local://" + sha256(file.read_bytes()).hexdigest()
         book = dict(source="local-book", bookUrl=url, tocUrl=url)

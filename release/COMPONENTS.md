@@ -20,6 +20,7 @@ Legado plus for Kindle 自有代码以 GNU AGPL 第 3 版（仅此版本，`AGPL
 | stb_image 2.30 | 原生阅读器和工作进程的 JPEG、PNG、GIF 解码 | `stb-image.txt` 与 `project/native/core/vendor/stb_image.h` 一同保留。[stb_image 上游](https://github.com/nothings/stb/blob/master/stb_image.h) |
 | Project Nayuki QR Code generator | 在 Kindle 上生成书源授权二维码 | MIT，见 `qrcodegen-MIT.txt`。源码位于 `project/native/core/vendor/qrcodegen.c` 和 `qrcodegen.h`。[上游项目](https://www.nayuki.io/page/qr-code-generator-library) |
 | 霞鹜文楷 | 未改动的 Regular TTF | `fonts/LXGW-WenKai-OFL.txt`。源文件指纹在安装包清单。[字体上游](https://github.com/lxgw/LxgwWenKai) |
+| Legado Rare Han | 从 GlyphWiki Project 的 HanaMinB 提取的扩展区汉字。只用于补字 | Hanazono Font License，见 `assets/LegadoRareHan-NOTICE.txt`。生成脚本为 `scripts/subset-rare-han.py`。 |
 | 黑白 Noto Emoji | 用于评论和回复的 Unicode 表情 | `fonts/noto/NotoEmoji-OFL.txt`。安装包与源码包清单记录字库指纹。源码字库与原始许可证位于 `project/device/data/`。[字体上游](https://github.com/googlefonts/noto-emoji#monochrome-font) |
 | 本地拼音数据 | 从 pinyin-data 和 jieba 词典生成的输入候选 | `pinyin-data-MIT.txt`、`jieba-MIT.txt`。源码包附 `pinyin-sources.json`、生成器和实际使用的生成头。 |
 | liblinebreak 与 TeX 断词表 | EPUB 断行代码、Unicode 表和英文断词 | `liblinebreak.txt`、`Unicode-3.0.txt`、`tex-hyphen.tex`。库源码与生成表一并保存。 |

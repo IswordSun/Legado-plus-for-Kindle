@@ -72,7 +72,8 @@ typedef struct {
     int cloud_supported,source_reordered,native_cht2s,full_cht2s;
     int quote_code_theme,native_code,code_final_break;
     int native_foreign,full_foreign,native_video,native_svg;
-    int index_legacy_variants;
+    int index_legacy_variants,vertical_rl,viewport_svg;
+    size_t *flow_breaks,flow_count; /* paragraph starts in UTF-8, alternating directions */
     kl_core_epub_original_mode original_mode;
     /* Strict, explicitly closed HTML BODY with no visible content/resources.
        Empty responses, plain whitespace and recovered markup are not pages. */

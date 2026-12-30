@@ -74,22 +74,23 @@ static void search_directory(kl_find *f, const kl_book *book, const kl_match_pat
     }
 }
 
-static void excerpt(char *out, size_t capacity, const kl_core_reader *reader, size_t hit) {
+static void excerpt(char *out, size_t capacity, const kl_core_reader *reader, size_t hit,
+                    size_t floor, size_t limit) {
     size_t start = hit;
-    for (int i = 0; i < 5 && start && reader->text[start - 1] != '\n'; i++) {
-        do { start--; } while (start && ((unsigned char)reader->text[start] & 0xc0) == 0x80);
+    for (int i = 0; i < 5 && start > floor && reader->text[start - 1] != '\n'; i++) {
+        do { start--; } while (start > floor && ((unsigned char)reader->text[start] & 0xc0) == 0x80);
     }
     size_t end = start;
-    while (end < reader->length && end - start < capacity - 4 && reader->text[end] != '\n') end++;
+    while (end < limit && end - start < capacity - 4 && reader->text[end] != '\n') end++;
     while (end < reader->length && end > start && ((unsigned char)reader->text[end] & 0xc0) == 0x80) end--;
-    size_t prefix = start && reader->text[start - 1] != '\n' ? 3 : 0;
+    size_t prefix = start > floor && reader->text[start - 1] != '\n' ? 3 : 0;
     if (prefix) memcpy(out, "…", 3);
     memcpy(out + prefix, reader->text + start, end - start);
     out[prefix + end - start] = 0;
 }
 
 static void record_hit(kl_find *f, const kl_core_reader *reader, size_t start, size_t end) {
-    if (f->text != KL_FIND_BOOK) { record(f, start, end); return; }
+    if (!f->scan.limit) { record(f, start, end); return; }
     kl_find_scan *scan = &f->scan;
     scan->total++;
     if (f->count == KL_FIND_MAX_HITS || f->notice) return;
@@ -102,7 +103,7 @@ static void record_hit(kl_find *f, const kl_core_reader *reader, size_t start, s
     }
     kl_find_hit *hit = &scan->hits[f->count++];
     *hit = (kl_find_hit){.chapter = scan->scanned - 1, .start = start, .end = end, .hash = reader->document_hash};
-    excerpt(hit->snippet, sizeof(hit->snippet), reader, start);
+    excerpt(hit->snippet, sizeof(hit->snippet), reader, start, scan->start_byte, scan->end_byte);
 }
 
 // Keep original byte offsets even if the displayed glyph changes UTF-8 length.
@@ -110,7 +111,8 @@ static void record_hit(kl_find *f, const kl_core_reader *reader, size_t start, s
 static void search_text(kl_find *f, const kl_core_reader *reader, const kl_match_pattern *q) {
     size_t starts[KL_CORE_TEXT_INPUT_MAX_BYTES], next = 0;
     size_t marker = 0, image = 0;
-    for (size_t i = 0, k = 0; i < reader->length;) {
+    size_t limit = f->scan.end_byte < reader->length ? f->scan.end_byte : reader->length;
+    for (size_t i = f->scan.start_byte, k = 0; i < limit;) {
         while (marker < reader->marker_count && reader->markers[marker].end <= i) marker++;
         while (image < reader->image_count && reader->images[image].end <= i) image++;
         if (marker < reader->marker_count && reader->markers[marker].start <= i) {
@@ -126,7 +128,7 @@ static void search_text(kl_find *f, const kl_core_reader *reader, const kl_match
         uint32_t cp;
         starts[next] = i;
         if (++next == q->length) next = 0;
-        if (kl_core_utf8_next(reader->text, reader->length, &i, &cp)) break;
+        if (kl_core_utf8_next(reader->text, limit, &i, &cp)) break;
         k = kl_match_advance(q, k, cp);
         if (k == q->length) {
             record_hit(f, reader, starts[next], i);
@@ -142,7 +144,7 @@ void kl_find_clear_scan(kl_find *f) {
 }
 
 static int start_batch(kl_find_scan *scan, const kl_book *book, const char *program, const char *state) {
-    int count = kl_book_request_batch(book, KL_BATCH_SEARCH, scan->scanned, &scan->worker, program, state);
+    int count = kl_book_scan_range(book, scan->scanned, scan->limit, &scan->worker, program, state);
     if (count < 1) return -1;
     scan->batch_start = scan->scanned;
     scan->batch_end = scan->scanned + (size_t)count;
@@ -152,6 +154,7 @@ static int start_batch(kl_find_scan *scan, const kl_book *book, const char *prog
 
 typedef struct {
     kl_find *find;
+    const kl_book *book;
     kl_match_pattern pattern;
 } scan_context;
 
@@ -189,6 +192,17 @@ static int receive_chapter(const kl_worker *frame, void *context) {
     view.markers = notes.markers;
     view.marker_count = notes.marker_count;
     view.document_hash = kl_core_reader_text_hash(view.text, view.length);
+    scan->start_byte = 0;
+    scan->end_byte = view.length;
+    if (f->text == KL_FIND_CHAPTER && scan->scanned - 1 == scan->first) {
+        // The first file can also contain earlier chapters. Resolve its anchor
+        // against this worker frame, never the offsets of an unloaded file.
+        const kl_toc_entry *row = &ctx->book->navigation[scan->entry];
+        if (row->fragment && kl_core_document_find_anchor(&epub.document, row->fragment, &scan->start_byte)) {
+            scan->skipped++;
+            goto done;
+        }
+    }
     search_text(f, &view, &ctx->pattern);
 done:
     kl_book_notes_close(&notes);
@@ -200,14 +214,19 @@ done:
 int kl_find_poll(kl_find *f, const kl_book *book, const char *program, const char *state, uint64_t now) {
     kl_find_scan *scan = &f->scan;
     if (!scan->running || !book) return 0;
+    if (scan->toc_hash != book->toc_hash || scan->limit > book->linear_count ||
+        (f->text == KL_FIND_CHAPTER && scan->entry >= book->navigation_count)) {
+        f->notice = "目录已更新，请重新查找";
+        goto failed;
+    }
     if (!scan->worker.pid && start_batch(scan, book, program, state)) goto failed;
-    scan_context ctx = {.find = f};
+    scan_context ctx = {.find = f, .book = book};
     if (kl_match_prepare(&ctx.pattern, f->input.text) || !ctx.pattern.length) goto failed;
     int status = kl_worker_poll_frames(&scan->worker, receive_chapter, &ctx);
     if (status < 0 || (status && !scan->confirmed)) goto failed;
     if (status) {
         kl_worker_close(&scan->worker);
-        if (scan->scanned == book->linear_count) {
+        if (scan->scanned == scan->limit) {
             scan->running = 0;
             return 1;
         }
@@ -225,7 +244,7 @@ failed:
 
 static void search(kl_find *f, const kl_book *book, const kl_core_reader *reader, size_t rows) {
     f->rows = rows;
-    if (f->text == KL_FIND_BOOK) return;
+    if (f->scan.limit || f->text == KL_FIND_BOOK) return;
     f->count = 0;
     kl_match_pattern q;
     if (kl_match_prepare(&q, f->input.text) || !q.length) return;
@@ -249,6 +268,23 @@ static size_t pages(const kl_find *f) {
     return f->count ? (f->count - 1) / f->rows + 1 : 1;
 }
 
+static void chapter_scope(kl_find *f, const kl_book *book, const kl_core_reader *reader) {
+    kl_find_scan *scan = &f->scan;
+    scan->end_byte = reader->length;
+    if (!book || !f->document || f->document > book->linear_count || book->grouped_volumes ||
+        !book->navigation_count) return;
+    size_t current = f->document - 1;
+    size_t selected = kl_book_toc_at(book, current, reader->anchor);
+    kl_chapter_span span = kl_book_span(book, current, selected, reader->anchor, reader->length);
+    scan->start_byte = span.start;
+    scan->end_byte = span.end;
+    // Keep the fast path (and exact page numbers) for a single loaded section.
+    if (span.limit <= span.first + 1) return;
+    scan->entry = selected;
+    scan->first = scan->scanned = span.first;
+    scan->limit = span.limit;
+}
+
 static kl_find_action submit(kl_find *f, const kl_book *book, const kl_core_reader *reader, size_t rows) {
     if (kl_core_text_input_confirm(&f->input) < 0) {
         f->notice = "请先选择候选字";
@@ -266,7 +302,9 @@ static kl_find_action submit(kl_find *f, const kl_book *book, const kl_core_read
     q[f->bytes] = 0;
     kl_find_clear_scan(f);
     f->count = 0;
-    f->scan.running = f->text == KL_FIND_BOOK && book && book->linear_count;
+    if (f->text == KL_FIND_BOOK && book) f->scan.limit = book->linear_count;
+    if (f->text == KL_FIND_CHAPTER && reader) chapter_scope(f, book, reader);
+    f->scan.running = f->scan.limit != 0;
     if (f->scan.running) f->scan.toc_hash = book->toc_hash;
     f->submitted = 1;
     f->page = 0;
@@ -290,7 +328,7 @@ static void pause_scan(kl_find *f) {
 }
 
 int kl_find_select(kl_find *f, size_t index) {
-    if (f->text != KL_FIND_BOOK || !f->scan.hits || index >= f->count || !f->rows) return 0;
+    if (!f->scan.limit || !f->scan.hits || index >= f->count || !f->rows) return 0;
     pause_scan(f);
     f->scan.current = index + 1;
     f->selected = f->scan.hits[index];
@@ -305,7 +343,7 @@ int kl_find_resume(kl_find *f, const kl_book *book, const kl_core_reader *reader
     f->rows = arrange(reader->width, reader->height, 1).rows;
     f->page = (f->scan.current - 1) / f->rows;
     f->active = 1;
-    f->scan.running = !f->notice && f->scan.scanned < book->linear_count;
+    f->scan.running = !f->notice && f->scan.scanned < f->scan.limit;
     f->scan.redraw_at = 0;
     return 1;
 }
@@ -361,7 +399,7 @@ kl_find_action kl_find_event(kl_find *f, const kl_book *book, const kl_core_read
     } else if (inside(g.list, x, y)) {
         size_t row = (size_t)((y - g.list.y) / g.row);
         if (f->page * g.rows + row >= f->count) return KL_FIND_IDLE;
-        if (f->text == KL_FIND_BOOK) {
+        if (f->scan.limit) {
             if (!kl_find_select(f, f->page * g.rows + row)) return KL_FIND_IDLE;
             *target = f->selected.start;
         } else {
@@ -392,16 +430,23 @@ static int draw_results(kl_find *f, painter *p, const find_layout *g,
         f->page = f->page * f->rows / g->rows;
         search(f, book, reader, g->rows);
     }
-    if (!f->count && f->text != KL_FIND_BOOK)
+    if (!f->count && !f->scan.limit)
         return label(p, g->info, "未找到匹配内容，点输入框重新查找", 0, 64);
     char caption[144];
-    if (f->text == KL_FIND_BOOK) {
+    if (f->scan.limit) {
         kl_find_scan *scan = &f->scan;
         if (f->notice) snprintf(caption, sizeof(caption), "%s", f->notice);
+        else if (f->text == KL_FIND_CHAPTER && scan->running)
+            snprintf(caption, sizeof(caption), "本章已查 %zu / %zu 段   ·   %zu 处",
+                     scan->scanned - scan->first, scan->limit - scan->first, scan->total);
+        else if (scan->running && book->navigation_chapter_count && book->navigation_chapter_count != book->linear_count)
+            snprintf(caption, sizeof(caption), "已查 %zu%%   ·   %zu 处", scan->scanned * 100 / scan->limit, scan->total);
         else if (scan->running) snprintf(caption, sizeof(caption), "已查 %zu / %zu 章   ·   %zu 处", scan->scanned, book->linear_count, scan->total);
-        else if (scan->total > f->count) snprintf(caption, sizeof(caption), "共 %zu 处，显示前 %zu 处，跳过 %zu 章", scan->total, f->count, scan->skipped);
-        else if (scan->skipped) snprintf(caption, sizeof(caption), "共 %zu 处，跳过 %zu 章未缓存或不可读的正文", f->count, scan->skipped);
-        else snprintf(caption, sizeof(caption), "全书 %zu 章   ·   %zu 处", scan->scanned, f->count);
+        else if (scan->total > f->count) snprintf(caption, sizeof(caption), "共 %zu 处，显示前 %zu 处，跳过 %zu 段", scan->total, f->count, scan->skipped);
+        else if (scan->skipped) snprintf(caption, sizeof(caption), "共 %zu 处，跳过 %zu 段未缓存或不可读的正文", f->count, scan->skipped);
+        else if (f->text == KL_FIND_CHAPTER) snprintf(caption, sizeof(caption), "本章共 %zu 处", f->count);
+        else snprintf(caption, sizeof(caption), "全书 %zu 章   ·   %zu 处",
+                      book->navigation_chapter_count ? book->navigation_chapter_count : scan->scanned, f->count);
     } else snprintf(caption, sizeof(caption), f->text ? "本章共 %zu 处" : "共 %zu 项", f->count);
     if (kl_ellipsized_label(p, g->info, caption, 0, 73)) return -1;
     if (!f->count) return label(p, g->list, f->scan.running ? "正在查找…" :
@@ -416,9 +461,11 @@ static int draw_results(kl_find *f, painter *p, const find_layout *g,
         char snippet[260];
         const char *name;
         const char *prefix = caption;
-        if (f->text == KL_FIND_BOOK) {
+        if (f->scan.limit) {
             const kl_find_hit *match = &f->scan.hits[first + i];
-            prefix = kl_chapter_label(&book->chapters[match->chapter]);
+            if (f->text == KL_FIND_CHAPTER)
+                snprintf(caption, sizeof(caption), "第 %zu 处", first + i + 1);
+            else prefix = kl_chapter_label(&book->chapters[match->chapter]);
             name = match->snippet;
             if (first + i + 1 == f->scan.current) {
                 int width = kl_core_ui_unit(g->scale, 6);
@@ -426,7 +473,7 @@ static int draw_results(kl_find *f, painter *p, const find_layout *g,
             }
         } else if (f->text) {
             snprintf(caption, sizeof(caption), "%zu 页", kl_core_layout_page_at(&reader->layout, hit) + 1);
-            excerpt(snippet, sizeof(snippet), reader, hit);
+            excerpt(snippet, sizeof(snippet), reader, hit, f->scan.start_byte, f->scan.end_byte);
             name = snippet;
         } else {
             size_t n = number_at(book, hit);

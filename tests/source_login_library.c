@@ -33,6 +33,105 @@ static void tap_box(library *ui,kl_core_eink *display,kl_core_font *font,kl_core
     assert(box.w>0 && box.h>0 && tap(ui,display,font,layout(display),box.x+box.w/2,box.y+box.h/2));
 }
 
+static void resource_wait(library *ui) {
+    assert(ui->pending==SYNC_RESOURCES);
+    for(int i=0;ui->pending!=IDLE && i<2000;i++) {
+        receipt(ui);
+        if(ui->pending!=IDLE) poll(NULL,0,15);
+    }
+    assert(ui->pending==IDLE);
+}
+
+void resource_library_ui(kl_core_eink *display,kl_core_font *font,const char *program,
+                         const char *state,const char *inbox) {
+    static library ui;
+    static kl_shelf_cache cache;
+    kl_auto_sync sync={.state=state,.inbox=inbox,.program=program,.progress=state};
+    ui.state=state;
+    ui.inbox=inbox;
+    ui.program=program;
+    ui.auto_sync=&sync;
+    ui.shelf_cache=&cache;
+    ui.dav_field=-1;
+    ui.settings_page=APP_WEBDAV;
+    geometry g=layout(display),content=settings_viewport(g);
+    app_geometry panel=arrange_app(content);
+    fit_dav_settings(content,&panel);
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-cloud.pgm");
+    tap_box(&ui,display,font,panel.rows[DAV_CONTENT_ROW]);
+    assert(ui.settings_page==APP_DAV_CONTENT);
+    int first=KL_DAV_SYNC_LIBRARY, browse=KL_DAV_FIELD_COUNT-first;
+    assert(panel.rows[browse+2].y+panel.rows[browse+2].h<=g.nav.top);
+    assert(!reading_resources_enabled(inbox));
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-defaults.pgm");
+    // Both the right thumb and the left text should toggle the same value.
+    for(int i=first;i<KL_DAV_FIELD_COUNT;i++) {
+        char value[2];
+        kl_core_ui_box box=panel.rows[i-first];
+        int enabled=i<KL_DAV_SYNC_FONTS;
+        assert(!kl_dav_get(inbox,(kl_dav_field)i,value,sizeof(value)) && value[0]=='0'+enabled);
+        assert(tap(&ui,display,font,g,box.x+box.w-kl_core_ui_unit(g.width,60),box.y+box.h/2));
+        assert(!kl_dav_get(inbox,(kl_dav_field)i,value,sizeof(value)) && value[0]=='1'-enabled);
+        assert(!draw(&ui,font,display,g,1));
+        assert(tap(&ui,display,font,g,box.x+kl_core_ui_unit(g.width,50),box.y+box.h/2));
+        assert(!kl_dav_get(inbox,(kl_dav_field)i,value,sizeof(value)) && value[0]=='0'+enabled);
+    }
+    for(int i=0;i<2;i++) {
+        tap_box(&ui,display,font,panel.rows[browse+i]);
+        assert(ui.settings_page==APP_DAV_CONTENT && ui.settings_notice);
+        tap_box(&ui,display,font,panel.rows[KL_DAV_SYNC_FONTS-first+i]);
+    }
+    assert(reading_resources_enabled(inbox) && !draw(&ui,font,display,g,1));
+    save_screen("resources-options.pgm");
+    app_geometry list=arrange_app(content);
+    arrange_settings_home(content,&list);
+    for(size_t i=0;i<=RESOURCE_ROWS;++i) {
+        assert(list.rows[i].h>0 && list.rows[i].y+list.rows[i].h<=g.nav.top);
+        if(i) assert(list.rows[i].y>=list.rows[i-1].y+list.rows[i-1].h);
+    }
+
+    tap_box(&ui,display,font,panel.rows[browse]);
+    assert(ui.settings_page==APP_DAV_RESOURCES && !ui.resources.dictionary);
+    resource_wait(&ui);
+    assert(ui.resources.count==1 && !ui.resources.rows[0].installed);
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-before.pgm");
+    tap_box(&ui,display,font,list.rows[1]);
+    resource_wait(&ui);
+    assert(ui.resources.rows[0].installed && !draw(&ui,font,display,g,1));
+    save_screen("resources-after.pgm");
+    tap_box(&ui,display,font,list.rows[1]);
+    assert(ui.pending==IDLE);
+    tap_box(&ui,display,font,resource_refresh(&list));
+    resource_wait(&ui);
+    assert(ui.resources.count==1 && ui.resources.rows[0].installed);
+    tap_box(&ui,display,font,list.back);
+    assert(ui.settings_page==APP_DAV_CONTENT && !ui.resources.rows);
+
+    tap_box(&ui,display,font,panel.rows[browse+1]);
+    assert(ui.settings_page==APP_DAV_RESOURCES && ui.resources.dictionary);
+    resource_wait(&ui);
+    assert(ui.resources.count==8 && !ui.resources.page);
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-dictionaries.pgm");
+    tap_box(&ui,display,font,g.nav.next);
+    assert(ui.resources.page==1 && ui.resources.dictionary);
+    tap_box(&ui,display,font,list.rows[1]);
+    resource_wait(&ui);
+    assert(ui.resources.rows[RESOURCE_ROWS].installed && !draw(&ui,font,display,g,1));
+    save_screen("resources-page2.pgm");
+    tap_box(&ui,display,font,resource_refresh(&list));
+    resource_wait(&ui);
+    assert(ui.resources.page==1 && ui.resources.count==8 && ui.resources.rows[RESOURCE_ROWS].installed);
+    tap_box(&ui,display,font,g.nav.previous);
+    assert(!ui.resources.page);
+    tap_box(&ui,display,font,list.back);
+    assert(ui.settings_page==APP_DAV_CONTENT && !ui.resources.rows);
+    puts("PASS WebDAV resource switches, list, pagination, downloads, refresh and return");
+}
+
 static void choose_filter(library *ui,kl_core_eink *display,kl_core_font *font,
                           const char *label,const char *text) {
     geometry g=layout(display);
@@ -93,7 +192,118 @@ static void source_filter_layout(library *ui,kl_core_eink *display,kl_core_font 
     assert(!ui->tools.page && !ui->tools.filter[0] && !*shelf_request);
 }
 
+static void statistics_layout(kl_core_eink *display,kl_core_font *font) {
+    static library ui;
+    ui.state=".";
+    ui.settings_page=APP_STATISTICS;
+    ui.statistics_day=-1;
+    ui.dav_field=-1;
+    geometry g=layout(display), content=settings_viewport(g);
+    app_geometry panel=arrange_app(content);
+    kl_read_time reading;
+    assert(!kl_read_time_get(ui.state,&reading));
+    statistics_geometry stats=arrange_statistics(content,&panel,&reading);
+    kl_core_ui_box chart=stats.chart, calendar=stats.calendar;
+    assert(calendar.h>0 && calendar.y+calendar.h<=g.nav.top && stats.pitch>4);
+    assert(chart.h>0 && chart.x+chart.w<=g.width && chart.y+chart.h<=g.nav.top);
+    assert(calendar.y+calendar.h<=chart.y || calendar.x+calendar.w<=chart.x);
+    kl_core_ui_box plot=statistics_plot(chart,stats.card_scale);
+    assert(plot.h>0 && plot.y+plot.h<g.nav.top);
+    for(int i=0;i<BARS_COUNT;++i) {
+        kl_core_ui_box button=statistics_filter(chart,stats.card_scale,BAR_FILTER_WIDTH,BARS_COUNT,i);
+        tap_box(&ui,display,font,button);
+        assert(ui.statistics_bars==(bar_range)i && ui.statistics_bar==-1);
+        assert(!draw(&ui,font,display,g,1));
+        if(getenv("KL_TEST_CHARTS")) {
+            const char *shots[]={"week.pgm","month.pgm","year.pgm","total.pgm"};
+            save_screen(shots[i]);
+        }
+        read_column columns[31];
+        int count=read_chart_columns(&reading,ui.statistics_bars,columns);
+        for(int j=0;j<count;++j) {
+            int left=plot.x+j*plot.w/count, right=plot.x+(j+1)*plot.w/count;
+            tap_statistics(&ui,content,&panel,left,plot.y);
+            assert(ui.statistics_bar==j);
+            tap_statistics(&ui,content,&panel,right-1,plot.y+plot.h);
+            assert(ui.statistics_bar==j);
+        }
+    }
+    printf("statistics layout %dx%d passed\n",g.width,(int)display->yres);
+}
+
+static void bottom_navigation_layout(kl_core_eink *display,kl_core_font *font) {
+    static library ui;
+    static kl_shelf_cache cache;
+    static item books[48]={{.opened=1}};
+    ui.shelf_cache=&cache;
+    ui.dav_field=-1;
+    ui.rows=(list){.items=books,.count=48,.view=SHELF};
+    ui.visible_count=ui.rows.count;
+    geometry g=layout(display);
+    const library_navigation *nav=&g.nav;
+    assert(nav->top>=g.top+ROWS_PER_PAGE*g.row);
+    assert(nav->tabs[NAV_SETTINGS].x+nav->tabs[NAV_SETTINGS].w<nav->previous.x);
+    assert(nav->previous.x+nav->previous.w==nav->number.x);
+    assert(nav->number.x+nav->number.w==nav->next.x);
+    assert(nav->next.x+nav->next.w<=g.width && nav->next.w>=kl_core_ui_unit(g.width,84));
+    assert(nav->next.y+nav->next.h==g.height);
+    for(int i=0;i<NAV_COUNT;i++) {
+        kl_core_ui_box b=nav->tabs[i];
+        assert(b.y==nav->top && b.y+b.h==g.height && b.w>=kl_core_ui_unit(g.width,200));
+        assert(tab_at(nav,b.x,b.y)==(library_tab)i);
+        assert(tab_at(nav,b.x+b.w-1,b.y+b.h-1)==(library_tab)i);
+        assert(tab_at(nav,b.x,nav->top-1)==NAV_COUNT);
+    }
+    for(int m=0;m<2;++m) for(int cols=3;cols<=6;++cols) {
+        cache.list_view=cols==6;
+        ui.managing=m;
+        ui.columns=cache.list_view?3:cols;
+        shelf_grid grid=arrange_shelf(g,&ui);
+        assert(grid.pages>1 && grid.capacity>0);
+        shelf_card last=card_at(grid,g.width,grid.capacity-1);
+        assert(last.area.y+last.area.h<=nav->top && last.title.y+last.title.h<=nav->top);
+        tap_box(&ui,display,font,nav->previous);
+        assert(!ui.page);
+        tap_box(&ui,display,font,nav->next);
+        assert(ui.page==1 && ui.view==SHELF && !ui.settings_page);
+        tap_box(&ui,display,font,nav->previous);
+        assert(!ui.page);
+    }
+    ui.managing=0;
+    cache.list_view=0;
+    tap_box(&ui,display,font,nav->tabs[NAV_SETTINGS]);
+    assert(ui.settings_page==APP_SETTINGS);
+    geometry content=settings_viewport(g);
+    app_geometry panel=arrange_app(content);
+    arrange_settings_home(content,&panel);
+    assert(panel.rows[SETTINGS_ROWS].y+panel.rows[SETTINGS_ROWS].h<=nav->top);
+    tap_box(&ui,display,font,nav->next);
+    assert(ui.settings_page==APP_SETTINGS && !ui.page);
+    ui.settings_page=APP_WALLPAPER_PICK;
+    ui.wallpaper_files.count=WALLPAPER_ROWS+1;
+    tap_box(&ui,display,font,nav->next);
+    tap_box(&ui,display,font,nav->next);
+    assert(ui.wallpaper_page==1);
+    tap_box(&ui,display,font,nav->previous);
+    assert(!ui.wallpaper_page);
+    ui.settings_page=APP_CLOSED;
+    ui.view=SOURCES;
+    tap_box(&ui,display,font,nav->next);
+    assert(ui.page==1 && ui.view==SOURCES);
+    tap_box(&ui,display,font,nav->previous);
+    assert(!ui.page);
+    painter p={kl_core_eink_draw_page(display),g.width,g.height,(int)display->line_length,font};
+    p.c+=(size_t)kl_shelf_bar_height(g.width)*p.s;
+    fill(&p,(kl_core_ui_box){0,0,p.w,p.h},255);
+    assert(!draw_library_tabs(&p,g,SOURCES,0));
+    assert(!draw_library_pager(&p,nav,LIST_LIMIT-1,LIST_LIMIT,NULL));
+    assert(kl_reader_text_width(font,"16384/16384")<=nav->number.w);
+    printf("bottom navigation %dx%d passed\n",g.width,(int)display->yres);
+}
+
 void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
+    bottom_navigation_layout(display,font);
+    statistics_layout(display,font);
     static library ui;
     static kl_shelf_cache cache;
     ui.program=no_network;
@@ -117,7 +327,8 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
             break;
         }
         kl_core_text_keyboard_layout keys;
-        assert(!kl_core_text_keyboard_geometry(&ui.entry,g.width,g.height,&keys));
+        assert(!kl_core_text_keyboard_geometry(&ui.entry,g.width,g.nav.top,&keys));
+        assert(keys.panel.y+keys.panel.h==g.nav.top && s.manage.y+s.manage.h<=keys.panel.y);
         assert(s.personal.w>0 && s.personal.h>0 && s.personal.y==s.query.y &&
                s.personal.x>s.query.x+s.query.w && s.personal.x+s.personal.w==s.manage.x+s.manage.w &&
                s.personal.y+s.personal.h<=keys.panel.y);
@@ -229,7 +440,7 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     ui.notice=ui.results_notice;
     kl_core_ui_box picker=accounts_button(g),last=account_row(g,7);
     assert(can_login_results(&ui) && picker.x>0 && picker.x+picker.w<g.retry.x &&
-           picker.y>=g.header && picker.y+picker.h<=g.top && last.y+last.h<=g.back.y);
+           picker.y>=g.header && picker.y+picker.h<=g.top && last.y+last.h<=g.nav.top);
     assert(tap(&ui,display,font,g,picker.x+picker.w/2,picker.y+picker.h/2) && ui.accounts.open);
     assert(!draw(&ui,font,display,g,1));
     back(&ui);
@@ -247,7 +458,7 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     ui.detail_offer_login=1;
     search_book_panel panel=arrange_search_book(g,&ui);
     assert(panel.retry.w>0 && panel.login.w>0 && panel.retry.x+panel.retry.w<panel.login.x &&
-           panel.login.x+panel.login.w<g.width && panel.login.y+panel.login.h<g.back.y &&
+           panel.login.x+panel.login.w<g.width && panel.login.y+panel.login.h<g.nav.top &&
            panel.intro.h>0 && panel.intro.y+panel.intro.h<panel.retry.y);
     assert(!draw(&ui,font,display,g,1));
     finish_library_login(&ui,KL_LOGIN_CANCEL);
@@ -265,7 +476,7 @@ void personal_shelf_layout(kl_core_eink *display,kl_core_font *font) {
     assert(panel.intro.h>0 && panel.intro.y+panel.intro.h<panel.add.y &&
            panel.add.x+panel.add.w<panel.download.x &&
            panel.download.x+panel.download.w<panel.read.x &&
-           panel.read.x+panel.read.w<g.width && panel.read.y+panel.read.h<g.back.y);
+           panel.read.x+panel.read.w<g.width && panel.read.y+panel.read.h<g.nav.top);
     assert(!draw(&ui,font,display,g,1));
     assert(tap(&ui,display,font,g,panel.download.x+panel.download.w/2,panel.download.y+panel.download.h/2));
     assert(ui.pending==ADD && ui.after_add==ADD_DOWNLOAD && strstr(shelf_request,"add_book"));
@@ -355,17 +566,22 @@ static void clear_source_filter(library *ui,kl_core_eink *display,kl_core_font *
 static void pick_source_before_login(library *ui,kl_core_eink *display,kl_core_font *font,const char *source) {
     geometry g=layout(display);
     assert(ui->rows.count==12);
-    tap_box(ui,display,font,g.next);
+    tap_box(ui,display,font,g.nav.next);
     assert(ui->page==1);
     choose_filter(ui,display,font,"支持登录",NULL);
     assert(ui->pending==IDLE && ui->rows.count==2 && !ui->page);
     assert(!draw(ui,font,display,g,1));
     save_screen("input-accounts.pgm");
+    // The old row editor is hidden. A tap above the centered toggle must
+    // neither edit nor silently disable a source.
+    assert(tap(ui,display,font,g,7*g.width/8,g.top+g.row+g.row/8));
+    assert(ui->tools.page==TOOLS_CLOSED && ui->pending==IDLE &&
+           ui->view==SOURCES && !ui->login);
     source_toolbar bar=arrange_source_toolbar(g);
     tap_box(ui,display,font,bar.manage);
     tap_box(ui,display,font,bar.all);
     assert(ui->source_selected==2 && ui->rows.items[0].selected && ui->rows.items[1].selected);
-    tap_box(ui,display,font,g.back);
+    tap_box(ui,display,font,g.nav.back);
     assert(!ui->source_selected && ui->source_mode==SOURCE_BROWSE);
     clear_source_filter(ui,display,font);
     choose_filter(ui,display,font,"按分组查找","海边");
@@ -403,7 +619,7 @@ static void submit_search(library *ui,kl_core_eink *display,kl_core_font *font) 
     geometry g=layout(display);
     kl_core_text_keyboard_layout keys;
     assert(kl_core_text_input_paste(&ui->entry,"海岛")>=0);
-    assert(!kl_core_text_keyboard_geometry(&ui->entry,g.width,g.height,&keys));
+    assert(!kl_core_text_keyboard_geometry(&ui->entry,g.width,g.nav.top,&keys));
     assert(tap(ui,display,font,g,keys.submit.x+keys.submit.w/2,keys.submit.y+keys.submit.h/2));
     assert(ui->view==RESULTS && ui->pending==FIND);
 }
@@ -662,7 +878,7 @@ static void revisit_download(library *ui,kl_core_eink *display,kl_core_font *fon
     assert(result==1 && !kl_core_json_bool(job.reply,job.length,"ok",&ok) && ok);
     kl_worker_close(&job);
     geometry g=layout(display);
-    tap_box(ui,display,font,g.back);
+    tap_box(ui,display,font,g.nav.back);
     assert(ui->view==RESULTS && ui->rows.count==2);
     assert(!result_on_shelf(ui,&ui->rows.items[0]) && result_on_shelf(ui,&ui->rows.items[1]));
     assert(!draw(ui,font,display,g,1));
@@ -702,9 +918,9 @@ static void phone_search_download(library *ui,kl_core_eink *display,kl_core_font
     assert(ui->page==(size_t)paged && ui->search_page==1+paged && !ui->search_retry && !search_login_action(ui));
     if (paged) {
         assert(!strcmp(ui->rows.items[0].name,"海岛纪事1") && !strcmp(ui->rows.items[index].name,"海岛来信"));
-        assert(tap(ui,display,font,g,g.previous.x+g.previous.w/2,g.previous.y+g.previous.h/2));
+        assert(tap(ui,display,font,g,g.nav.previous.x+g.nav.previous.w/2,g.nav.previous.y+g.nav.previous.h/2));
         assert(!ui->page && ui->pending==IDLE);
-        assert(tap(ui,display,font,g,g.next.x+g.next.w/2,g.next.y+g.next.h/2));
+        assert(tap(ui,display,font,g,g.nav.next.x+g.nav.next.w/2,g.nav.next.y+g.nav.next.h/2));
         assert(ui->page==1 && ui->pending==IDLE);
     }
     assert(!draw(ui,font,display,g,1));
@@ -836,7 +1052,8 @@ static void check_restored_scope(library *ui,kl_core_eink *display,kl_core_font 
                                  const char *source,const char *mode) {
     geometry g=layout(display);
     assert(!kl_core_text_input_init(&ui->entry,""));
-    assert(tap(ui,display,font,g,g.width/2,g.header/2) && ui->view==SEARCH);
+    tap_box(ui,display,font,g.nav.tabs[NAV_SEARCH]);
+    assert(ui->view==SEARCH);
     if (!strcmp(mode,"all")) {
         assert(!ui->scope_unavailable && !*ui->source && !ui->selected_rules && ui->pending==IDLE);
         assert(!arrange_search(g,ui).reset.w);
@@ -932,7 +1149,7 @@ kl_login *login_from_library(kl_core_eink *display, kl_core_font *font, const ch
             if (getenv("KL_TEST_DEVICE_LOGIN")) {
                 assert(personal_login_action(&ui) && !draw(&ui,font,display,g,1));
                 save_screen("shelf-login.pgm");
-                assert(tap(&ui,display,font,g,g.next.x+g.next.w/2,g.next.y+g.next.h/2));
+                assert(tap(&ui,display,font,g,g.nav.next.x+g.nav.next.w/2,g.nav.next.y+g.nav.next.h/2));
                 assert(ui.login);
                 int action=login_from_shelf(ui.login);
                 finish_library_login(&ui,action);
@@ -962,7 +1179,7 @@ kl_login *login_from_library(kl_core_eink *display, kl_core_font *font, const ch
             wait_library(&ui);
             if (getenv("KL_TEST_PAGE_LOGIN")) {
                 assert(ui.rows.count==ROWS_PER_PAGE && ui.search_page==1 && !search_login_action(&ui));
-                assert(tap(&ui,display,font,g,g.next.x+g.next.w/2,g.next.y+g.next.h/2));
+                assert(tap(&ui,display,font,g,g.nav.next.x+g.nav.next.w/2,g.nav.next.y+g.nav.next.h/2));
                 wait_library(&ui);
                 assert(ui.rows.count==ROWS_PER_PAGE && ui.search_retry==2 && can_search_more(&ui));
                 kl_core_ui_box first=search_login_button(&ui,g);

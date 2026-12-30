@@ -27,6 +27,7 @@ typedef struct { char id[33], title[256]; uint64_t seconds; } kl_read_rank;
 typedef enum {
     KL_DAV_URL, KL_DAV_USER, KL_DAV_PASSWORD, KL_DAV_AUTO, KL_DAV_ALLOW_HTTP,
     KL_DAV_SYNC_LIBRARY, KL_DAV_SYNC_SHELF_DATA, KL_DAV_SYNC_ANNOTATIONS,
+    KL_DAV_SYNC_FONTS, KL_DAV_SYNC_DICTIONARIES,
     KL_DAV_FIELD_COUNT
 } kl_dav_field;
 enum { KL_DAV_INVALID_VALUE = 1, KL_DAV_VALUE_MAX_BYTES = 1024 };

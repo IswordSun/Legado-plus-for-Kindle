@@ -51,6 +51,16 @@ static int word(uint32_t c) {
            (c >= '0' && c <= '9') || c == '_' || c == '\'';
 }
 static int newline(uint32_t c) { return c == '\n' || c == '\r'; }
+/* Some older Chinese EPUBs use two private-use U+E5E5 cells for an
+   ideographic indent. Keep the bytes for anchors. Do not reinterpret a
+   single glyph, a longer run, or a pair embedded in ordinary text. */
+static int legacy_column_indent(const char *s,size_t len,size_t start){
+    if(len-start<=6||memcmp(s+start,"\xee\x97\xa5\xee\x97\xa5",6))return 0;
+    size_t pos=start+6;
+    uint32_t cp;
+    return !kl_core_utf8_next(s,len,&pos,&cp)&&
+        ((cp>=0x3400&&cp<=0x9fff)||(cp>=0x20000&&cp<=0x323af)||no_end(cp));
+}
 static size_t newline_end(const char *s, size_t len, size_t p, uint32_t cp) {
     if (cp == '\r' && p < len && s[p] == '\n') p++;
     return p;
@@ -174,9 +184,12 @@ static int prose_break(const char *text, size_t length, size_t start, size_t end
     return allowed;
 }
 
-enum { KL_CORE_EPUB_ANCHOR_BREAK=4 };
+enum { KL_CORE_EPUB_ANCHOR_BREAK=4, KL_CORE_EPUB_KEEP_GLYPH=5,
+       KL_CORE_EPUB_EDITORIAL_SPLIT=6, KL_CORE_EPUB_EDITORIAL_PAIR=7 };
 static int epub_break_allowed(char code,int no_hyphens,int image_or_marker){
-    return code!=KL_CORE_EPUB_ANCHOR_BREAK&&(no_hyphens||image_or_marker||code<=LINEBREAK_ALLOWBREAK);
+    return code!=KL_CORE_EPUB_ANCHOR_BREAK && code!=KL_CORE_EPUB_EDITORIAL_SPLIT &&
+           code!=KL_CORE_EPUB_EDITORIAL_PAIR &&
+           (no_hyphens||image_or_marker||code<=LINEBREAK_ALLOWBREAK);
 }
 static int epub_text_breaks(const char *text,size_t len,char *breaks,const uint8_t *wraps){
     if(!wraps){
@@ -208,6 +221,167 @@ static void epub_anchor_breaks(const char *text,size_t len,char *breaks,
         size_t from=start&&!newline((unsigned char)text[start-1])?start-1:start;
         uint32_t cp;
         if(!kl_core_utf8_next(text,len,&end,&cp))memset(breaks+from,KL_CORE_EPUB_ANCHOR_BREAK,end-from);
+    }
+}
+static int comment_han(uint32_t cp) {
+    return (cp>=0x3400 && cp<=0x9fff) || (cp>=0x20000 && cp<=0x323af);
+}
+
+/* In small-type commentary ◇ introduces the next gloss. A literal 「◇」
+   and an ornament in ordinary prose must retain the normal break rules. */
+static void vertical_comment_breaks(const char *text,size_t at,size_t limit,char *breaks,
+                                    const kl_core_layout_config *c) {
+    const kl_core_glyph_style_span *style=c->style_at?c->style_at(c->measure_context,at):NULL;
+    if(!style || !style->scale || style->scale>=1000 ||
+       (style->flags&(KL_CORE_GLYPH_RAISED|KL_CORE_GLYPH_LOWERED)))return;
+    if(style->end<limit)limit=style->end;
+    size_t first=at+3,p=first;
+    uint32_t cp;
+    if(kl_core_utf8_next(text,limit,&p,&cp))return;
+    int quoted=cp==0x300c || cp==0x300e || cp==0x300a || cp==0x3008;
+    if(quoted && kl_core_utf8_next(text,limit,&p,&cp))return;
+    if(!comment_han(cp))return;
+    breaks[first-1]=KL_CORE_EPUB_ANCHOR_BREAK;
+    /* Keep a short opening sentence together, but allow an internal
+       break when even an empty column is too short. */
+    for(int count=1+quoted;count<=7;count++){
+        size_t end=p;
+        if(kl_core_utf8_next(text,limit,&p,&cp))return;
+        if(cp==0x3002 || cp==0xff01 || cp==0xff1f){
+            if(!quoted)for(size_t j=first;j<end;j++)
+                if(breaks[j]==LINEBREAK_ALLOWBREAK)breaks[j]=KL_CORE_EPUB_EDITORIAL_SPLIT;
+            return;
+        }
+        if(quoted && cp==0x300d)quoted=0;
+        else if(!comment_han(cp))return;
+    }
+}
+/* In critical editions short interpolations such as [下係] and [脂硯。]
+   belong together. Leave Latin text, long remarks and line breaks alone. */
+static void vertical_editorial_breaks(const char *text,size_t from,size_t len,char *breaks,const kl_core_layout_config *c,
+                                      const kl_core_layout_image *images,size_t image_count,size_t *cursor){
+    size_t after_original=SIZE_MAX;
+    for(size_t i=from;i<len;i++){
+        if((unsigned char)text[i]==0xe2 && len-i>=3 && !memcmp(text+i,"◇",3)){
+            while(*cursor<image_count && images[*cursor].end<=i)(*cursor)++;
+            if(*cursor==image_count || images[*cursor].start>i)
+                vertical_comment_breaks(text,i,len,breaks,c);
+            continue;
+        }
+        /* Keep short titles and quoted terms together. Long dialogue,
+           nested punctuation and sentences retain ordinary break points. */
+        size_t first=i+1;
+        uint32_t close;
+        if(text[i]=='['||text[i]=='(')close=text[i]=='['?']':')';
+        else if((unsigned char)text[i]==0xe3){
+            uint32_t open;
+            first=i;
+            if(kl_core_utf8_next(text,len,&first,&open)||
+               (open!=0x300a&&open!=0x3008&&open!=0x300c&&open!=0x300e))continue;
+            close=open+1;
+        }else continue;
+        while(*cursor<image_count&&images[*cursor].end<=i)(*cursor)++;
+        if(*cursor<image_count&&images[*cursor].start<=i)continue;
+        int term=close>127;
+        int max_chars=close>=0x300d?4:term?8:6;
+        size_t p=first,image=*cursor;
+        for(int count=0;count<max_chars&&p<len;count++){
+            uint32_t cp;
+            if(image<image_count&&images[image].start==p){
+                if(!kl_core_column_glyph(&images[image])||images[image].end>len)break;
+                p=images[image++].end;
+            }else{
+                if(kl_core_utf8_next(text,len,&p,&cp))break;
+                if(!((cp>=0x3400&&cp<=0x9fff)||(cp>=0x20000&&cp<=0x323af)||
+                     cp==0x25cb||cp==0x3007||(!term&&count&&cp==0x3002)))break;
+            }
+            size_t after=p;
+            if(!kl_core_utf8_next(text,len,&after,&cp)&&cp==close){
+                /* (原)[改] belongs on one column. On short screens prefer
+                   the seam over a break inside either reading. */
+                if(close==')'){
+                    after_original=p+1;
+                    /* A line break in the source can collapse to a space. */
+                    if(after_original<len&&text[after_original]==' ')after_original++;
+                }
+                else if(close==']'&&i==after_original&&breaks[i-1]!=KL_CORE_EPUB_ANCHOR_BREAK)
+                    breaks[i-1]=KL_CORE_EPUB_EDITORIAL_PAIR;
+                /* Keep the natural boundaries between Han characters as a
+                   last resort when even an empty column is too short. */
+                for(size_t j=i;j<p;j++)
+                    breaks[j]=j>=first && j+1<p && breaks[j]==LINEBREAK_ALLOWBREAK ?
+                        KL_CORE_EPUB_EDITORIAL_SPLIT:KL_CORE_EPUB_ANCHOR_BREAK;
+                i=after-1;
+                break;
+            }
+        }
+    }
+}
+/* Two seals followed by a short, small-type sentence form one gloss.
+   Adjacent glosses can share a style. Preserve soft breaks as a fallback
+   when the whole unit will not fit even in an empty column. */
+static void vertical_gloss_breaks(const char *s,size_t from,size_t limit,char *breaks,
+                                  const kl_core_layout_config *c){
+    if(!c->style_at)return;
+    const kl_core_glyph_style_span *style=c->style_at(c->measure_context,from);
+    if(!style||!style->scale||style->scale>=1000||
+       (style->flags&(KL_CORE_GLYPH_RAISED|KL_CORE_GLYPH_LOWERED)))return;
+    if(style->end<limit)limit=style->end;
+    /* Some editions include a separator before the next pair of seals. */
+    if(limit>=from+3&&!memcmp(s+limit-3,"　",3))limit-=3;
+    else if(limit>from&&s[limit-1]==' ')limit--;
+    size_t p=from;
+    unsigned count=0;
+    uint32_t cp=0;
+    while(p<limit){
+        if(++count>8||kl_core_utf8_next(s,limit,&p,&cp)||code_whitespace(cp))return;
+    }
+    if(count<2||(cp!=0x3002&&cp!=0xff01&&cp!=0xff1f))return;
+    for(size_t j=from;j+1<limit;j++)
+        if(breaks[j]==LINEBREAK_ALLOWBREAK)breaks[j]=KL_CORE_EPUB_EDITORIAL_SPLIT;
+}
+/* Edition seals can be a sequence of separate inline images. Their
+   placeholder text must not introduce a break before the first character
+   of the gloss. Sizes here already use the vertical inline/block axes. */
+static void vertical_image_breaks(const char *s,size_t len,char *breaks,const kl_core_layout_config *c,
+                                  const kl_core_layout_image *images,size_t count){
+    for(size_t i=0;i<count;){
+        size_t start=i++;
+        if(!kl_core_column_glyph(&images[start])||
+           !kl_core_vertical_at(c->vertical_rl,c->flow_breaks,c->flow_count,images[start].start))continue;
+        while(i<count&&images[i].start==images[i-1].end&&kl_core_column_glyph(&images[i]))i++;
+        size_t at=images[i-1].end;
+        uint32_t cp;
+        if(i-start>4||at>=len||(i<count&&images[i].start==at)||kl_core_utf8_next(s,len,&at,&cp))continue;
+        /* A short raised label can follow a character supplied as a bitmap.
+           Picture boundaries consult KEEP_GLYPH instead of text break flags. */
+        if(breaks[images[i-1].end-1]!=KL_CORE_EPUB_ANCHOR_BREAK &&
+           !((cp>=0x3400&&cp<=0x9fff)||(cp>=0x20000&&cp<=0x323af)||no_end(cp)||no_start(cp)))continue;
+        for(size_t j=start;j<i;j++)breaks[images[j].end-1]=KL_CORE_EPUB_KEEP_GLYPH;
+        if(i-start==2)vertical_gloss_breaks(s,images[i-1].end,i<count?images[i].start:len,breaks,c);
+    }
+}
+/* Keep a short raised label with its base. Retain the ordinary break
+   opportunity after it so the next word need not move with the label. */
+static void vertical_label_breaks(const char *text,size_t len,char *breaks,const kl_core_layout_config *c){
+    for(size_t i=0;i<c->vertical_style_count;i++){
+        const kl_core_glyph_style_span *s=&c->vertical_styles[i];
+        if(!kl_core_vertical_at(c->vertical_rl,c->flow_breaks,c->flow_count,s->start))continue;
+        if(!(s->flags&KL_CORE_GLYPH_RAISED)||s->start>=s->end||s->end>len)continue;
+        size_t p=s->start,from=p;
+        /* Pretty-printed XHTML can leave a collapsed space just inside
+           or before <sup>. Keep its byte for saved positions and selection. */
+        if(text[p]==' ')p++;
+        else if(from&&text[from-1]==' ')from--;
+        uint32_t cp;
+        unsigned count=0;
+        while(p<s->end && count<8){
+            if(kl_core_utf8_next(text,s->end,&p,&cp)||code_whitespace(cp)){count=0;break;}
+            count++;
+        }
+        if(!count||p<s->end)continue;
+        if(from&&!newline((unsigned char)text[from-1]))from--;
+        if(from<s->end-1)memset(breaks+from,KL_CORE_EPUB_ANCHOR_BREAK,s->end-1-from);
     }
 }
 static size_t epub_hyphen_fit(const char *text,size_t len,const char *breaks,size_t start,size_t overflow,
@@ -248,7 +422,7 @@ static int epub_group_end(const char *text,const char *breaks,size_t end,size_t 
     while(*at<end){
         if(*picture<picture_count){
             const kl_core_layout_image *image=&images[pictures[*picture].image];
-            if(*at==image->start){*at=image->end;(*picture)++;return 1;}
+            if(*at==image->start){*at=image->end;(*picture)++;return breaks[*at-1]!=KL_CORE_EPUB_KEEP_GLYPH;}
         }
         size_t marker=kl_core_layout_marker_at(markers,count,*at);
         if(marker!=SIZE_MAX){
@@ -351,6 +525,38 @@ static int inline_dimensions(const kl_core_layout_config *c,const kl_core_layout
     return *w<width&&*h<=ink_height;
 }
 
+/* A vertical title can contain an edition seal followed by a smaller
+   gloss in the middle of a clause. Use the same advances as the row,
+   never the number of characters in the image's alternative text. */
+static int move_title_clause(const char *s,size_t at,const kl_core_layout_config *c,
+                             unsigned index,int remaining,int available,int em,
+                             const kl_core_layout_image *images,size_t image,size_t image_count){
+    const kl_core_layout_heading *h=&c->headings[index-1];
+    int width=0,count=0,seals=0;
+    while(at<h->end){
+        int step;
+        if(image<image_count&&images[image].start==at){
+            const kl_core_layout_image *im=&images[image++];
+            int height;
+            if(++seals>4||im->end>h->end||!kl_core_column_glyph(im)||
+               !inline_dimensions(c,im,available,h->text_height,em,&step,&height))return 0;
+            at=im->end;
+        }else{
+            size_t byte=at;
+            uint32_t cp;
+            if(kl_core_utf8_next(s,h->end,&at,&cp))return 0;
+            if(cp==0x3000||newline(cp))break;
+            if(++count>24||!((cp>=0x3400&&cp<=0x9fff)||(cp>=0x20000&&cp<=0x323af)||
+               cp==0x3007||cp==0xff08||cp==0xff09||cp==0x3014||cp==0x3015||
+               (seals&&no_start(cp))))return 0;
+            step=c->measure_at?c->measure_at(c->measure_context,byte,cp,index):h->measure(h->context,cp);
+        }
+        if(step<=0||step>available-width)return 0;
+        width+=step;
+    }
+    return count>=2&&(seals||count<=16)&&width>remaining;
+}
+
 static int paragraph_has_picture_text(const char *s,size_t len,size_t paragraph_start,
                                       const kl_core_layout_image *images,size_t count,size_t picture){
     if(images[picture].start>paragraph_start)return 1;
@@ -359,7 +565,7 @@ static int paragraph_has_picture_text(const char *s,size_t len,size_t paragraph_
     return end<len&&!newline((unsigned char)s[end]);
 }
 
-static int append_inline_row(kl_core_layout *out,size_t *capacity,const kl_core_text_line *row,int base_height,
+static int append_inline_row(kl_core_layout *out,size_t *capacity,const kl_core_text_line *row,int base_height,int vertical,
                              const kl_core_layout_image *images,const inline_picture *pictures,size_t count){
     size_t begin=out->line_count,start=row->start;
     unsigned step=0,pad_step=0;
@@ -377,7 +583,10 @@ static int append_inline_row(kl_core_layout *out,size_t *capacity,const kl_core_
         }
         int image_x=row->x+picture->x+padding;
         int image_y=row->baseline_raise;
-        if(image->flags&KL_CORE_IMAGE_BASELINE)image_y+=base_height-picture->height;
+        /* The ideographic baseline for vertical seals is the column axis,
+           including font patches marked vertical-align:baseline on import. */
+        if(vertical&&kl_core_column_glyph(image))image_y=row->height/2-picture->height/2;
+        else if(image->flags&KL_CORE_IMAGE_BASELINE)image_y+=base_height-picture->height;
         kl_core_text_line art={.start=image->start,.end=image->end,.x=image_x,.y=row->y,
             .image=(unsigned)picture->image+1,.width=picture->width,.height=picture->height,
             .inline_continuation=out->line_count>begin,.image_y=image_y};
@@ -486,10 +695,16 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
         c->line_height <= 0 || c->line_height > c->height || c->text_height<0 || c->text_height>c->line_height || c->indent < 0 ||
         c->indent >= c->width || c->paragraph_gap < 0 ||
         c->paragraph_gap > c->height) return -1;
+    if(c->flow_count>len||(c->flow_count&&!c->flow_breaks))return -1;
+    for(size_t i=0;i<c->flow_count;i++){
+        size_t cut=c->flow_breaks[i];
+        if(!cut||cut>=len||(i&&cut<=c->flow_breaks[i-1])||!newline((unsigned char)s[cut-1]))return -1;
+    }
     /* A chapter may reuse the same decoded glyph image hundreds of times. */
     if(image_count>4096 || (image_count&&!images)) return -1;
     if(marker_count>8192 || (marker_count&&!markers))return -1;
     if(c->epub_anchor_count>len||(c->epub_anchor_count&&!c->epub_anchors))return -1;
+    if(c->vertical_style_count>len||(c->vertical_style_count&&!c->vertical_styles))return -1;
     for(size_t i=0;i<c->epub_anchor_count;i++){
         const kl_core_epub_anchor_span *span=&c->epub_anchors[i];
         if(span->start>=span->end||span->end>len||(i&&c->epub_anchors[i-1].end>span->start)||
@@ -537,6 +752,15 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
         if(!breaks)return -1;
         if(epub_text_breaks(s,len,breaks,c->epub_soft_wraps)){free(breaks);return -1;}
         epub_anchor_breaks(s,len,breaks,c->epub_anchors,c->epub_anchor_count);
+        size_t from=0,editorial_image=0;
+        for(size_t i=0;i<=c->flow_count;i++){
+            size_t to=i<c->flow_count?c->flow_breaks[i]:len;
+            if(c->vertical_rl!=(int)(i&1))
+                vertical_editorial_breaks(s,from,to,breaks,c,images,image_count,&editorial_image);
+            from=to;
+        }
+        vertical_label_breaks(s,len,breaks,c);
+        if(c->vertical_rl||c->flow_count)vertical_image_breaks(s,len,breaks,c,images,image_count);
     }
     size_t lc = 0, pc = 0, paragraph_start = 0;
     prose_line_start prose = {0};
@@ -546,8 +770,25 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
        floats are ordered from the outer margin towards the text. */
     struct { int edge,bottom; } left_floats[256];
     inline_picture row_pictures[256];
+    /* Mixed layouts use physical input dimensions. Limit each page to its
+       current flow while keeping all line and annotation offsets absolute. */
+    const kl_core_layout_config *base=c;
+    kl_core_layout_config columns=*c;
+    size_t full_length=len,flow=0;
+    if(c->flow_count){
+        columns.width=c->height;columns.height=c->width;
+        columns.image_top=columns.image_margin=columns.image_bottom=0;
+        columns.image_viewport_height=columns.height;
+        if(columns.line_height>columns.height||columns.indent>=columns.width)goto failed;
+    }
     p = 0;
     do {
+        while(flow<base->flow_count&&p>=base->flow_breaks[flow])flow++;
+        int vertical=base->vertical_rl!=(int)(flow&1);
+        if(base->flow_count){
+            c=vertical?&columns:base;
+            len=flow<base->flow_count?base->flow_breaks[flow]:full_length;
+        }
         kl_core_text_page page = {p, p, out->line_count, 0};
         int y = p==0?c->opening_inset:0,previous_code_margin=0;
         int float_bottom=0,float_left=0,float_right=0;
@@ -605,9 +846,10 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
             int indent=title?(p==title->start?title->first_indent:0):(p==paragraph_start&&!inline_code?c->indent:0);
             int paragraph_width=c->width-left-right-inset;
             int allow_inline=!float_group&&!code&&(!title||title->paragraph);
+            int heading_seal=title&&!title->paragraph&&!float_group&&!code&&vertical;
             int at_image=image<image_count&&p==images[image].start;
             int art_width,art_height;
-            int starts_inline=at_image&&allow_inline&&
+            int starts_inline=at_image&&(allow_inline||(heading_seal&&kl_core_column_glyph(&images[image])))&&
                 inline_dimensions(c,&images[image],paragraph_width,base_height,em,&art_width,&art_height)&&
                 art_width<=paragraph_width-indent&&paragraph_has_picture_text(s,len,paragraph_start,images,image_count,image);
             if(at_image&&!starts_inline){
@@ -619,6 +861,16 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                 unsigned flags=images[image].flags;if(full)flags|=KL_CORE_IMAGE_BLEED_LEFT|KL_CORE_IMAGE_BLEED_RIGHT|KL_CORE_IMAGE_BLEED_TOP;
                 int left=flags&KL_CORE_IMAGE_BLEED_LEFT?c->image_margin:0,right=flags&KL_CORE_IMAGE_BLEED_RIGHT?c->image_margin:0;
                 int top=flags&KL_CORE_IMAGE_BLEED_TOP&&!y?c->image_top:0,limit=c->width+left+right;
+                /* Fit a standalone plate within its paragraph's vertical
+                   padding and margin. Inline seals follow the text line. */
+                int plate_start=0;
+                if(title&&!full&&!left&&!right&&!art->float_side&&p==paragraph_start&&
+                   (art->end==len||newline((unsigned char)s[art->end]))&&
+                   kl_core_vertical_at(base->vertical_rl,base->flow_breaks,base->flow_count,p)){
+                    plate_start=title->left_margin+title->inset;
+                    if(plate_start>limit/2)plate_start=limit/2;
+                    limit-=plate_start;
+                }
                 int bottom=flags&KL_CORE_IMAGE_BLEED_BOTTOM?c->image_bottom:0;
                 int em=c->font_size>0?c->font_size:c->line_height;
                 int before=images[image].spacing&1?images[image].space_before:0;
@@ -745,6 +997,7 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                     continue;
                 }
                 int image_x=full?(limit-w)/2-left:images[image].align==1?-left:images[image].align==2?limit-w-left:(limit-w)/2-left;
+                image_x+=plate_start;
                 kl_core_text_line line={.start=p,.end=images[image].end,.x=image_x,.y=row+leading,
                                    .image=(unsigned)image+1,.width=w,.height=h,.before=leading,.after=after_gap};
                 int at_paragraph_start=p==paragraph_start;
@@ -836,6 +1089,8 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                        fullwidth spaces in the document for source positions. */
                     size_t after=p;
                     while(len-after>=3&&!memcmp(s+after,"\xe3\x80\x80",3))after+=3;
+                    if(after==p&&p==paragraph_start&&base->vertical_rl!=(int)(flow&1)&&
+                       legacy_column_indent(s,len,p))after+=6;
                     /* Let the outer loop encounter leading block resources
                        itself. The text loop cannot place a non-inline image. */
                     if(after-p>=6&&after<len&&s[after]!='\n'&&s[after]!='\r'&&
@@ -888,7 +1143,8 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                 int picture=scan_image<image_count&&next==images[scan_image].start;
                 int picture_width=0,picture_height=0;
                 if(picture&&(picture_count==sizeof(row_pictures)/sizeof(row_pictures[0])||
-                    !allow_inline||!inline_dimensions(c,&images[scan_image],paragraph_width,
+                    (!allow_inline&&!(heading_seal&&kl_core_column_glyph(&images[scan_image])))||
+                    !inline_dimensions(c,&images[scan_image],paragraph_width,
                     base_height,em,&picture_width,&picture_height))){end=next;break;}
                 size_t at = next, after = next; uint32_t current;
                 size_t marker=kl_core_layout_marker_at(markers,marker_count,next);
@@ -950,12 +1206,19 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                         &extra_ascent,&extra_descent,&step_height))goto failed;
                 }else if(line_height>step_height)step_height=line_height;
                 used += width; end = after; next = after; steps++;
+                if(heading_seal&&current==0x3000&&steps>1&&
+                   move_title_clause(s,after,c,title_index,limit-used,paragraph_width,em,
+                                     images,scan_image,image_count))break;
                 if(after==hyphen_end){used+=hyphen_width;break;}
                 size_t peek = after; uint32_t following;
                 if (peek == len || kl_core_utf8_next(s, len, &peek, &following)) {
                     last_legal = after;legal_used=used;legal_steps=steps;legal_ascent=extra_ascent;legal_descent=extra_descent;legal_height=step_height;
-                } else if (picture || newline(following) ||
-                           (breaks?((current!=0xad||no_hyphens)&&epub_break_allowed(breaks[after-1],no_hyphens,marker!=SIZE_MAX)):
+                } else if (newline(following) ||
+                           (breaks && (breaks[after-1]==KL_CORE_EPUB_EDITORIAL_SPLIT ||
+                                       breaks[after-1]==KL_CORE_EPUB_EDITORIAL_PAIR) &&
+                            (last_legal==start || breaks[last_legal-1]==KL_CORE_EPUB_EDITORIAL_SPLIT)) ||
+                           (picture ? breaks[after-1]!=KL_CORE_EPUB_KEEP_GLYPH :
+                           breaks?((current!=0xad||no_hyphens)&&epub_break_allowed(breaks[after-1],no_hyphens,marker!=SIZE_MAX)):
                             (!no_end(current)&&!(word(current)&&word(following))&&
                              prose_break(s,len,after,peek,current,following,markers,marker_count,&prose)))) {
                     last_legal=after;legal_used=used;legal_steps=steps;legal_ascent=extra_ascent;
@@ -1034,7 +1297,8 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                 .baseline_raise=extra_ascent,.float_group=float_group,.hyphen_width=hyphen_width,.left_edge=left_edge+inset};
             if(breaks&&extra&&epub_word_pads(out,&pad_capacity,&line,s,breaks,markers,marker_count,no_hyphens,
                images,row_pictures,picture_count,c->epub_soft_wraps))goto failed;
-            if(picture_count?append_inline_row(out,&lc,&line,base_height,images,row_pictures,picture_count):append_line(out,&lc,line))goto failed;
+            if(picture_count?append_inline_row(out,&lc,&line,base_height,vertical,images,row_pictures,picture_count):
+                             append_line(out,&lc,line))goto failed;
             previous_text=!picture_count&&ends_at_float&&(!title||title->wrap)?out->line_count-1:SIZE_MAX;
             previous_text_end=used;
             row_text_end=0;row_next=0;
@@ -1047,7 +1311,7 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
         page.next = p; page.line_count = out->line_count - page.first_line;
         if(c->skip_blank_lines&&!page.line_count&&p==len&&out->page_count){
             out->pages[out->page_count-1].next=p;
-            break;
+            continue;
         }
         if(c->balance&&p<len&&page.line_count){
             const kl_core_text_line *first=&out->lines[page.first_line],*last=&out->lines[out->line_count-1];
@@ -1059,7 +1323,7 @@ int kl_core_layout_build_content(const char *s,size_t len,const kl_core_layout_c
                 for(size_t k=page.first_line;k<out->line_count;k++)out->lines[k].y+=slack/2;
         }
         if (append_page(out, &pc, page)) goto failed;
-    } while (p < len);
+    } while (p < full_length);
     free(breaks);return 0;
 failed:
     free(breaks);kl_core_layout_free(out);return -1;

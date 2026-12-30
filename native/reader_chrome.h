@@ -49,6 +49,8 @@ typedef struct {
     int simplified;
     kl_offline_state offline;
     kl_page_progress whole_book;
+    kl_page_progress section;
+    int image_only;
 #ifdef KL_DEVICE
     const kl_core_device_status *status;
 #endif
@@ -60,6 +62,7 @@ int kl_reader_menu_top(const kl_core_reader *reader);
 int kl_reader_menu_header_bottom(const kl_core_reader *reader);
 void kl_reader_toggle_progress(void);
 int kl_reader_whole_progress(void);
+kl_page_progress kl_reader_section_pages(size_t before, size_t page, size_t total, size_t skip);
 void kl_reader_progress_text(char text[128], size_t chapter, size_t chapters,
                              kl_page_progress pages, kl_page_progress whole_book, int supplemental);
 int kl_reader_link_back_hit(int width, int height, int x, int y);

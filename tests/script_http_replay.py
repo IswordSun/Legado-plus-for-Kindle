@@ -28,6 +28,12 @@ class HttpPages(ReplayHandler):
 
     def do_GET(self):
         self.server.methods.append('GET ' + self.path)
+        if self.path == '/json/delayed':
+            sleep(1.35)
+            try:
+                return self.reply(200, '段落')
+            except (BrokenPipeError, ConnectionResetError):
+                return  # the reader has enforced the deadline
         if self.path == '/json/probe':
             self.close_connection = True
             return
@@ -144,6 +150,11 @@ def verify(command, server, origin):
     spec['ruleContent']['content'] = r"""@js:(function(){
         try {
             const mode = JSON.parse(result).mode;
+            if (mode === 'long-chain') {
+                let content = '';
+                for (let i = 0; i < 6; i++) content += java.ajax(source.key+'/delayed');
+                return content;
+            }
             if (mode === 'timeout') {
                 java.connect(source.key+'/slow',null,40);
                 return '超时后的备用文本';
@@ -187,6 +198,16 @@ def verify(command, server, origin):
         assert failed.get('errorCode') == code, (mode, failed)
         assert run('content', cached_read=True, **fields) == expected
     assert 'GET /json/browser' not in server.methods
+    # Six short transfers would take more than eight seconds. Successful
+    # responses can credit at most three seconds per chain, never per call.
+    server.mode = 'long-chain'
+    count = len(server.methods)
+    failed = request(command, 'content', refresh=True, **fields)
+    calls = server.methods[count:].count('GET /json/delayed')
+    assert failed.get('errorCode') in ('SCRIPT_TIMEOUT', 'NETWORK_FAILED'), (failed, calls)
+    assert 3 <= calls < 6, calls
+    assert run('content', cached_read=True, **fields) == expected
+    print('Bounded network wait stopped the slow chain and preserved the cached chapter', calls)
     server.mode = ''
     print('WebView, timeout, interrupted or oversized responses preserved the complete chapter')
     server.limited = True

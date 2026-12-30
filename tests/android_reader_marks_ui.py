@@ -254,11 +254,14 @@ def selection(dav):
     reopen(DRAFT)
     snap("selection-reopened")
     tap("取消")
+    # The editor and IME can still consume a tap during dismissal.
+    visible(FIRST, "Beacon", OTHER, "1 / 2", absent=("编辑笔记", "保存"))
     adb("shell", "input", "tap", "420", "820")
     tap("书签与笔记")
     visible("阅读笔记", "1 条", "笔记 · " + FIRST, "Beacon", DRAFT, absent=(NOTE,))
     snap("selection-single")
     tap("关闭")
+    visible(FIRST, "Beacon", OTHER, "1 / 2", absent=("阅读笔记",))
     adb("shell", "input", "keyevent", "BACK")
     cards(IMPORTED)
     result = phone(dav, "notes", id=key, action="list")["result"]

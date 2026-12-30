@@ -77,7 +77,8 @@ class AggregateSite(Pages):
             return self.reply(self.server.anonymous_status, 'anonymous', denial=self.server.anonymous_status == 200)
         if self.headers.get_all('x-novel-token') != [self.token]:
             return self.reply(401, 'wrong account')
-        if not getattr(self.server, 'phone_stopped', False):
+        if not (getattr(self.server, 'standalone_reader', False)
+                or getattr(self.server, 'phone_stopped', False)):
             return self.reply(409, 'phone still running')
         if url.path == getattr(self.server, 'blocked', None):
             return self.reply(self.server.block_status, 'denied', denial=True)

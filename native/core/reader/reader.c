@@ -74,30 +74,49 @@ static kl_core_font *glyph_face(kl_core_reader *r,kl_core_font *face,const kl_co
 static int italic_padding(const kl_core_reader *r,const kl_core_glyph_style_span *style){
     return style&&(style->flags&KL_CORE_GLYPH_ITALIC)?(int)kl_core_reader_scale_pixels(3,r->style.ppi):0;
 }
-static int styled_advance(kl_core_reader *r,kl_core_font *font,const kl_core_glyph_style_span *style,uint32_t cp,int width){
+/* A Latin word, number or URL in a Chinese column retains its typeface's
+   own advances. Full-width characters still occupy upright CJK cells. */
+static int sideways(uint32_t cp){
+    return (cp>=0x20&&cp<=0x7e)||cp==0xa0||(cp>=0xc0&&cp<=0x24f&&cp!=0xd7&&cp!=0xf7);
+}
+static int styled_advance(kl_core_reader *r,kl_core_font *font,const kl_core_glyph_style_span *style,uint32_t cp,int width,int vertical){
+    if(vertical&&width>0&&!sideways(cp)){
+        int em=(int)kl_core_font_current_size(font);
+        return em+em/12;
+    }
     if(width>0&&style&&style->family==KL_CORE_GLYPH_FAMILY_MONO&&font==r->styled_font&&cp>=32&&cp<127)
         width=kl_core_font_advance(font,'M');
     return width;
-}
-int kl_core_reader_glyph_advance(kl_core_reader *r,kl_core_font *face,size_t byte,uint32_t cp){
-    if(cp==0xad&&r->epub_word_spacing)return 0;
-    const kl_core_glyph_style_span *style=glyph_style_at(r,byte);
-    uint32_t character=cp=='\t'?' ':cp;
-    kl_core_font *font=glyph_face(r,face,style,character);if(!font)return -1;
-    int width=styled_advance(r,font,style,character,kl_core_font_advance(font,character));
-    if(width<=0)return width;
-    return width*(cp=='\t'?4:1)+italic_padding(r,style);
-}
-static int measure_at(void *context,size_t byte,uint32_t cp,unsigned heading){
-    kl_core_reader *r=context;
-    kl_core_font *face=heading?heading_face(r,&r->headings[heading-1]):r->body;
-    return face?kl_core_reader_glyph_advance(r,face,byte,cp):-1;
 }
 static int glyph_baseline_delta(const kl_core_reader *r,kl_core_font *font,const kl_core_glyph_style_span *style){
     if(!style)return 0;
     if(style->flags&KL_CORE_GLYPH_RAISED)return -kl_core_font_ascender(font)/2;
     if(style->flags&KL_CORE_GLYPH_LOWERED)return (int)kl_core_reader_scale_pixels(10,r->style.ppi);
     return 0;
+}
+int kl_core_reader_measure_glyph(kl_core_reader *r,kl_core_font *face,size_t byte,uint32_t cp,kl_core_column_band *band){
+    if(band)*band=(kl_core_column_band){0};
+    if(cp==0xad&&r->epub_word_spacing)return 0;
+    const kl_core_glyph_style_span *style=glyph_style_at(r,byte);
+    uint32_t character=cp=='\t'?' ':cp;
+    kl_core_font *font=glyph_face(r,face,style,character);if(!font)return -1;
+    if(band){
+        int em=(int)kl_core_font_current_size(font);
+        band->width=em+em/12;
+        band->shift=glyph_baseline_delta(r,font,style);
+    }
+    int width=styled_advance(r,font,style,character,kl_core_font_advance(font,character),
+        kl_core_vertical_at(r->vertical_rl,r->flow_breaks,r->flow_count,byte));
+    if(width<=0)return width;
+    return width*(cp=='\t'?4:1)+italic_padding(r,style);
+}
+int kl_core_reader_glyph_advance(kl_core_reader *r,kl_core_font *face,size_t byte,uint32_t cp){
+    return kl_core_reader_measure_glyph(r,face,byte,cp,NULL);
+}
+static int measure_at(void *context,size_t byte,uint32_t cp,unsigned heading){
+    kl_core_reader *r=context;
+    kl_core_font *face=heading?heading_face(r,&r->headings[heading-1]):r->body;
+    return face?kl_core_reader_glyph_advance(r,face,byte,cp):-1;
 }
 static int metrics_at(void *context,size_t byte,uint32_t cp,unsigned heading,int default_step,
                       int *ascent,int *descent,int *step){
@@ -353,9 +372,47 @@ static int layout_chapter_opening(kl_core_reader *r,const kl_core_layout_config 
     return result;
 }
 
+/* Some books end each chapter with an ideographic space in its own paragraph.
+   Absorb only entirely blank trailing sheets. Keep interior gaps and extend
+   the last visible page over all original bytes for bookmarks and resume. */
+static void fold_blank_tail(const kl_core_reader *r,kl_core_layout *layout,
+                            const kl_core_layout_marker *markers,size_t marker_count){
+    while(layout->page_count>1){
+        size_t n=layout->page_count-1;
+        const kl_core_text_page *page=&layout->pages[n];
+        if(kl_core_footnotes_page_lines(layout,n))break;
+        for(size_t i=page->first_line;i<page->first_line+page->line_count;i++)
+            if(layout->lines[i].image)return;
+        for(size_t p=page->start;p<page->next;){
+            uint32_t cp;
+            if(marker_count&&kl_core_layout_marker_at(markers,marker_count,p)!=SIZE_MAX)return;
+            if(kl_core_utf8_next(r->text,page->next,&p,&cp) ||
+               (cp!=' '&&cp!='\t'&&cp!='\r'&&cp!='\n'&&cp!=0xa0&&cp!=0x3000))return;
+        }
+        layout->line_count=page->first_line;
+        layout->page_count=n;
+    }
+}
+
 static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t image_count,
                         const kl_core_layout_marker *markers,size_t marker_count,kl_core_layout *out) {
     kl_core_layout_config c=config(r);size_t count=r->heading_count;
+    /* A single edge-to-edge picture has no footer to compensate for.
+       Its top edge must stay at zero even with unequal reader margins. */
+    unsigned page_flags=KL_CORE_IMAGE_FULL_PAGE|KL_CORE_IMAGE_BLEED_BOTTOM;
+    if(image_count==1&&(images[0].flags&page_flags)==page_flags&&
+       images[0].start==0&&images[0].end==r->length)c.image_top=r->top;
+    c.flow_breaks=r->flow_breaks;c.flow_count=r->flow_count;
+    if(r->vertical_rl&&!r->flow_count){
+        int inline_size=c.height;c.height=c.width;c.width=inline_size;
+        c.image_margin=c.image_top=c.image_bottom=0;
+        c.image_viewport_height=c.height;
+    }
+    if(r->vertical_rl||r->flow_count){
+        c.vertical_styles=r->glyph_styles;
+        c.vertical_style_count=r->glyph_style_count;
+        c.vertical_rl=r->vertical_rl;
+    }
     if(r->opening_title[0]||r->opening_image.pixels){
         opening_layout opening={0};
         int result=layout_chapter_opening(r,&c,&opening);
@@ -377,7 +434,7 @@ static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t im
         }
         if(step<height)step=height;
         int before=heading_gap(h->before,px,c.height/2);
-        if(h->start==0&&!h->paragraph&&!h->reader_typography){
+        if(!r->vertical_rl&&h->start==0&&!h->paragraph&&!h->reader_typography){
             /* At a chapter boundary the publisher's top margin starts at the
                screen origin. It overlaps our reserved header space, rather
                than being added after both the body margin and another gap. */
@@ -409,9 +466,14 @@ static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t im
             int inset=(int)((35u*kl_core_reader_style_ppi(&r->style)+80)/160)*h->list.depth;
             left+=inset<margin_limit-left?inset:margin_limit-left;
         }
+        int inset=h->rule&KL_CORE_HEADING_RULE_LEFT?rule_inset:0;
+        if(h->column_margin&&kl_core_vertical_at(r->vertical_rl,r->flow_breaks,r->flow_count,h->start)){
+            int room=c.width/2-left-indent-inset;
+            if(room>0)inset+=heading_gap(h->column_margin,px,room);
+        }
         titles[i]=(kl_core_layout_heading){h->start,h->end,step,height,
             before,heading_gap(h->after,px,c.height/2),
-            h->rule&KL_CORE_HEADING_RULE_LEFT?rule_inset:0,h->align,heading_advance,&contexts[i],h->paragraph,
+            inset,h->align,heading_advance,&contexts[i],h->paragraph,
             side,indent,wrap,h->no_hyphens,
             left,right,h->preformatted,0};
         if(h->paragraph&&!(h->spacing&2)){
@@ -421,7 +483,7 @@ static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t im
         }
     }
     c.headings=titles;c.heading_count=count;
-    if(r->glyph_style_count){
+    if(r->vertical_rl||r->flow_count||r->glyph_style_count){
         c.measure_at=measure_at;c.metrics_at=metrics_at;c.measure_context=r;
         if(r->epub_word_spacing)c.style_at=layout_style_at;
     }
@@ -436,7 +498,12 @@ static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t im
         }
         if(!rc&&notes){kl_core_layout_free(out);rc=-1;}
     }
-    if(!rc){
+    if(!rc&&(r->vertical_rl||r->flow_count)&&out->page_count){
+        size_t last=out->pages[out->page_count-1].next;
+        fold_blank_tail(r,out,markers,marker_count);
+        out->pages[out->page_count-1].next=last;
+    }
+    if(!rc&&(!r->vertical_rl||r->flow_count)){
         /* Full-page covers and top-bleed art use their original screen-relative
            area. Moving ordinary body text must not resize or recenter them. */
         for(size_t i=0;i<out->page_count;i++){
@@ -445,7 +512,7 @@ static int build_layout(kl_core_reader *r,kl_core_layout_image *images,size_t im
             if(first->image&&(images[first->image-1].flags&(KL_CORE_IMAGE_FULL_PAGE|KL_CORE_IMAGE_BLEED_TOP)))
                 first->y-=r->top-c.image_top;
         }
-        if(r->balance_prose)balance_prose_pages(r,&c,out);
+        if(!r->flow_count&&r->balance_prose)balance_prose_pages(r,&c,out);
     }
     if(!rc)out->opening_inset=c.opening_inset;
     free(titles);free(contexts);return rc;
@@ -669,7 +736,7 @@ int kl_core_reader_set_glyph_styles(kl_core_reader *r,const kl_core_glyph_style_
         for(;i<count;i++){
             const kl_core_glyph_style_span *a=&spans[i],*b=&r->glyph_styles[i];
             if(a->start!=b->start||a->end!=b->end||a->scale!=b->scale||
-               a->flags!=b->flags||a->family!=b->family||a->gray!=b->gray||a->translated!=b->translated||
+               a->flags!=b->flags||a->family!=b->family||a->gray!=b->gray||a->rgb!=b->rgb||a->translated!=b->translated||
                a->line_height!=b->line_height||a->paragraph!=b->paragraph||
                a->code_align!=b->code_align||a->code_crlf!=b->code_crlf)break;
         }
@@ -726,15 +793,24 @@ const uint8_t *kl_core_color_pixels(const uint8_t *pixels,size_t count,int rgb){
 static void image_box(const kl_core_reader *r,const kl_core_text_line *line,const kl_core_layout_image *im,
                       int *x,int *y,int *w,int *h){
     *x=r->margin+line->x;*y=r->top+line->y+line->image_y;*w=line->width;*h=line->height;
+    kl_core_reader_screen_box(r,x,y,w,h);
+    int box_width=*w,box_height=*h;
     if(!im->pixels||(im->flags&(KL_CORE_IMAGE_CROP|KL_CORE_IMAGE_STRETCH)))return;
     int iw=im->source_width>0?im->source_width:im->pixel_width;
     int ih=im->source_height>0?im->source_height:im->pixel_height;
     if(iw<1||ih<1)return;
+    /* Vertical layout already truncated the auto axis to whole pixels.
+       Fitting the other axis again can shorten a narrow glyph by several pixels.
+       The layout's width is the physical height in vertical writing. */
+    if(kl_core_reader_vertical(r) && !(im->flags&KL_CORE_IMAGE_FULL_PAGE)){
+        if(im->sizing.width && !im->sizing.height && (int64_t)iw * *h/ih==*w)return;
+        if(im->sizing.height && !im->sizing.width && (int64_t)ih * *w/iw==*h)return;
+    }
     if((int64_t)iw * *h>(int64_t)ih * *w)*h=(int)((int64_t)ih * *w/iw);
     else *w=(int)((int64_t)iw * *h/ih);
     if(*w<1)*w=1;if(*h<1)*h=1;
-    *x+=im->align==1?0:im->align==2?line->width-*w:(line->width-*w)/2;
-    if(im->flags&KL_CORE_IMAGE_FULL_PAGE)*y+=(line->height-*h)/2;
+    *x+=im->align==1?0:im->align==2?box_width-*w:(box_width-*w)/2;
+    if(im->flags&KL_CORE_IMAGE_FULL_PAGE)*y+=(box_height-*h)/2;
 }
 
 size_t kl_core_reader_picture_at(const kl_core_reader *r,int x,int y,int *width,int *height){
@@ -765,9 +841,36 @@ int kl_core_reader_picture_below(const kl_core_reader *r,int y){
     return 0;
 }
 
+/* Average the ink covered by each output pixel. Point sampling can drop an
+   entire hairline in a seal or a character supplied as a small bitmap.
+   Both grids are bounded by 512 per axis, so 255*sw*sh fits in an int. */
+static void paint_column_glyph(uint8_t *out,int stride,int w,int h,
+                               const uint8_t *src,int sw,int sh,int inverse) {
+    int area=sw*sh;
+    for(int row=0;row<h;row++) {
+        int top=row*sh,bottom=top+sh;
+        for(int col=0;col<w;col++) {
+            int left=col*sw,right=left+sw,sum=0;
+            for(int y=top/h;y*h<bottom;y++) {
+                int high=(y+1)*h,low=y*h;
+                int dy=(high<bottom?high:bottom)-(low>top?low:top);
+                int line=0;
+                for(int x=left/w;x*w<right;x++) {
+                    int end=(x+1)*w,begin=x*w;
+                    int dx=(end<right?end:right)-(begin>left?begin:left);
+                    line+=dx*src[y*sw+x];
+                }
+                sum+=dy*line;
+            }
+            out[(size_t)row*stride+col]=((sum+area/2)/area)^inverse;
+        }
+    }
+}
+
 static int paint_reader_image(kl_core_reader *r,const kl_core_text_line *line,const kl_core_layout_image *im,
                               uint8_t *canvas,int stride) {
     int w=line->width,h=line->height,x=r->margin+line->x,y=r->top+line->y+line->image_y;
+    kl_core_reader_screen_box(r,&x,&y,&w,&h);
     if(x<0||y<0||w<1||h<1||x>r->width-w||y>r->height-h)return -1;
     if(!im->pixels||im->pixel_width<=0||im->pixel_height<=0) {
         if(im->silent_placeholder)return 0;
@@ -794,6 +897,11 @@ static int paint_reader_image(kl_core_reader *r,const kl_core_text_line *line,co
         }
     }else image_box(r,line,im,&x,&y,&w,&h);
     const uint8_t *pixels=kl_core_color_pixels(im->pixels,(size_t)im->pixel_width*im->pixel_height,im->rgb);
+    if(kl_core_reader_vertical(r) && kl_core_column_glyph(im) && (sw!=w||sh!=h) &&
+       sw<=512 && sh<=512 && w<=512 && h<=512) {
+        paint_column_glyph(canvas+(size_t)y*stride+x,stride,w,h,pixels,sw,sh,r->inverse_images?255:0);
+        return 0;
+    }
     for(int row=0;row<h;row++)for(int col=0;col<w;col++)
         canvas[(size_t)(y+row)*stride+x+col]=pixels[(size_t)(sy+(int)((int64_t)row*sh/h))*im->pixel_width+
             sx+(int)((int64_t)col*sw/w)]^(r->inverse_images?255:0);
@@ -1141,6 +1249,120 @@ static int paint_chapter_opening(kl_core_reader *r,uint8_t *canvas,int stride) {
     return result;
 }
 
+/* Only change glyph presentation, never the text used for breaks or anchors. */
+static uint32_t vertical_form(kl_core_font *font,uint32_t cp,int *rotate) {
+    static const uint32_t pairs[][2]={
+        {0xff0c,0xfe10},{0x3001,0xfe11},{0x3002,0xfe12},{0xff01,0xfe15},{0xff1f,0xfe16},
+        {0xff1a,0xfe13},{0xff1b,0xfe14},{0x300c,0xfe41},{0x300d,0xfe42},{0x300e,0xfe43},
+        {0x300f,0xfe44},{0x300a,0xfe3d},{0x300b,0xfe3e},{0x3008,0xfe3f},{0x3009,0xfe40},
+        {0xff08,0xfe35},{0xff09,0xfe36},{0x3010,0xfe3b},{0x3011,0xfe3c},{0x3014,0xfe39},
+        {0x3015,0xfe3a},{0x2026,0xfe19},{0x2014,0xfe31},{'[',0xfe47},{']',0xfe48}
+    };
+    for(size_t i=0;i<sizeof(pairs)/sizeof(*pairs);i++){
+        if(pairs[i][0]!=cp)continue;
+        uint32_t form=pairs[i][1];
+        if(kl_core_font_has_glyph(font,form))return form;
+        /* Brackets, dashes and ellipses turn with the column. Sentence
+           stops stay upright and retain their own placement below. */
+        if(form>=0xfe30||cp==0x2026)*rotate=1;
+        break;
+    }
+    return cp;
+}
+
+/* Keep coloured glosses distinct from black prose without losing fine
+   strokes on a 16-level display. Leave neutral publisher greys alone. */
+static uint8_t column_ink(const kl_core_glyph_style_span *style){
+    if(!style||!(style->flags&KL_CORE_GLYPH_COLOR))return 0;
+    uint32_t rgb=style->rgb;
+    if(((rgb>>16)&255)==(rgb&255)&&((rgb>>8)&255)==(rgb&255))return style->gray;
+    return style->gray<68?68:style->gray>102?102:style->gray;
+}
+
+static int paint_column(kl_core_reader *r,kl_core_text_line *line,kl_core_font *face,uint8_t *canvas,int stride){
+    int center=r->width-r->margin-line->y-line->height/2;
+    int y=r->top+line->x;
+    size_t pos=line->start;
+    unsigned step=0;
+    size_t second_dash=SIZE_MAX;
+    while(pos<line->end){
+        size_t at=pos,marker=kl_core_layout_marker_at(r->markers,r->marker_count,pos);
+        if(marker!=SIZE_MAX){
+            const kl_core_layout_marker *m=&r->markers[marker];
+            pos=m->end;
+            if(!m->label[0])continue;
+            size_t i=0,len=strlen(m->label);
+            while(i<len){
+                uint32_t cp;
+                if(kl_core_utf8_next(m->label,len,&i,&cp))return -1;
+                int w=kl_core_font_advance(face,cp);
+                if(w<=0)return -1;
+                if(cp==0x6ce8){
+                    painter note={canvas,r->width,r->height,stride,r->chrome};
+                    if(paint_note_icon(&note,center-w/2,y+w/2,w))return -1;
+                }else if(kl_core_font_draw(face,cp,canvas,r->width,r->height,stride,center-w/2,y+kl_core_font_ascender(face))<0)return -1;
+                y+=w;
+            }
+        }else{
+            uint32_t cp;
+            if(kl_core_utf8_next(r->text,line->end,&pos,&cp))return -1;
+            if(kl_core_epub_soft_wrap_at(r->epub_soft_wraps,at))continue;
+            int advance=kl_core_reader_glyph_advance(r,face,at,cp);
+            if(advance<0)return -1;
+            if(advance&&cp!='\t'){
+                const kl_core_glyph_style_span *style=glyph_style_at(r,at);
+                kl_core_font *font=glyph_face(r,face,style,cp);
+                if(!font)return -1;
+                uint8_t ink=column_ink(style);
+                int axis=center-glyph_baseline_delta(r,font,style);
+                /* Bridge only the internal gap in a double dash. Keep both
+                   advances, selection positions and the single-dash glyph. */
+                int second=at==second_dash;
+                int first=cp==0x2014&&!second&&line->end-pos>=pos-at&&
+                          !memcmp(r->text+at,r->text+pos,pos-at)&&glyph_style_at(r,pos)==style;
+                int turn=sideways(cp);
+                uint32_t form=(turn||first||second)?cp:vertical_form(font,cp,&turn);
+                if(first||second){
+                    int em=(int)kl_core_font_current_size(font);
+                    int strength=6+(int)kl_core_font_current_weight(font)+(kl_core_font_is_publisher_bold(font)?4:0);
+                    int stroke=(em*strength+50)/100;
+                    int inset=advance<16?1:advance/16;
+                    int pad=first?kl_core_line_pad(&r->layout,line,step):0;
+                    publisher_rule(r,canvas,stride,axis-stroke/2,y+(first?inset:0),stroke,advance-inset+pad,ink);
+                    if(first)second_dash=pos;
+                }else if(turn){
+                    int baseline=axis+kl_core_font_text_height(font)/2-kl_core_font_ascender(font);
+                    int at_y=y;
+                    if(!sideways(cp)){
+                        int width=kl_core_font_advance(font,cp);
+                        if(width<0)return -1;
+                        at_y+=(advance-width)/2;
+                    }
+                    if(kl_core_font_draw_sideways(font,cp,canvas,r->width,r->height,stride,baseline,at_y,ink)<0)return -1;
+                }else{
+                    int width=kl_core_font_advance(font,form);
+                    int baseline=y+(advance-kl_core_font_text_height(font))/2+kl_core_font_ascender(font);
+                    int x=axis-width/2;
+                    if(form==cp&&(cp==0x3002||cp==0x3001||cp==0xff0c)){
+                        x+=advance/2;baseline-=advance/2;
+                    }
+                    if(width<0||kl_core_font_draw_gray(font,form,canvas,r->width,r->height,stride,x,baseline,ink)<0)return -1;
+                }
+                if(style&&(style->flags&KL_CORE_GLYPH_UNDERLINE))
+                    for(int row=0;row<advance;row++)publisher_rule(r,canvas,stride,center+line->height/2-1,y+row,1,1,ink);
+            }
+            y+=advance;
+        }
+        y+=kl_core_line_pad(&r->layout,line,step++);
+    }
+    if(line->hyphen_width){
+        int baseline=center+kl_core_font_text_height(r->body)/2-kl_core_font_ascender(r->body);
+        if(kl_core_font_draw_sideways(r->body,'-',canvas,r->width,r->height,stride,baseline,y,0)<0)return -1;
+    }
+    line->text_right=r->margin+y-r->top+line->hyphen_width;
+    return 0;
+}
+
 int kl_core_reader_render_body(kl_core_reader *r,uint8_t *canvas,int stride) {
     if(!r || !canvas || stride<r->width || r->page>=r->layout.page_count) return -1;
     memset(canvas,255,(size_t)stride*(size_t)r->height);
@@ -1153,6 +1375,10 @@ int kl_core_reader_render_body(kl_core_reader *r,uint8_t *canvas,int stride) {
         kl_core_text_line *line = &r->layout.lines[page->first_line + i];
         if(line->image) { if(paint_image(r,line,canvas,stride))return -1; continue; }
         kl_core_font *face=kl_core_reader_line_font(r,line);if(!face)return -1;
+        if(kl_core_reader_vertical(r)){
+            if(paint_column(r,line,face,canvas,stride))return -1;
+            continue;
+        }
         const kl_core_heading_style *heading=line->heading?&r->headings[line->heading-1]:NULL;
         const kl_core_text_line *next=i+1<page->line_count?&r->layout.lines[page->first_line+i+1]:NULL;
         if(heading&&(heading->rule&KL_CORE_HEADING_RULE_LEFT)){
@@ -1226,7 +1452,7 @@ int kl_core_reader_render_body(kl_core_reader *r,uint8_t *canvas,int stride) {
                     int baseline=y+glyph_baseline_delta(r,glyph,style);
                     uint8_t ink=style&&(style->flags&KL_CORE_GLYPH_COLOR)?style->gray:gray;
                     int original=kl_core_font_advance(glyph,cp);
-                    advance=styled_advance(r,glyph,style,cp,original);
+                    advance=styled_advance(r,glyph,style,cp,original,0);
                     if(advance<0||original<0||kl_core_font_draw_gray(glyph,cp,canvas,r->width,r->height,stride,
                         x+(advance-original)/2,baseline,ink)<0)return -1;
                     if(advance>0)advance+=italic_padding(r,style);
@@ -1271,6 +1497,7 @@ int kl_core_reader_render(kl_core_reader *r, uint8_t *canvas, int stride) {
 }
 size_t kl_core_reader_marker_hit(kl_core_reader *r,int x,int y) {
     if(!r||!r->body||r->page>=r->layout.page_count)return 0;
+    kl_core_reader_layout_point(r,&x,&y);
     const kl_core_text_page *page=&r->layout.pages[r->page];
     for(size_t k=page->first_line;k<page->first_line+page->line_count;k++){
         const kl_core_text_line *line=&r->layout.lines[k];if(line->image||y<r->top+line->y||y>=r->top+line->y+line->height)continue;kl_core_font *face=kl_core_reader_line_font(r,line);if(!face)return 0;
@@ -1296,7 +1523,7 @@ int kl_core_reader_marker_bounds(kl_core_reader *r,size_t wanted,int *x,int *y,i
         while(p<line->end){size_t marker=kl_core_layout_marker_at(r->markers,r->marker_count,p);uint32_t cp;
             if(marker!=SIZE_MAX){if(!r->markers[marker].label[0]){p=r->markers[marker].end;continue;}int width=0;size_t at=0,n=strlen(r->markers[marker].label);
                 while(at<n){if(kl_core_utf8_next(r->markers[marker].label,n,&at,&cp))return -1;int a=kl_core_font_advance(face,cp);if(a<0)return -1;width+=a;}
-                if(marker+1==wanted&&width){*x=left;*y=r->top+line->y;*w=width;*h=kl_core_font_text_height(face);return 0;}
+                if(marker+1==wanted&&width){*x=left;*y=r->top+line->y;*w=width;*h=kl_core_font_text_height(face);kl_core_reader_screen_box(r,x,y,w,h);return 0;}
                 left+=width;p=r->markers[marker].end;
             }else{
                 size_t at=p;if(kl_core_utf8_next(r->text,line->end,&p,&cp))return -1;

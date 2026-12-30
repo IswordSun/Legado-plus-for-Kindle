@@ -144,6 +144,15 @@ int kl_book_retry_stamp(time_t now, time_t retry, char stamp[KL_RETRY_STAMP]);
 int kl_book_login_required(const char *code);
 void kl_book_read_error(const kl_worker *worker, char *code, size_t capacity);
 const char *kl_book_rule_problem(const char *code);
+// SIZE_MAX selects the first row in an unopened file without using its cached offsets.
+size_t kl_book_toc_at(const kl_book *book, size_t chapter, size_t anchor);
+// Physical files [first, limit) and the byte range in the open file.
+typedef struct {
+    size_t first, limit, start, end, entry;
+} kl_chapter_span;
+kl_chapter_span kl_book_span(const kl_book *book, size_t current, size_t selected, size_t anchor, size_t length);
+int kl_book_scan_range(const kl_book *book, size_t first, size_t limit, kl_worker *worker,
+                       const char *program, const char *state);
 size_t kl_book_find_chapter(const kl_book *book, const char *url);
 int kl_book_position_path(char *path, size_t capacity, const char *progress, const char *id, const char *binding);
 int kl_book_read_position(const char *path, const char *source, const char *toc_url, kl_position *position);
@@ -151,6 +160,9 @@ int kl_book_read_position(const char *path, const char *source, const char *toc_
 size_t kl_book_position(const kl_book *book, const char *path, kl_position *position);
 int kl_book_save(const kl_book *book, size_t index, const kl_core_reader *reader, const char *path,
                  const char *finished_chapter, kl_relocation *relocated);
+/* Save a source-text position while a temporary destination is on screen. */
+int kl_book_save_at(const kl_book *book, size_t index, const kl_core_reader *reader, size_t anchor,
+                    const char *path, const char *finished_chapter, kl_relocation *relocated);
 int kl_shelf_columns_load(const char *state);
 int kl_shelf_columns_save(const char *state, int columns);
 int kl_storage_replace_text(const char *path, const char *text);

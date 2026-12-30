@@ -96,6 +96,27 @@ def main():
         assert request(worker, "shelf") == before
         print("File import, failure recovery, batch source deletion and shelf retention passed")
 
+        # The rule editor and WebDAV both read the saved JSON. A source may
+        # use a real array or an older string containing the exact same JSON.
+        row = make_sources("https://reader.example.invalid")[1]
+        ui = [{"name": "Reader", "type": "text"}]
+        scripts = [{"url": "/tools.js"}, "function title(s){return s.trim();}"]
+        file = None
+        for lib, form in ((scripts, ui), (json.dumps(scripts), json.dumps(ui)),
+                          ({"common": "function now(){return 1;}"}, {"version": 2})):
+            row.update(jsLib=lib, loginUi=form)
+            config.write_text(json.dumps(row), encoding="utf-8")
+            first_load = load()
+            assert first_load["ok"], first_load
+            [current] = first_load["result"]["files"]
+            assert not file or current == file
+            file = current
+            [snapshot] = (root / "state").rglob(file)
+            raw = json.loads(snapshot.read_bytes())
+            assert raw["jsLib"] == lib and raw["loginUi"] == form
+            assert load()["result"]["unchanged"] == 1
+        print("Script library and login UI shapes survived file import, replacement and re-import")
+
 
 if __name__ == "__main__":
     main()

@@ -2,6 +2,14 @@
 #define KL_CORE_READER_LAYOUT_H
 #include <stddef.h>
 #include <stdint.h>
+static inline int kl_core_vertical_at(int base,const size_t *cuts,size_t count,size_t at){
+    size_t lo=0,hi=count;
+    while(lo<hi){
+        size_t mid=lo+(hi-lo)/2;
+        if(cuts[mid]<=at)lo=mid+1;else hi=mid;
+    }
+    return base^(int)(lo&1);
+}
 typedef int (*kl_core_measure_fn)(void *context, uint32_t codepoint);
 enum {
     KL_CORE_GLYPH_FAMILY_BODY, KL_CORE_GLYPH_FAMILY_DEFAULT, KL_CORE_GLYPH_FAMILY_SANS, KL_CORE_GLYPH_FAMILY_SERIF,
@@ -16,6 +24,7 @@ typedef struct {
     uint8_t flags,family,gray,translated,paragraph;
     uint8_t code_align; /* KL_CORE_ALIGN_* plus one, for a paragraph starting on CODE */
     uint8_t code_crlf; /* source CRLF normalized to one display newline */
+    uint32_t rgb; /* ARGB for color displays, zero when not specified. */
 } kl_core_glyph_style_span;
 enum { KL_CORE_ALIGN_CENTER, KL_CORE_ALIGN_LEFT, KL_CORE_ALIGN_RIGHT, KL_CORE_ALIGN_JUSTIFY };
 enum { KL_CORE_HEADING_RULE_LEFT=1, KL_CORE_HEADING_RULE_RIGHT=2, KL_CORE_HEADING_CHAPTER_OPENING=4 };
@@ -56,6 +65,7 @@ typedef struct {
     size_t left_rule_end,right_rule_end;
     int right_rule_width;
     int reader_typography; /* Reader-defined chapter and section typography. */
+    int column_margin; /* Vertical paragraph start, px or negative milli-em. */
 } kl_core_heading_style;
 typedef struct {
     size_t start,end; int line_height,text_height,before,after,inset,align;
@@ -98,6 +108,11 @@ typedef struct {
     const kl_core_epub_code_box *epub_codes; size_t epub_code_count;
     const kl_core_glyph_style_span *(*style_at)(void *,size_t);
     int opening_inset; /* Set aside space for a source title outside the body text. */
+    const kl_core_glyph_style_span *vertical_styles;
+    size_t vertical_style_count;
+    int vertical_rl;
+    const size_t *flow_breaks;
+    size_t flow_count;
 } kl_core_layout_config;
 enum { KL_CORE_IMAGE_FIT_WIDTH=1u,KL_CORE_IMAGE_FULL_PAGE=2u,KL_CORE_IMAGE_BLEED_LEFT=4u,
        KL_CORE_IMAGE_BLEED_RIGHT=8u,KL_CORE_IMAGE_BLEED_TOP=16u,
@@ -119,6 +134,11 @@ typedef struct {
     int silent_placeholder;
     int float_side,float_gap; /* 1 left, 2 right; negative gap is milli-em */
 } kl_core_layout_image;
+static inline int kl_core_column_glyph(const kl_core_layout_image *im) {
+    int w=im->sizing.width,h=im->sizing.height;
+    return !im->float_side && !(im->flags&~KL_CORE_IMAGE_BASELINE) &&
+           !(im->sizing.percent&3) && (w<0||h<0) && w>=-1500 && h>=-1500 && w<=0 && h<=0;
+}
 /* Replaces a source span visually without changing document/cloud anchors.
    An empty label hides a linked endnote body from the main reading flow. */
 typedef struct {

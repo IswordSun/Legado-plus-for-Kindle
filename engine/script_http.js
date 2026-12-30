@@ -2,6 +2,8 @@
 (function (java, request, getVariable, page, retry) {
     function fields(pairs, lower) {
         const key = name => lower ? String(name).toLowerCase() : String(name);
+        // Some host transports preserve header casing. Cookie names remain exact.
+        if (lower) pairs = pairs.map(([name, value]) => [key(name), value]);
         const values = name => pairs.filter(([k]) => k === key(name)).map(([, v]) => v);
         const map = Object.create(null);
         for (const [name, value] of pairs) map[name] = value;
