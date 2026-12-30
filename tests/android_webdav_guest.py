@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import secrets
 from threading import Lock, Thread
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from browser_multidomain import guest
 from browser_simulator import check
@@ -32,7 +32,35 @@ OFFSETS = tuple(text.encode().index(fragment.encode()) for text, fragment in zip
 NOTE = '灯塔位置已记下'
 URL = 'local://' + sha256(RAW).hexdigest()
 USER, PASSWORD = 'reader', 'example'
-LIBRARY = '/dav/kindle-legado/legado/library_v1.json'
+V1 = '/dav/kindle-legado/legado/'
+BASE = '/dav/LegadoPlus/'
+LIBRARY = BASE + 'Sync/library.json'
+PROGRESS = BASE + 'Sync/progress.json'
+ANNOTATIONS = BASE + 'Sync/annotations.json'
+GROUPS = BASE + 'Sync/groups.json'
+RULES = BASE + 'Sources/rules.json'
+RESOURCES = BASE + 'Sync/resources.json'
+STATS = BASE + 'Sync/statistics.json'
+FONT_DIR, DICT_DIR = (BASE + folder + '/' for folder in ('Fonts', 'Dictionaries'))
+FONTS = FONT_DIR + 'index.json'
+DICTS = DICT_DIR + 'index.json'
+
+
+def catalog_with_positions(dav):
+    """Rejoin only for assertions that compare whole records across devices."""
+    books = json.loads(dav.files[LIBRARY])["books"]
+    progress = json.loads(dav.files[PROGRESS])["books"]
+    assert progress.keys() <= books.keys()
+    for key, row in books.items():
+        assert "positions" not in row
+        row["positions"] = progress.get(key, {})
+    return books
+
+
+def asset(key, suffix):
+    return (DICT_DIR if suffix == '.kld' else FONT_DIR) + key + suffix
+
+
 ANCESTORS_MISSING = (b'<D:error xmlns:D="DAV:" xmlns:S="urn:nutstore">'
                      b'<S:exception>AncestorsNotFound</S:exception></D:error>')
 
@@ -92,7 +120,7 @@ class Dav(BaseHTTPRequestHandler):
         with self.server.lock:
             self.dispatch(path, body)
 
-    do_PROPFIND = do_MKCOL = do_GET = do_PUT = handle_dav
+    do_PROPFIND = do_MKCOL = do_GET = do_PUT = do_COPY = handle_dav
 
     def dispatch(self, path, body):
         http = self.server
@@ -133,6 +161,24 @@ class Dav(BaseHTTPRequestHandler):
             if self.headers.get('If-None-Match') == etag:
                 return self.reply(304, ETag=etag)
             return self.reply(200, http.files[path], ETag=etag)
+        if self.command == 'COPY':
+            if not getattr(http, 'allow_copy', True):
+                return self.reply(405)
+            target = urlsplit(self.headers.get('Destination', ''))
+            if (target.netloc != self.headers.get('Host') or target.scheme != 'http'
+                    or self.headers.get('Overwrite') != 'F'):
+                return self.reply(400)
+            dest = unquote(target.path)
+            if not dest.startswith(BASE) or '..' in dest.split('/'):
+                return self.reply(400)
+            if path not in http.files:
+                return self.reply(404)
+            if dest in http.files:
+                return self.reply(412)
+            if dest.rsplit('/', 1)[0] + '/' not in http.collections:
+                return self.reply(409)
+            http.files[dest], http.etags[dest] = http.files[path], http.etags[path]
+            return self.reply(201)
         if parent not in http.collections:
             return self.reply(409)
         if path in http.stale:

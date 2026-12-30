@@ -6,7 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use rand::{rngs::OsRng, Rng};
-use serde::Deserialize;
+use files::{Kind, Upload, STORAGE};
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs;
@@ -24,6 +24,8 @@ use tokio::time::{sleep, timeout, Duration};
 
 #[path = "kindle_phone_reading.rs"]
 mod phone_reading;
+#[path = "kindle_upload_files.rs"]
+mod files;
 
 const SESSION_LIMIT: Duration = Duration::from_secs(15 * 60);
 const BODY_IDLE_LIMIT: Duration = Duration::from_secs(30);
@@ -35,8 +37,12 @@ struct Transfer {
     incoming: PathBuf,
     closed: watch::Sender<bool>,
     transferring: Arc<Mutex<()>>,
+    review_sources: bool,
     added: AtomicUsize,
     sources: AtomicUsize,
+    fonts: AtomicUsize,
+    dictionaries: AtomicUsize,
+    wallpapers: AtomicUsize,
 }
 
 struct Firewall(PathBuf);
@@ -80,37 +86,49 @@ fn page() -> impl IntoResponse {
      Html(include_str!("upload.html")))
 }
 
-#[derive(Deserialize)]
-struct Filename {
-    name: String,
+// One upload holds the transfer slot until this local decision. The browser
+// cannot grant permission, change the batch after preview, or reuse a reply.
+async fn review_sources(transfer: &Transfer, name: &str, sources: &Value) -> Result<(), UploadError> {
+    let (count, first) = match sources {
+        Value::Array(items) if !items.is_empty() => (items.len(), &items[0]),
+        Value::Object(_) => (1, sources),
+        _ => return Err((StatusCode::UNPROCESSABLE_ENTITY, "文件中没有书源")),
+    };
+    let title: String = first["bookSourceName"].as_str().unwrap_or_default()
+        .chars().filter(|c| !c.is_control()).take(48).collect();
+    let frame = json!({"reviewSources":count, "name":name, "title":title});
+    let declined = (StatusCode::UNPROCESSABLE_ENTITY, "Kindle 未确认，已保留原有书源");
+    {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{frame}").and_then(|_| out.flush()).map_err(|_| declined)?;
+    }
+    let mut closed = transfer.closed.subscribe();
+    tokio::select! {
+        _ = closed.wait_for(|ended| *ended) => Err((StatusCode::GONE, "传书已结束")),
+        result = reader_verdict(false) => match result {
+            Ok(b'Y') if !*transfer.closed.borrow() => Ok(()),
+            _ => Err(declined),
+        }
+    }
 }
 
-async fn receive(State(transfer): State<Arc<Transfer>>, Query(Filename { name }): Query<Filename>,
+async fn receive(State(transfer): State<Arc<Transfer>>, Query(upload): Query<Upload>,
                  request: Request) -> Result<Json<Value>, UploadError> {
     transfer.authorize(request.headers())?;
     let slot = transfer.transferring.clone().try_lock_owned()
         .map_err(|_| (StatusCode::CONFLICT, "已有文件正在传输"))?;
-    let filename = Path::new(&name);
-    if filename.file_name().and_then(|name| name.to_str()) != Some(name.as_str()) ||
-        name.starts_with('.') || name.len() > 255 ||
-        name.chars().any(|ch| ch.is_control() || ch == '\\') {
-        return Err((StatusCode::BAD_REQUEST, "文件名无效"));
-    }
-    let sources = filename.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    let limit = if sources { Some(super::MAX_SOURCE_IMPORT_BYTES as u64) }
-        else { local_books::file_limit(filename) }
-        .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "支持 TXT、EPUB、FB2、MOBI、AZW3、PDF、CBZ、HTML、DOCX、RTF 和书源 JSON"))?;
     let length = request.headers().get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok()).ok_or((StatusCode::LENGTH_REQUIRED, "缺少文件大小"))?;
     if length == 0 { return Err((StatusCode::BAD_REQUEST, "文件为空")); }
-    if length > limit { return Err((StatusCode::PAYLOAD_TOO_LARGE, "文件超过格式大小限制")); }
-    let storage_error = (StatusCode::INSUFFICIENT_STORAGE, "无法写入文件，请检查 Kindle 剩余空间");
-    let budget = local_books::transfer_budget(&transfer.incoming, filename, 0).map_err(|_| storage_error)?;
-    if length > budget { return Err(storage_error); }
-
-    let temporary = tempfile::NamedTempFile::new_in(&transfer.incoming).map_err(|_| storage_error)?;
-    let (file, temporary) = temporary.into_parts();
-    let mut file = tokio::fs::File::from_std(file);
+    let kind = upload.classify(length)?;
+    let budget = match kind {
+        Kind::Book => local_books::transfer_budget(&transfer.incoming, Path::new(&upload.name), 0),
+        Kind::Dictionary => local_books::transfer_space(&transfer.incoming, 0, 3),
+        _ => local_books::transfer_space(&transfer.incoming, 0, 1),
+    }.map_err(|_| STORAGE)?;
+    if length > budget { return Err(STORAGE); }
+    let (staged, mut outputs) = upload.stage(&transfer.incoming, length)?;
+    let mut index = 0;
     let mut body = request.into_body().into_data_stream();
     let mut closed = transfer.closed.subscribe();
     let disconnected = (StatusCode::BAD_REQUEST, "传输中断，请重试");
@@ -123,12 +141,22 @@ async fn receive(State(transfer): State<Arc<Transfer>>, Query(Filename { name })
         let Some(bytes) = next else { break; };
         let bytes = bytes.map_err(|_| disconnected)?;
         if bytes.len() as u64 > length - written { return Err((StatusCode::PAYLOAD_TOO_LARGE, "文件大小有误")); }
-        file.write_all(&bytes).await.map_err(|_| storage_error)?;
+        let mut chunk = bytes.as_ref();
+        while !chunk.is_empty() {
+            let (file, remaining) = outputs.get_mut(index).ok_or(disconnected)?;
+            let n = (*remaining).min(chunk.len() as u64) as usize;
+            file.write_all(&chunk[..n]).await.map_err(|_| STORAGE)?;
+            *remaining -= n as u64;
+            if *remaining == 0 {
+                file.flush().await.map_err(|_| STORAGE)?;
+                index += 1;
+            }
+            chunk = &chunk[n..];
+        }
         written += bytes.len() as u64;
     }
-    if written != length { return Err(disconnected); }
-    file.flush().await.map_err(|_| storage_error)?;
-    drop(file);
+    if written != length || index != outputs.len() { return Err(disconnected); }
+    drop(outputs);
     if *closed.borrow() {
         return Err((StatusCode::GONE, "传书已结束"));
     }
@@ -136,11 +164,38 @@ async fn receive(State(transfer): State<Arc<Transfer>>, Query(Filename { name })
     // even if the browser drops its connection while waiting for the response.
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        if sources {
+        let temporary = staged.path();
+        let name = upload.name;
+        if *transfer.closed.borrow() { return Err((StatusCode::GONE, "传书已结束")); }
+        match kind {
+            Kind::Font => {
+                files::font(&transfer.state, &name, &temporary)?;
+                transfer.fonts.fetch_add(1, Ordering::Relaxed);
+                return Ok(Json(json!({"fonts": 1})));
+            }
+            Kind::Wallpaper => {
+                files::wallpaper(&transfer.state, &name, &temporary)?;
+                transfer.wallpapers.fetch_add(1, Ordering::Relaxed);
+                return Ok(Json(json!({"wallpapers": 1})));
+            }
+            Kind::Dictionary => {
+                let (count, skipped) = files::dictionary(&transfer.state, &name, &temporary,
+                    || *transfer.closed.borrow())?;
+                transfer.dictionaries.fetch_add(1, Ordering::Relaxed);
+                return Ok(Json(json!({"dictionaries": 1, "entries": count, "skipped": skipped})));
+            }
+            Kind::Book | Kind::Sources => (),
+        }
+        if kind == Kind::Sources {
             // Import from the private temporary file. Never overwrite inbox/sources.json.
-            let payload = fs::read(&temporary).map_err(|_| storage_error)?;
+            let payload = fs::read(&temporary).map_err(|_| STORAGE)?;
             let sources = super::parse_source_import(&payload)
                 .map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "书源 JSON 解析失败"))?;
+            drop(payload);
+            if transfer.review_sources {
+                tokio::runtime::Handle::current().block_on(review_sources(&transfer, &name, &sources))?;
+            }
+            if *transfer.closed.borrow() { return Err((StatusCode::GONE, "传书已结束")); }
             let result = tokio::runtime::Handle::current().block_on(async {
                 let core = super::init_core(&transfer.state).await?;
                 super::import_sources(&core, &transfer.state, sources).await
@@ -155,7 +210,7 @@ async fn receive(State(transfer): State<Arc<Transfer>>, Query(Filename { name })
             Ok(Some(added)) => added,
             Ok(None) => return Err((StatusCode::GONE, "传书已结束")),
             Err(error) if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::StorageFull) => {
-                return Err(storage_error);
+                return Err(STORAGE);
             }
             Err(error) => {
                 eprintln!("Wi-Fi book import failed: {error}");
@@ -178,7 +233,12 @@ async fn finish(State(transfer): State<Arc<Transfer>>, headers: HeaderMap) -> Re
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(super) async fn serve(state: &Path, address: Ipv4Addr, netmask: Option<Ipv4Addr>) -> Result<Value, Box<dyn Error>> {
+pub(super) async fn serve(state: &Path, address: Ipv4Addr, netmask: Option<Ipv4Addr>, interactive: bool)
+    -> Result<Value, Box<dyn Error>>
+{
+    if !interactive && !address.is_loopback() {
+        return Err("a local confirmation channel is required for Wi-Fi transfer".into());
+    }
     if address.is_unspecified() || address.is_broadcast() || address.is_multicast() {
         return Err("expected one local interface address".into());
     }
@@ -199,7 +259,11 @@ pub(super) async fn serve(state: &Path, address: Ipv4Addr, netmask: Option<Ipv4A
     let code = format!("{:08}", OsRng.gen_range(0..100_000_000_u32));
     let (closed, mut stopped) = watch::channel(false);
     let transfer = Arc::new(Transfer {
-        code, state: state.to_owned(), incoming, closed, transferring: Arc::new(Mutex::new(())), added: AtomicUsize::new(0), sources: AtomicUsize::new(0),
+        code, state: state.to_owned(), incoming, closed, transferring: Arc::new(Mutex::new(())),
+        // Headless loopback clients are used for local import regression tests.
+        review_sources: interactive,
+        added: AtomicUsize::new(0), sources: AtomicUsize::new(0), fonts: AtomicUsize::new(0),
+        dictionaries: AtomicUsize::new(0), wallpapers: AtomicUsize::new(0),
     });
     let router = Router::new().route("/", get(|| async { page() })).route("/upload", post(receive))
         .route("/finish", post(finish)).with_state(transfer.clone());
@@ -218,8 +282,11 @@ pub(super) async fn serve(state: &Path, address: Ipv4Addr, netmask: Option<Ipv4A
     let _ = fs::remove_dir(&transfer.incoming);
     result?;
     let mut reply = json!({"added": transfer.added.load(Ordering::Relaxed)});
-    let sources = transfer.sources.load(Ordering::Relaxed);
-    if sources > 0 { reply["sources"] = json!(sources); }
+    for (key, counter) in [("sources", &transfer.sources), ("fonts", &transfer.fonts),
+                           ("dictionaries", &transfer.dictionaries), ("wallpapers", &transfer.wallpapers)] {
+        let count = counter.load(Ordering::Relaxed);
+        if count != 0 { reply[key] = json!(count); }
+    }
     Ok(reply)
 }
 

@@ -4,7 +4,7 @@
 use super::super::dictionaries;
 use super::{
     dav_error, file_body, fs, hex_id, io, json, load, matches_original, receive_stream, save,
-    state_lock, BTreeMap, Connection, Deserialize, Digest, File, HeaderValue, Path, PathBuf, Read,
+    state_lock, BTreeMap, Connection, Deserialize, Digest, File, Path, PathBuf, Read,
     Result, Serialize, Sha256, SyncContent, Value, WebDavClient,
 };
 use std::collections::BTreeSet;
@@ -17,6 +17,7 @@ mod formats;
 pub(super) const FONTS: &str = "reading_fonts_v1";
 pub(super) const DICTIONARIES: &str = "reading_dictionaries_v1";
 const LIMIT: usize = 256;
+pub(in super::super) const FONT_LIMIT: u64 = 64 << 20;
 const MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -33,6 +34,12 @@ impl Kind {
             Self::Dictionary => "dictionaries",
         }
     }
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Font => "Fonts",
+            Self::Dictionary => "Dictionaries",
+        }
+    }
     fn domain(self) -> &'static str {
         match self {
             Self::Font => FONTS,
@@ -47,7 +54,7 @@ impl Kind {
     }
     fn limit(self) -> u64 {
         match self {
-            Self::Font => 64 << 20,
+            Self::Font => FONT_LIMIT,
             Self::Dictionary => (512 << 20) + 16 * 500_000,
         }
     }
@@ -82,21 +89,9 @@ struct Index {
 }
 type Files = BTreeMap<String, (Asset, PathBuf)>;
 
-async fn index(dav: &WebDavClient, kind: Kind) -> Result<(Index, Option<HeaderValue>)> {
-    let Some((value, etag)) = dav
-        .get_versioned_domain(kind.domain(), MAX_BYTES)
-        .await
-        .map_err(|e| dav_error(e, "reading resource list failed"))?
-    else {
-        return Ok((
-            Index {
-                version: 1,
-                items: BTreeMap::new(),
-            },
-            None,
-        ));
-    };
-    let remote: Index = serde_json::from_value(value)?;
+async fn index(dav: &WebDavClient, kind: Kind) -> Result<(Index, super::v2::Version)> {
+    let (old, version) = super::v2::read::<Index>(dav, kind.domain(), MAX_BYTES).await?;
+    let remote = old.unwrap_or_else(|| Index { version: 1, items: BTreeMap::new() });
     if remote.version != 1
         || remote.items.len() > LIMIT
         || remote
@@ -106,7 +101,7 @@ async fn index(dav: &WebDavClient, kind: Kind) -> Result<(Index, Option<HeaderVa
     {
         return Err("invalid reading resource list".into());
     }
-    Ok((remote, Some(etag)))
+    Ok((remote, version))
 }
 
 // User-installed files at the top of the same shared directory as fontcatalog.c.
@@ -324,12 +319,21 @@ async fn publish_one(
     for _ in 0..4 {
         let (mut current, etag) = index(dav, kind).await?;
         check_sizes(&current, files)?;
-        let mut changed = false;
+        let mut changed = etag.legacy;
+        if etag.legacy {
+            for (hash, item) in &current.items {
+                if files.contains_key(hash) { continue; }
+                consent.check(kind)?;
+                let filename = format!("{hash}.{}", item.format);
+                dav.plus_copy_asset(kind.folder(), &filename).await
+                    .map_err(|e| dav_error(e, "reading resource migration failed"))?;
+            }
+        }
         for (hash, (item, path)) in files {
-            if current.items.contains_key(hash) {
+            if current.items.contains_key(hash) && !etag.legacy {
                 continue;
             }
-            if current.items.len() >= LIMIT {
+            if current.items.len() >= LIMIT && !current.items.contains_key(hash) {
                 return Err("reading resource limit".into());
             }
             if sent.insert(hash) {
@@ -340,14 +344,14 @@ async fn publish_one(
                     return Err("resource changed".into());
                 }
                 let created = dav
-                    .put_book_file(&filename, file_body(file, item.bytes), item.bytes)
+                    .plus_upload(kind.folder(), &filename, file_body(file, item.bytes), item.bytes)
                     .await
                     .map_err(|e| dav_error(e, "reading resource upload failed"))?;
                 if !created {
                     // An interrupted writer may have finished the blob but not
                     // its list. Never publish an unverified existing object.
                     let res = dav
-                        .open_book_file(&filename)
+                        .plus_open(kind.folder(), &[&filename])
                         .await?
                         .ok_or("missing resource")?;
                     if !matches_original(res, hash, item.bytes).await? {
@@ -355,7 +359,7 @@ async fn publish_one(
                     }
                 }
             }
-            current.items.insert(hash.clone(), item.clone());
+            current.items.entry(hash.clone()).or_insert_with(|| item.clone());
             changed = true;
         }
         if !changed {
@@ -366,11 +370,7 @@ async fn publish_one(
         if bytes.len() > MAX_BYTES {
             return Err("reading resource list too large".into());
         }
-        if dav
-            .put_versioned_domain(kind.domain(), bytes, etag.as_ref())
-            .await
-            .map_err(|e| dav_error(e, "reading resource list write failed"))?
-        {
+        if super::v2::write(dav, kind.domain(), bytes, &etag).await? {
             return Ok(sent.len());
         }
     }
@@ -407,6 +407,20 @@ pub(super) async fn sync_selected(
         }
     }
     result
+}
+
+// The Wi-Fi importer uses the same font validation and directory policy as
+// WebDAV, but leaves a name collision for the user to resolve explicitly.
+pub(in super::super) fn upload_font_dir(state: &Path, name: &str, path: &Path) -> Result<PathBuf> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if bundled(name) || size > FONT_LIMIT || !font_header(&mut file, size)? {
+        return Err("invalid or reserved font".into());
+    }
+    if local_fonts(state)?.len() >= LIMIT {
+        return Err("too many fonts".into());
+    }
+    fonts(state)
 }
 
 fn install_font(
@@ -486,16 +500,26 @@ pub(in super::super) async fn browse(
         let asset = remote.items.get(hash).ok_or("missing resource")?;
         if !files.contains_key(hash) {
             let filename = format!("{hash}.{}", asset.format);
-            let res = dav
-                .open_book_file(&filename)
-                .await
-                .map_err(|e| dav_error(e, "reading resource download failed"))?
-                .ok_or("missing resource")?;
+            let (res, legacy) = match dav.plus_open(kind.folder(), &[&filename]).await
+                .map_err(|e| dav_error(e, "reading resource download failed"))? {
+                Some(res) => (res, false),
+                None => (dav.open_book_file(&filename).await
+                    .map_err(|e| dav_error(e, "legacy reading resource download failed"))?
+                    .ok_or("missing resource")?, true),
+            };
             let mut file = receive_stream(state, res, None, asset.bytes, |_, _| {}).await?;
             if &file.hash != hash || file.staged.as_file().metadata()?.len() != asset.bytes {
                 return Err("damaged resource".into());
             }
             consent.check(kind)?;
+            if legacy {
+                // If server-side COPY was unavailable the explicit download
+                // is the first time this device has the bytes. Preserve V1.
+                let source = file.staged.reopen()?;
+                dav.plus_upload(kind.folder(), &filename, file_body(source, asset.bytes), asset.bytes)
+                    .await.map_err(|e| dav_error(e, "reading resource migration failed"))?;
+                consent.check(kind)?;
+            }
             let _lease = state_lock(state, "reading-resource-install.lock")?;
             // A second reader could have completed the same request.
             if local(state, kind)?.contains_key(hash) {

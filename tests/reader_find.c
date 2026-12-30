@@ -1328,10 +1328,10 @@ static void notebook(kl_core_font *font, int w, int h, const char *inbox) {
     assert(kl_annotations_tap(&marks, &r, "a", kb.submit.x+1, kb.submit.y+1, 0) == KL_MARKS_DRAW);
     assert(!kl_annotations_draw(&marks, &r, &screen, &book));
     assert(!marks.list_page && marks.totals[0] == 1 && marks.totals[3] == 1);
-    int export_x = w-kl_core_ui_unit(s, 292), export_y = kl_core_ui_unit(s, 36);
+    int export_x = w-kl_core_ui_unit(s, 123), export_y = kl_core_ui_unit(s, 36);
     assert(kl_annotations_tap(&marks, &r, "a", export_x, export_y, 0) == KL_MARKS_DRAW);
     assert(marks.choosing_format && !kl_annotations_draw(&marks, &r, &screen, &book));
-    assert(kl_annotations_tap(&marks, &r, "a", w-kl_core_ui_unit(s, 490), export_y, 0) == KL_MARKS_EXPORT_MD);
+    assert(kl_annotations_tap(&marks, &r, "a", w-kl_core_ui_unit(s, 333), export_y, 0) == KL_MARKS_EXPORT_MD);
     assert(!marks.choosing_format && marks.filter == KL_MARK_NOTE);
     if (inbox) assert(!kl_annotations_export(&marks, &book, inbox, 0));
     assert(kl_annotations_tap(&marks, &r, "a", w/2, row_y, 0) == KL_MARKS_DRAW);
@@ -1453,7 +1453,7 @@ static void recover_notebook(kl_core_font *font, int w, int h, const char *posit
     assert(!kl_annotations_draw(&marks, &reader, &screen, &book));
     if (commit) assert(!kl_annotations_export(&marks, &book, position, 1));
     int unit = w < h ? w : h;
-    int y = kl_core_ui_unit(unit, 38), rx = w - kl_core_ui_unit(unit, 493);
+    int y = kl_core_ui_unit(unit, 38), rx = w - kl_core_ui_unit(unit, 294);
     assert(kl_annotations_tap(&marks, &reader, "a", w/2, kl_core_ui_unit(unit, 352), 0) == KL_MARKS_DRAW);
     assert(marks.view == KL_MARKS_ITEM && !kl_annotations_draw(&marks, &reader, &screen, &book));
     assert(kl_annotations_tap(&marks, &reader, "a", w*4/5, h-y, 0) == KL_MARKS_IDLE);

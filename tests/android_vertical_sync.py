@@ -17,7 +17,7 @@ from pathlib import Path
 from android_companion_replay import PACKAGE, adb, reader_reverse
 from android_formats_replay import check_kindle, check_phone
 from android_groups_replay import initialize, phone
-from android_webdav_guest import Kindle, LIBRARY, device, server
+from android_webdav_guest import Kindle, PROGRESS, device, server
 from source_illustrations_replay import document_id
 from webdav_replay import binding_id
 
@@ -28,8 +28,8 @@ def cloud_anchor(dav, key, point, body, timeout=25):
     identity = binding_id(dict(source='local-book', bookUrl=key))
     deadline = time.monotonic() + timeout
     while True:
-        books = json.loads(dav.files[LIBRARY])['books']
-        positions = list(books[identity]['positions'].values())
+        books = json.loads(dav.files[PROGRESS])['books']
+        positions = list(books[identity].values())
         if len(positions) == 1:
             anchor = positions[0]
             if anchor['chapter'] == f'{key}/{chapter}' and anchor['offset'] == offset:

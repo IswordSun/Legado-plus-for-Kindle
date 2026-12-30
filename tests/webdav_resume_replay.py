@@ -122,13 +122,13 @@ def exercise(root, worker, http, requests):
     assert not resume(b, first)["position"] and b.position(first)["offset"] == 132
     b.save_position(first, 114, "新位置")
     data = deepcopy(http.data)
-    http.data["books"][first["bindingId"]]["positions"] = {"bad": {}}
+    http.data["books"][first["bindingId"]] = {"bad": {}}
+    assert resume(b, first)["status"] == "partial" and b.position(first)["offset"] == 114
+    http.data = deepcopy(data)
+    # A large shared domain belongs to background sync, even on a fast LAN.
+    http.data["books"][other["bindingId"]] = {"oversized": "x" * (1024 * 1024)}
     assert resume(b, first)["status"] == "partial" and b.position(first)["offset"] == 114
     http.data = data
-    # A large shared domain belongs to background sync, even on a fast LAN.
-    http.data["books"][other["bindingId"]]["name"] = "x" * (1024 * 1024)
-    assert resume(b, first)["status"] == "partial" and b.position(first)["offset"] == 114
-    http.data["books"][other["bindingId"]]["name"] = other["name"]
     # A damaged save can be recovered separately. Do not treat it as a new book.
     saved = b.bookmark(first).read_bytes()
     b.bookmark(first).write_bytes(b"{")

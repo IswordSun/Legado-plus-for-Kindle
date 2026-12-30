@@ -1,6 +1,6 @@
 #include "wifi_picker.h"
 #include "ui/clipboard.h"
-#include "display.h"
+#include "menu_controls.h"
 #include <stdio.h>
 
 
@@ -16,7 +16,7 @@ static picker_geometry layout(int w, int h, int bar) {
     int y=bar+header+kl_core_ui_unit(w,22), info=kl_core_ui_unit(w,84);
     int top=y+row+info;
     picker_geometry g={
-        .back={m,bar,side,header},.title={side+m,bar,w-2*(side+m),header},.refresh={w-m-side,bar,side,header},
+        .back=kl_menu_back_box(w,bar,header),.title={side+m,bar,w-2*(side+m),header},.refresh={w-m-side,bar,side,header},
         .power={m,y,w-2*m,row},.info={m,y+row,w-2*m,info},
         .prev={m,h-header,w/3-m,header},.page={w/3,h-header,w/3,header},
         .next={2*w/3,h-header,w/3-m,header},.top=top,.row=row,.inset=m,
@@ -77,18 +77,15 @@ static int password_value(painter *screen, box field, const kl_wifi_picker *p) {
 }
 
 static int visibility_option(kl_wifi_picker *p, painter *screen, box row) {
-    int w=screen->w, size=kl_core_ui_unit(w,38), gap=kl_core_ui_unit(w,20);
-    int x=row.x+gap, y=row.y+(row.h-size)/2;
-    box check={x,y,size,size};
-    p->visibility_toggle=(box){row.x,row.y,kl_core_ui_unit(w,232),row.h};
-    if (p->show_password) {
-        rounded(screen,check,kl_core_ui_unit(w,7),0);
-        int pen=kl_core_ui_unit(w,5);
-        stroke(screen,x+size/5,y+size/2,x+size*2/5,y+size*7/10,255,pen);
-        stroke(screen,x+size*2/5,y+size*7/10,x+size*4/5,y+size*3/10,255,pen);
-    } else outline(screen,check,kl_core_ui_unit(w,7),0);
-    return text(screen,(box){x+size+kl_core_ui_unit(w,14),row.y,kl_core_ui_unit(w,152),row.h},
-                "显示密码",31,0,0);
+    int w=screen->w, pad=kl_core_ui_unit(w,20);
+    p->visibility_toggle=(box){row.x,row.y,kl_core_ui_unit(w,316),row.h};
+    row=p->visibility_toggle;
+    row.x+=pad;
+    row.w-=2*pad;
+    box track=kl_switch_box(row,w);
+    kl_draw_switch(screen,track,p->show_password);
+    row.w-=track.w+pad;
+    return text(screen,row,"显示密码",31,0,0);
 }
 
 static int draw_password(kl_wifi_picker *p, painter *screen, picker_geometry g) {
@@ -133,8 +130,7 @@ int kl_picker_draw(kl_wifi_picker *p, painter *screen, int bar, const char *ssid
     int w=screen->w, h=p->height=screen->h;
     picker_geometry g=layout(w,h,bar);
     fill(screen,(box){0,bar,w,h-bar},255);
-    if (text(screen,g.back,"‹ 返回",34,0,0) ||
-        text(screen,g.title,p->editing?"加入网络":"Wi-Fi",42,1,0)) return -1;
+    if (kl_menu_heading(screen,w,g.back,p->editing?"加入网络":"Wi-Fi",KL_MENU_BACK)) return -1;
     fill(screen,(box){0,bar+g.title.h-1,w,1},185);
     if (p->editing) return draw_password(p,screen,g);
     if (on && !busy && text(screen,g.refresh,"刷新",34,1,0)) return -1;

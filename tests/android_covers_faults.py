@@ -1,5 +1,4 @@
 """Cover recovery and account isolation on the disposable, loopback-only Android AVD."""
-from base64 import b64encode
 from contextlib import ExitStack
 from hashlib import sha256
 from io import BytesIO
@@ -24,11 +23,11 @@ def connect(dav, library=True):
 
 def cover_calls(dav):
     return [(m, p, s) for m, p, s in dav.calls
-            if p in (EDITS, COVERS) or p.startswith(THUMBNAILS)]
+            if p in (EDITS, COVERS) or (p.startswith(THUMBNAILS) and p.endswith(".png"))]
 
 
 def blob(state):
-    return THUMBNAILS + state["hash"] + ".json"
+    return THUMBNAILS + state["hash"] + ".png"
 
 
 class Slow(Faults):
@@ -66,7 +65,7 @@ def run(a, b):
     thumbnail(a, offline["hash"])
     connect(b)
     first.verify_android(b)
-    assert EDITS not in b.files and not any(p.startswith(THUMBNAILS) for _, p, _ in b.calls)
+    assert EDITS not in b.files and not any((p.startswith(THUMBNAILS) and p.endswith(".png")) for _, p, _ in b.calls)
     connect(a)
     first.verify_android(a, offline["hash"], 1)
     print("PASS lost image PUT acknowledged by read-back, two servers stay isolated")
@@ -148,8 +147,8 @@ def run(a, b):
     first.verify_android(a, latest["hash"], 6)
     start = len(a.calls)
     phone(a, "sync")
-    assert not any(m == "PUT" or p.startswith(THUMBNAILS)
-                   for m, p, s in a.calls[start:] if p in (COVERS, EDITS) or p.startswith(THUMBNAILS))
+    assert not any(m == "PUT" or (p.startswith(THUMBNAILS) and p.endswith(".png"))
+                   for m, p, s in a.calls[start:] if p in (COVERS, EDITS) or (p.startswith(THUMBNAILS) and p.endswith(".png")))
     print("PASS older server snapshot repaired, unchanged shelf does not transfer thumbnails")
     correct = a.files[EDITS]
     broken = json.dumps({BOOK: dict(revision=7, value=False)}).encode()
@@ -185,7 +184,7 @@ def batches(dav):
         digest = f"{i:064x}"
         url = "local://" + digest
         binding = dict(source="local-book", bookUrl=url, tocUrl=url)
-        doc["books"][binding_id(binding)] = dict(binding=binding, name=f"测试 {i}", author="", positions={})
+        doc["books"][binding_id(binding)] = dict(binding=binding, name=f"测试 {i}", author="")
         previews[digest] = f"{i + 256:064x}"
     with dav.lock:
         replace(dav, LIBRARY, json.dumps(doc).encode())
@@ -194,12 +193,12 @@ def batches(dav):
     for step in range(3):
         start = len(dav.calls)
         assert "封面待重试" in phone(dav, "sync")["status"]
-        paths = {p for m, p, status in dav.calls[start:] if m == "GET" and p.startswith(THUMBNAILS)}
+        paths = {p for m, p, status in dav.calls[start:] if m == "GET" and (p.startswith(THUMBNAILS) and p.endswith(".png"))}
         assert 0 < len(paths) <= 16
         seen.update(paths)
         if step < 2:
             restart()
-    assert seen == {THUMBNAILS + digest + ".json" for digest in previews.values()}, len(seen)
+    assert seen == {THUMBNAILS + digest + ".png" for digest in previews.values()}, len(seen)
     print("PASS all 35 missing objects attempted across three bounded batches and two restarts")
 
     with dav.lock:
@@ -208,14 +207,14 @@ def batches(dav):
             Image.new("L", (36, 54), shade).save(raw, "PNG")
             data = raw.getvalue()
             previews[key] = sha256(data).hexdigest()
-            replace(dav, THUMBNAILS + previews[key] + ".json",
-                    json.dumps(b64encode(data).decode()).encode())
+            replace(dav, THUMBNAILS + previews[key] + ".png",
+                    data)
         replace(dav, COVERS, json.dumps(previews).encode())
     for count in (16, 16, 3, 0):
         start = len(dav.calls)
         status = phone(dav, "sync")["status"]
         assert ("剩余封面" in status) == (count == 16) and "待重试" not in status, status
-        assert sum(m == "GET" and p.startswith(THUMBNAILS) for m, p, s in dav.calls[start:]) == count
+        assert sum(m == "GET" and (p.startswith(THUMBNAILS) and p.endswith(".png")) for m, p, s in dav.calls[start:]) == count
     print("PASS valid previews recovered in 16/16/3 batches with accurate completion status, then zero fetches")
 
 

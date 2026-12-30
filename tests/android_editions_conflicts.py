@@ -142,7 +142,7 @@ def run(dav):
     phone(dav, "open", id=a.mobile)
     phone_state(dav, a, 1, {1: FIRST_NOTE})
     b.check_cloud(dav, 5)
-    assert not dav.leaks and not any("/books/" in path for _, path, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS corrupt and duplicate entries caused no PUT, source fetch or partial selection; valid document restored A")
 
 

@@ -59,7 +59,7 @@ static void words_receipt(library *ui,int valid,const char *json,size_t size) {
     ui->notice=NULL;
     if (browse) {
         w->page=WORD_IMPORT;
-        if (!w->count) ui->notice="请先将词典放入 inbox/dictionaries/";
+        if (!w->count) ui->notice="可用 Wi-Fi 传书上传，或放入 inbox/dictionaries/";
         return;
     }
     (void)kl_core_json_bool(json,size,"result.manual",&w->manual);
@@ -181,13 +181,13 @@ static int words_draw(painter *p,geometry g,library *ui) {
     if (w->page==WORD_HOME) {
         snprintf(summary,sizeof(summary),"自定义 %zu 部",w->count);
         return app_row(p,tool_row(g,0),"生词本","查看与复习  ›",0) ||
-               app_row(p,tool_row(g,1),"查词自动收录",w->manual ? "关" : "开",0) ||
+               settings_toggle(p,tool_row(g,1),"查词自动收录",!w->manual) ||
                app_row(p,tool_row(g,2),"已安装词典",summary,0) ||
                app_row(p,tool_row(g,3),"导入离线词典",NULL,1);
     }
     if (w->page==WORD_ACTIONS)
         return app_row(p,tool_row(g,0),"优先使用",NULL,1) ||
-               app_row(p,tool_row(g,1),w->dicts[w->current].enabled ? "停用" : "启用",NULL,0) ||
+               settings_toggle(p,tool_row(g,1),"启用词典",w->dicts[w->current].enabled) ||
                app_row(p,tool_row(g,2),"移除词典",NULL,0);
     if (w->page==WORD_REPLACE || w->page==WORD_DELETE || w->page==WORD_UNINSTALL) {
         const char *prompt=w->page==WORD_REPLACE ? "替换同名词典" :

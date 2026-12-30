@@ -4,7 +4,6 @@ PW2 imports two same-title EPUBs, then Android imports a third. Each book
 stays cloud-only on the other devices. The only service is a loopback DAV.
 """
 import argparse
-from base64 import b64decode
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,9 +19,12 @@ from android_formats_guest import epub
 from android_sources_faults import restart
 from source_replay import BOOK
 from webdav_edits_replay import png, ref
-from webdav_replay import COVERS, THUMBNAILS, binding_id
+from android_webdav_guest import BASE
+from webdav_replay import binding_id
 
-EDITS = COVERS.replace("shelf_covers_v1", "cover_edits_v1")
+THUMBNAILS = BASE + "Covers/"
+COVERS = THUMBNAILS + "index.json"
+EDITS = THUMBNAILS + "changes.json"
 
 
 def sample(shade):
@@ -41,7 +43,7 @@ def sample(shade):
 
 def thumbnail(dav, digest):
     assert re.fullmatch("[0-9a-f]{64}", digest)
-    raw = b64decode(json.loads(dav.files[THUMBNAILS + digest + ".json"]), validate=True)
+    raw = dav.files[THUMBNAILS + digest + ".png"]
     assert sha256(raw).hexdigest() == digest
     assert raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) <= 208 * 1024
     width, height = unpack(">II", raw[16:24])
@@ -195,7 +197,7 @@ def roundtrip(dav, guests):
         first.check(guest, pw2)
         second.check(guest, pw2)
     assert dav.files[COVERS] == originals
-    assert not any("/books/" in path for _, path, _ in dav.calls[start:])
+    assert not any("/books/" in path.lower() for _, path, _ in dav.calls[start:])
     print("PASS PW6 reset restored both originals after Android restart, no original book transfers")
 
 
@@ -251,7 +253,7 @@ def android_original(dav, guests):
         check_original(guest)
     assert json.loads(dav.files[COVERS]) == index
     assert json.loads(dav.files[EDITS]) == {**old_edits, edition.key: reset}
-    assert not any(m == "GET" and "/books/" in path for m, path, _ in dav.calls[start:])
+    assert not any(m == "GET" and "/books/" in path.lower() for m, path, _ in dav.calls[start:])
     print("PASS KV override and PW2 reset restored Android's original preview without any EPUB download")
 
 

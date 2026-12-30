@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 from android_webdav_replay import (
-    ENTRY, LIBRARY, NOTE, OTHER, OTHER_URL, PACKAGE, URL, adb, check_position, device,
+    ENTRY, NOTE, OTHER, OTHER_URL, PACKAGE, URL, adb, check_position, device,
     phone, server, verify_emulator,
 )
 from android_companion_replay import reverse
@@ -16,7 +16,8 @@ from webdav_edits_replay import ref
 from webdav_groups_replay import edit
 from webdav_replay import ONLINE, binding_id
 
-SHELF = LIBRARY.replace("library_v1", "shelf_data_v1")
+from android_webdav_guest import GROUPS as SHELF, RULES
+
 ALT = OTHER.replace("邮船", "小船")
 ALT_URL = "local://" + sha256(ALT.encode()).hexdigest()
 ALL = {URL, OTHER_URL, ALT_URL}
@@ -74,14 +75,14 @@ def roundtrip(guests, dav):
     assert phone(dav, "sync")["cloud"]
     for raw, url in ((OTHER, OTHER_URL), (ALT, ALT_URL)):
         assert phone(dav, "import", id=url, raw=raw)["name"] == "星港样书"
-    before = json.loads(dav.files[SHELF])["sources"]
+    before = json.loads(dav.files[RULES])
     assert list(before) == [source["bookSourceUrl"]]
     dav.stale_once(SHELF)
     start = len(dav.calls)
     first = organize(dav, "create", books=[URL, OTHER_URL], name=" 行旅 📚 ")["movedTo"]
     calls = [(m, s) for m, p, s in dav.calls[start:] if p == SHELF]
     assert calls == [("GET", 200), ("PUT", 412), ("GET", 200), ("PUT", 204)], calls
-    assert json.loads(dav.files[SHELF])["sources"] == before
+    assert json.loads(dav.files[RULES]) == before
     organize(dav, "set_group_pinned", group=first, enabled=True)
     organize(dav, "set_pinned", books=[ALT_URL], enabled=True)
     initial = {first: ("行旅 📚", {URL, OTHER_URL}, True)}
@@ -136,9 +137,9 @@ def roundtrip(guests, dav):
     pw2.sync()
     check_all(guests, dav, {})
     saved = json.loads(dav.files[SHELF])
-    assert saved["sources"] == before
-    assert all(v["value"] is None for v in saved["organization"]["groups"].values())
-    assert set(saved["organization"]["members"][first]) == {
+    assert json.loads(dav.files[RULES]) == before
+    assert all(v["value"] is None for v in saved["groups"].values())
+    assert set(saved["members"][first]) == {
         binding_id({"source":"local-book", "bookUrl":u}) for u in ALL}
     start = len(dav.calls)
     check_all(guests, dav, {})

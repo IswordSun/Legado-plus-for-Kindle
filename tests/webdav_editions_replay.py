@@ -6,10 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from webdav_annotations_replay import annotation, server
-from webdav_replay import Device, ONLINE, PEER, binding_id
+from webdav_replay import BASE, Device, ONLINE, PEER, binding_id
 
-EDITIONS = "/dav/kindle-legado/legado/shelf_editions_v1.json"
-EDITS = "/dav/kindle-legado/legado/shelf_edits_v1.json"
+EDITIONS = BASE+"Sync/editions.json"
+EDITS = BASE+"Sync/changes.json"
 A, B = map(binding_id, (ONLINE, PEER))
 OTHER = dict(PEER, source="another.legado.json", bookUrl="https://example.test/another")
 C = binding_id(OTHER)

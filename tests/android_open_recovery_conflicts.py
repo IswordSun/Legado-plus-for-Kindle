@@ -20,7 +20,7 @@ from android_open_recovery_dav import (
 )
 from android_sources_faults import replace
 from android_sources_replay import initialize, phone, reverse, server
-from android_webdav_replay import ANNOTATIONS, LIBRARY
+from android_webdav_replay import ANNOTATIONS, PROGRESS
 from source_replay import BOOK, CHAPTERS
 
 
@@ -33,16 +33,16 @@ def remote(dav, book, *, conflict):
     anchor = dict(chapter=address, document=document, offset=start, context=context)
     desired = {sha256(encoded(anchor)).hexdigest(): anchor}
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
+        library = json.loads(dav.files[PROGRESS])
         entry = library["books"][book.key]
-        previous, = entry["positions"].values()
+        previous, = entry.values()
         if conflict:
             book.check_anchor(previous, 0)
-            entry["positions"].update(desired)
+            entry.update(desired)
         else:
             assert previous["document"] != document and context not in TEXT
-            entry["positions"] = desired
-        replace(dav, LIBRARY, encoded(library))
+            library["books"][book.key] = desired
+        replace(dav, PROGRESS, encoded(library))
     return desired
 
 
@@ -113,9 +113,9 @@ def pause_and_resume(dav, book):
     peer = dict(chapter=url, document=document, offset=0, context="")
     key = sha256(encoded(peer)).hexdigest()
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
-        library["books"][book.key]["positions"] = {key: peer}
-        replace(dav, LIBRARY, encoded(library))
+        library = json.loads(dav.files[PROGRESS])
+        library["books"][book.key] = {key: peer}
+        replace(dav, PROGRESS, encoded(library))
         start = len(dav.calls)
     # Temporarily cover the app. Don't touch any system setting.
     adb("shell", "am", "start", "-W", "-a", "android.settings.SETTINGS")
@@ -123,7 +123,7 @@ def pause_and_resume(dav, book):
         deadline = time.monotonic() + 12
         while ("GET", ANNOTATIONS, 200) not in dav.calls[start:] and time.monotonic() < deadline:
             time.sleep(.1)
-        assert ("GET", LIBRARY, 200) in dav.calls[start:], dav.calls[start:]
+        assert ("GET", PROGRESS, 200) in dav.calls[start:], dav.calls[start:]
         assert ("GET", ANNOTATIONS, 200) in dav.calls[start:], dav.calls[start:]
     finally:
         adb("shell", "input", "keyevent", "KEYCODE_BACK")
@@ -136,7 +136,7 @@ def pause_and_resume(dav, book):
     cards(BOOK)
     synced = phone(dav, "sync", id=book.mobile)
     assert synced["conflicts"] == 1, synced
-    positions = json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+    positions = json.loads(dav.files[PROGRESS])["books"][book.key]
     assert positions.pop(key, None) == peer, positions
     local_edit, = positions.values()
     assert local_edit["chapter"] == book.url(1) and local_edit["offset"] > book.offset(1), local_edit

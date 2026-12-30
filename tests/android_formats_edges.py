@@ -6,8 +6,8 @@ import json
 import time
 
 from android_webdav_replay import adb, phone, verify_emulator, PACKAGE, ENTRY
-from android_companion_replay import reverse
-from android_webdav_guest import server, LIBRARY
+from android_companion_replay import reader_reverse
+from android_webdav_guest import server, BASE, RESOURCES, V1
 from android_formats_guest import ART, FORMATS, make_book
 from large_epub_replay import make_book as large_epub
 from source_illustrations_replay import document_id
@@ -47,8 +47,7 @@ def reset(http):
 
 def run():
     verify_emulator()
-    root = LIBRARY.rsplit('/', 1)[0] + '/'
-    with server() as dav, reverse(dav.server_port):
+    with server() as dav, reader_reverse(dav.server_port):
         reset(dav)
 
         def add(raw, fmt, success):
@@ -83,19 +82,22 @@ def run():
         # Simulate an older server with no locator, a stale locator, and
         # a damaged shared copy for which a valid fallback must not be used.
         with dav.lock:
+            dav.collections.update(("/dav/kindle-legado/", V1, V1 + "files_v1/"))
+            index = json.loads(dav.files[RESOURCES])
             for fmt, url in ids.items():
                 key = url[8:]
-                locator = root + 'book_file_' + key + '.json'
-                shared = '/dav/legado/books/' + json.loads(dav.files[locator])
-                old = root + 'files_v1/' + key + '.' + fmt
+                shared = BASE + 'Books/' + index['books'][key]
+                old = V1 + 'files_v1/' + key + '.' + fmt
                 dav.files[old] = dav.files[shared]
                 dav.etags[old] = dav.etags[shared]
                 if fmt == 'epub':
-                    del dav.files[locator], dav.etags[locator]
+                    del index['books'][key]
                 elif fmt == 'mobi':
                     del dav.files[shared], dav.etags[shared]
                 else:
                     dav.files[shared] = b'wrong original'
+            dav.files[RESOURCES] = json.dumps(index).encode()
+            dav.etags[RESOURCES] = '"updated-index"'
         reset(dav)
         for fmt, url in ids.items():
             start = len(dav.calls)

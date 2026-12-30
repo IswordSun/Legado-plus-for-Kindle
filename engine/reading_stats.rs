@@ -232,23 +232,20 @@ pub(super) async fn exchange(state: &Path, dav: &WebDavClient) -> Result<Value> 
     let local = local_ledger(state)?;
     let remote = timeout(Duration::from_secs(10), async {
         for _ in 0..4 {
-            let (mut devices, validator) = match dav.get_versioned_domain_as::<Remote>(DOMAIN, MAX_SHARED).await
-                .map_err(|error| sync::dav_error(error, "WebDAV reading statistics read failed"))? {
-                Some((Remote(devices), tag)) => (devices, Some(tag)),
-                None => (BTreeMap::new(), None),
-            };
+            let (old, version) = sync::v2::read::<Remote>(dav, DOMAIN, MAX_SHARED).await?;
+            let mut devices = old.map(|Remote(rows)| rows).unwrap_or_default();
             for (id, ledger) in &devices {
                 if !sync::hex_id(id, 32) { return Err("invalid reading statistics device identifier".into()); }
                 ledger.validate()?;
             }
             if local.total == 0 || devices.get(&device).is_some_and(|saved| saved.total >= local.total) {
-                return Ok(devices);
+                if !version.legacy { return Ok(devices); }
+            } else {
+                devices.insert(device.clone(), local.clone());
             }
-            devices.insert(device.clone(), local.clone());
             let bytes = serde_json::to_vec(&devices)?;
             if bytes.len() > MAX_SHARED { return Err("WebDAV reading statistics exceed size limit".into()); }
-            if dav.put_versioned_domain(DOMAIN, bytes, validator.as_ref()).await
-                .map_err(|error| sync::dav_error(error, "WebDAV reading statistics write failed"))? {
+            if sync::v2::write(dav, DOMAIN, bytes, &version).await? {
                 return Ok(devices);
             }
         }

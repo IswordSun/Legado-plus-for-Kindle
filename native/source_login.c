@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "source_login.h"
+#include "menu_controls.h"
 #include "phone_reading.h"
 #include "ui/text_keyboard.h"
 #include "protocol/json_util.h"
@@ -2166,6 +2167,13 @@ static int range_row(painter *p,const field *item,web_range r) {
 
 static int input_row(painter *p,field *item,int gap) {
     box cell=item->cell;
+    if (is(item,"toggle")) {
+        int scale=p->w<p->h?p->w:p->h;
+        box track=kl_switch_box(cell,scale);
+        kl_draw_switch(p,track,!strcmp(item->value,"true"));
+        cell.w-=track.w+gap;
+        return text(p,cell,kl_source_caption(item->name,"开关"),32,0,0);
+    }
     int left=cell.w*2/5;
     box caption={cell.x,cell.y,is(item,"label")?cell.w:left-gap,cell.h};
     if (text(p,caption,kl_source_caption(item->name,"输入"),32,0,0)) return -1;
@@ -2176,7 +2184,6 @@ static int input_row(painter *p,field *item,int gap) {
     value.w-=2*gap;
     char mask[65];
     const char *display=display_value(item->value,is(item,"password"),mask);
-    if (is(item,"toggle")) display=!strcmp(item->value,"true")?"开":"关";
     return text(p,value,display,31,0,0);
 }
 
@@ -2256,7 +2263,7 @@ static int browser_screen(kl_login *d,painter *p,int pad,int line,int gap) {
     if (host.h<=0) return -1;
     int top=host.h+gap>line ? host.h+gap : line;
     host.y=(top-host.h)/2;
-    if (text(p,d->back,"‹ 返回",32,0,0) || host_lines(d,p,host)<0) return -1;
+    if (kl_menu_heading(p,p->w<p->h?p->w:p->h,d->back,NULL,KL_MENU_BACK) || host_lines(d,p,host)<0) return -1;
     if (assist) {
         box mark={host.x+host.w,gap,d->back.w,line-2*gap};
         rounded(p,mark,gap,235);
@@ -2298,20 +2305,18 @@ static int draw(kl_login *d,painter *p) {
     int pad=kl_core_ui_unit(s,48), line=kl_core_ui_unit(s,96), gap=kl_core_ui_unit(s,16);
     fill(p,(box){0,0,w,h},255);
     int side=kl_core_ui_unit(s,204);
-    d->back=(box){pad,0,side,line};
+    d->back=kl_menu_back_box(s,0,line);
     d->logout=(box){0};
     d->phone_input=d->approve=(box){0};
     if (d->portal.input) {
-        if (text(p,d->back,"‹ 返回",32,0,0) ||
-            text(p,(box){side+pad,0,w-2*(side+pad),line},"手机登录",36,1,0)) return -1;
+        if (kl_menu_heading(p,s,d->back,"手机登录",KL_MENU_BACK)) return -1;
         fill(p,(box){0,line,w,1},195);
         return input_screen(d,p,pad,line,gap);
     }
     if (d->portal.reading) {
         const char *heading=d->portal.reviewing?"同步书目":d->portal.chapter.body?d->portal.chapter.title:
             offers_shelf(d)?"手机同步":"手机伴读";
-        if (text(p,d->back,d->portal.connected?"‹ 断开连接":"‹ 返回",32,0,0) ||
-            text(p,(box){side+pad,0,w-2*(side+pad),line},heading,34,1,0)) return -1;
+        if (kl_menu_heading(p,s,d->back,heading,d->portal.connected?"断开连接":KL_MENU_BACK)) return -1;
         fill(p,(box){0,line,w,1},195);
         return reading_screen(d,p,pad,line,gap);
     }
@@ -2325,8 +2330,7 @@ static int draw(kl_login *d,painter *p) {
                       d->phone ? "手机授权" :
                       d->edit==MAX_FIELDS && d->phone_form==INPUT_SUBMITTED ? kl_source_caption(d->title,"书源验证") :
                       d->edit==MAX_FIELDS ? "书源验证" : "书源登录";
-    if (text(p,d->back,"‹ 返回",32,0,0) ||
-        text(p,(box){side+pad,0,w-2*(side+pad),line},title,36,1,0)) return -1;
+    if (kl_menu_heading(p,s,d->back,title,KL_MENU_BACK)) return -1;
     fill(p,(box){0,line,w,1},195);
     if (d->edit>=0) return editor(d,p,pad,line);
     d->authorize=(box){0};

@@ -11,13 +11,14 @@ from threading import Event, Timer
 import time
 from urllib.parse import urlsplit
 
+from android_webdav_guest import catalog_with_positions
 from android_illustrated_replay import (
     LIGHT, PANEL, TEXT, IllustratedSite, check_dav, configure, read_phone,
 )
 from android_online_replay import Edition, PHONE_NOTE, QUOTES, discover
 from android_sources_faults import restart
 from android_sources_replay import initialize, phone, reverse, server, source, sources
-from android_webdav_replay import ANNOTATIONS, LIBRARY, PACKAGE, adb
+from android_webdav_replay import ANNOTATIONS, PACKAGE, adb
 from source_replay import BOOK, make_sources
 
 
@@ -376,7 +377,7 @@ def run():
         art.check_phone(saved, 1, {1: PHONE_NOTE})
         check_dav(dav, art, 1, {1: PHONE_NOTE})
         assert json.loads(dav.files[ANNOTATIONS])["books"][art.key]["marks"] == marks
-        assert not json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+        assert not catalog_with_positions(dav)[book.key]["positions"]
         assert not phone(dav, "snapshot", id=book.mobile)["marks"]
         print("PASS offline art and footnotes survived, progress and bookmarks unchanged on both editions")
         lifecycle(dav, site, book)

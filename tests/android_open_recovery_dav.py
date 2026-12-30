@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
+from android_webdav_guest import LIBRARY
 from android_downloads_isolation import assert_unpublished
 from android_downloads_replay import cache, local
 from android_groups_ui import PACKAGE, adb, cards, launch, press, tap
@@ -21,7 +22,7 @@ from android_illustrated_ui import displayed, illustration, sunset
 from android_online_replay import HTML, PHONE_NOTE, QUOTES, Sites
 from android_sources_faults import replace
 from android_sources_replay import initialize, phone, reverse, server
-from android_webdav_replay import LIBRARY, OTHER, OTHER_URL
+from android_webdav_replay import PROGRESS, OTHER, OTHER_URL
 from source_replay import BOOK, CHAPTERS, make_sources
 
 OUT = Path(".build/lifecycle-evidence/android-open-recovery-dav")
@@ -71,16 +72,16 @@ def publish(dav, book):
                   context=TEXT.encode()[at:at+96].decode(errors="ignore"))
     positions = {sha256(encoded(anchor)).hexdigest(): anchor}
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
-        library["books"][book.key]["positions"] = positions
-        replace(dav, LIBRARY, encoded(library))
+        library = json.loads(dav.files[PROGRESS])
+        library["books"][book.key] = positions
+        replace(dav, PROGRESS, encoded(library))
     return positions
 
 
 def unchanged(dav, book, positions):
     with dav.lock:
         check_dav(dav, book, 1, NOTES)
-        saved = json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+        saved = json.loads(dav.files[PROGRESS])["books"][book.key]
         assert saved == positions, ("cloud position changed", saved, positions)
 
 
@@ -111,7 +112,7 @@ def failed_open(dav, book, positions):
     press(BOOK)
     screen = displayed(CHAPTERS[1][0], "重试", "查看已存章节", "返回书架")
     assert HTML[0].splitlines()[0] not in screen and "1 / 2" not in screen, screen
-    assert ("GET", LIBRARY, 200) in dav.calls[start:], dav.calls[start:]
+    assert ("GET", PROGRESS, 200) in dav.calls[start:], dav.calls[start:]
     assert dav.visits == [TARGET], dav.visits
     assert_unpublished(book, 1)
     unchanged(dav, book, positions)
@@ -146,9 +147,9 @@ def damaged_catalog(dav, book):
     anchor = dict(chapter=url, document=document, offset=offset, context=context)
     expected = {sha256(encoded(anchor)).hexdigest(): anchor}
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
-        library["books"][book.key]["positions"] = expected
-        replace(dav, LIBRARY, encoded(library))
+        library = json.loads(dav.files[PROGRESS])
+        library["books"][book.key] = expected
+        replace(dav, PROGRESS, encoded(library))
     try:
         local("tee", path, data=b"damaged")
         # A different title should still transfer while this one cannot be indexed.
@@ -156,7 +157,7 @@ def damaged_catalog(dav, book):
         assert "1 本无法定位" in summary["status"], summary["status"]
         assert not dav.visits, dav.visits
         books = json.loads(dav.files[LIBRARY])["books"]
-        assert books[book.key]["positions"] == expected
+        assert json.loads(dav.files[PROGRESS])["books"][book.key] == expected
         assert any(row["binding"]["bookUrl"] == OTHER_URL for row in books.values())
         press(BOOK)
         displayed("本机目录已损坏", "重试")
@@ -167,7 +168,7 @@ def damaged_catalog(dav, book):
         cards(BOOK)
         book.check_phone(phone(dav, "sync", id=book.mobile), 0, NOTES)
         assert local("cat", path) == original
-        assert json.loads(dav.files[LIBRARY])["books"][book.key]["positions"] == expected
+        assert json.loads(dav.files[PROGRESS])["books"][book.key] == expected
         assert dav.visits == ["/html/toc"] and not dav.leaks, dav.visits
     finally:
         if local("cat", path) != original:

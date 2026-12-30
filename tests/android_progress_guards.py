@@ -10,7 +10,7 @@ from android_open_recovery_dav import BOOK, MARKER, prepare
 from android_online_replay import CHAPTERS, HTML
 from android_sources_faults import replace
 from android_sources_replay import initialize, phone, reverse, server
-from android_webdav_replay import LIBRARY
+from android_webdav_replay import PROGRESS
 
 
 def competing(dav, book, *, missing):
@@ -21,18 +21,18 @@ def competing(dav, book, *, missing):
         chapter=path, document=document, offset=book.offset(1), context=MARKER
     )
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
+        library = json.loads(dav.files[PROGRESS])
         entry = library["books"][book.key]
         (current,) = [
-            a for a in entry["positions"].values() if a["chapter"] == book.url(0)
+            a for a in entry.values() if a["chapter"] == book.url(0)
         ]
-        entry["positions"] = {
+        library["books"][book.key] = {
             sha256(encoded(a)).hexdigest(): a for a in (current, anchor)
         }
-        replace(dav, LIBRARY, encoded(library))
+        replace(dav, PROGRESS, encoded(library))
     result = phone(dav, "sync", id=book.mobile)
     assert result["conflicts"] == 1, result
-    return dav.files[LIBRARY]
+    return dav.files[PROGRESS]
 
 
 def guards(dav):
@@ -49,7 +49,7 @@ def guards(dav):
     assert len(enabled) == 1 and CHAPTERS[0][0] in enabled[0], enabled
     snap("missing-chapter")
     tap("取消")
-    assert not dav.visits and dav.files[LIBRARY] == missing
+    assert not dav.visits and dav.files[PROGRESS] == missing
     print("PASS a stale chapter link cannot be selected and no site request was made")
     prior = competing(dav, book, missing=False)
     press(BOOK)
@@ -64,8 +64,8 @@ def guards(dav):
     start = len(dav.calls)
     tap("保留并阅读")
     cards(BOOK)
-    assert dav.files[LIBRARY] == prior and not any(
-        p == LIBRARY for _, p, _ in dav.calls[start:]
+    assert dav.files[PROGRESS] == prior and not any(
+        p == PROGRESS for _, p, _ in dav.calls[start:]
     )
     press(BOOK)
     displayed("本机有新进度")
@@ -76,7 +76,7 @@ def guards(dav):
     cards(BOOK)
     reply = phone(dav, "sync", id=book.mobile)
     assert reply["position"] == edit["position"] and reply["conflicts"] == 1, reply
-    current = json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+    current = json.loads(dav.files[PROGRESS])["books"][book.key]
     assert len(current) == 2 and edit["position"] in current.values()
     assert any(a["chapter"] == book.url(1) for a in current.values())
     assert not dav.visits and not dav.leaks

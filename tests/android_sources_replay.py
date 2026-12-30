@@ -11,7 +11,8 @@ import json
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from android_groups_replay import SHELF, android, initialize, phone
+from android_webdav_guest import GROUPS, RULES as SHELF, BASE
+from android_groups_replay import android, initialize, phone
 from android_companion_replay import reverse
 from android_webdav_guest import Dav, NOTE, device, server
 from source_replay import BOOK, CHAPTERS, KEYWORD, ReplayHandler, make_sources
@@ -19,7 +20,7 @@ from webdav_edits_replay import ref
 from webdav_groups_replay import edit
 from webdav_replay import ONLINE, binding_id
 
-EDITS = SHELF.replace("shelf_data_v1", "source_edits_v1")
+EDITS = BASE + "Sources/changes.json"
 
 
 class Fixture(Dav):
@@ -54,7 +55,9 @@ def edited(dav, rule, **values):
 
 
 def manifest(dav):
-    return json.loads(dav.files[SHELF])
+    empty = dict(groups={}, members={}, pins={})
+    organization = json.loads(dav.files[GROUPS]) if GROUPS in dav.files else empty
+    return dict(organization=organization, sources=json.loads(dav.files[SHELF]))
 
 
 def ledger(dav, url):

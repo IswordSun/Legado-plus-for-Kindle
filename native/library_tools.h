@@ -145,6 +145,7 @@ static int tools_receipt(library *ui, int valid, const char *json, size_t size) 
             kl_core_json_array_view(json,size,"result.subscriptions",read_feed,t)) ui->notice = "设置读取失败";
         else {
             t->hours = (int)hours;
+            if (hours) t->last_hours = (int)hours;
             t->next_poll = 0;
             if (t->page == SUBSCRIPTIONS && !t->count) ui->notice = "暂无订阅，可从导入菜单添加";
         }
@@ -400,7 +401,7 @@ static int draw_tools(painter *p, geometry g, library *ui) {
         switch (t->page) {
         case SOURCE_TOOLS: {
             const char *names[] = {"链接导入", "本地文件", "Wi-Fi 上传", "添加订阅", "订阅管理"};
-            const char *values[] = {"仅导入一次","inbox/sources.json","书籍和书源 JSON","导入并每日更新","立即更新或移除"};
+            const char *values[] = {"仅导入一次","inbox/sources.json","书源、书籍、字体、词典、壁纸","导入并每日更新","立即更新或移除"};
             name = names[i]; value = values[i]; break;
         }
         case SUBSCRIPTIONS:
@@ -412,7 +413,11 @@ static int draw_tools(painter *p, geometry g, library *ui) {
         case SOURCE_FIELDS: name = rule_fields[idx].name; break;
         case SOURCE_REPORT: name = i ? "查看全部结果" : "勾选疑似失效项，逐条复核"; dark = !i && t->failed; break;
         case REFRESH_TIMER:
-            snprintf(buf,sizeof(buf),i ? "每 %d 小时" : "关闭自动更新",refresh_hours[i]);
+            if (!i) {
+                if (settings_toggle(p,tool_row(g,0),"自动更新连载",t->hours>0)) return -1;
+                continue;
+            }
+            snprintf(buf,sizeof(buf),"每 %d 小时",refresh_hours[i]);
             name = buf; dark = refresh_hours[i] == t->hours; break;
         case STORAGE_HOME:
             if (i < 3) {
@@ -527,7 +532,8 @@ static void tap_tools(library *ui, geometry g, int x, int y) {
         ui->notice = ui->source_selected ? "已勾选疑似失效项，核对后再删除" : "检测结果在各书源下方";
         break;
     case REFRESH_TIMER:
-        snprintf(request,sizeof(request),"{\"op\":\"update_settings\",\"hours\":%d}",refresh_hours[i]);
+        snprintf(request,sizeof(request),"{\"op\":\"update_settings\",\"hours\":%d}",
+                 i ? refresh_hours[i] : t->hours ? 0 : t->last_hours ? t->last_hours : 24);
         tool_request(ui,JOB_SETTINGS,"正在保存",request); break;
     case STORAGE_HOME:
         if (i < 3 || (i == 6 && !t->ready)) return;

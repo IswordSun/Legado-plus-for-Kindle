@@ -5,6 +5,7 @@ real account, external server or Kindle guest participates in this replay.
 """
 import json
 
+from android_webdav_guest import BASE
 from android_downloads_replay import cache, enqueue, hold, install, local, path, read, tasks, wait
 from android_illustrated_replay import check_dav
 from android_online_replay import PHONE_NOTE
@@ -12,7 +13,7 @@ from android_sources_faults import replace, restart, scopes
 from android_sources_replay import initialize, phone, reverse, server
 from android_webdav_replay import ANNOTATIONS, LIBRARY
 
-MEMBERSHIP = LIBRARY.replace("library_v1", "shelf_edits_v1")
+MEMBERSHIP = BASE + "Sync/changes.json"
 
 
 def assert_unpublished(book, index):

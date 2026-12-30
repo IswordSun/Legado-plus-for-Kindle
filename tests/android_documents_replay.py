@@ -9,7 +9,7 @@ from pathlib import Path
 from android_companion_replay import PACKAGE, adb, reverse
 from android_formats_replay import check_kindle, check_phone
 from android_groups_replay import initialize
-from android_webdav_guest import Kindle, LIBRARY, NOTE, device, server
+from android_webdav_guest import Kindle, BASE, RESOURCES, NOTE, device, server
 from android_webdav_replay import PHONE_NOTE, phone
 from local_documents_replay import html, docx, rtf
 from local_fb2_replay import fb2, zipped_fb2, PNG
@@ -77,9 +77,8 @@ def run_case(dav, books, origin):
     marks = [(0, ""), (0, NOTE)]
     check_phone(pw2, first, 0, marks)
     check_kindle(pw2, 0, marks)
-    location = LIBRARY.replace("library_v1", "book_file_" + pw2.url[8:])
-    name = json.loads(dav.files[location])
-    assert name.endswith("." + pw2.fmt) and dav.files["/dav/legado/books/" + name] == pw2.raw
+    name = json.loads(dav.files[RESOURCES])["books"][pw2.url[8:]]
+    assert name.endswith("." + pw2.fmt) and dav.files[BASE + "Books/" + name] == pw2.raw
 
     def nav(rows):
         return [(r["name"], r["chapter"], r["depth"], r.get("fragment", "")) for r in rows]

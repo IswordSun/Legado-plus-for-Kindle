@@ -5,11 +5,12 @@ import json
 from threading import Event
 from urllib.parse import urlsplit
 
+from android_webdav_guest import PROGRESS
 from android_downloads_replay import enqueue, wait
 from android_sources_faults import replace, restart
 from android_sources_replay import source
 from android_switch_replay import (
-    AUTHOR, FIRST_NOTE, LIBRARY, SwitchSite, configure, initialize, phone, phone_state,
+    AUTHOR, FIRST_NOTE, SwitchSite, configure, initialize, phone, phone_state,
     reverse, seed, server, shelf, switch,
 )
 from source_switch_replay import CHAPTER_BODY
@@ -38,9 +39,9 @@ def move(dav, edition, chapter):
     encoded = json.dumps(position, ensure_ascii=False, separators=(",", ":")).encode()
     positions = {sha256(encoded).hexdigest(): position}
     with dav.lock:
-        library = json.loads(dav.files[LIBRARY])
-        library["books"][edition.key]["positions"] = positions
-        replace(dav, LIBRARY, json.dumps(library, ensure_ascii=False).encode())
+        library = json.loads(dav.files[PROGRESS])
+        library["books"][edition.key] = positions
+        replace(dav, PROGRESS, json.dumps(library, ensure_ascii=False).encode())
     return positions
 
 
@@ -117,7 +118,7 @@ def test(dav):
     assert switch(dav, a, b)["id"] == b.mobile
     row = phone(dav, "sync", id=b.mobile)
     b.check_anchor(row["position"], 5)
-    assert json.loads(dav.files[LIBRARY])["books"][b.key]["positions"] == positions
+    assert json.loads(dav.files[PROGRESS])["books"][b.key] == positions
     shelf(dav, b, group)
     print("PASS unread peer position required confirmation and survived manual choice, failure and sync")
     phone(dav, "remove", id=b.mobile)

@@ -6,10 +6,13 @@ stay in memory. The app uses its normal Android parsing and upload code.
 from base64 import b64encode
 import json
 
-from android_groups_faults import replace, scopes
+from android_groups_faults import scopes
+from android_sources_faults import replace
 from android_groups_replay import SHELF, android, initialize, organize, phone
 from android_companion_replay import reverse
-from android_webdav_guest import Dav, PASSWORD, USER, server
+from android_webdav_guest import Dav, PASSWORD, USER, server, RULES, V1
+
+LEGACY = V1 + "shelf_data_v1.json"
 from source_replay import make_sources
 
 MIB = 1024 * 1024
@@ -20,7 +23,7 @@ class LargeShelfDav(Dav):
     def do_PUT(self):
         # The shared fixture caps every request at 1 MiB. Keep its auth,
         # locking and conditional writes, extending only this exact resource.
-        if self.path != SHELF:
+        if self.path != RULES:
             return super().do_PUT()
         self.event(self.command)
         expected = "Basic " + b64encode(f"{USER}:{PASSWORD}".encode()).decode()
@@ -36,7 +39,7 @@ class LargeShelfDav(Dav):
         if len(body) != length:
             return self.reply(400)
         with self.server.lock:
-            self.dispatch(SHELF, body)
+            self.dispatch(RULES, body)
 
 
 def rules(size):
@@ -67,62 +70,52 @@ def install(dav, org, size, *, sources_first=False):
         left, right = b'{"sources":', b',"organization":' + data + b'}'
     raw = rules(size - len(left) - len(right))
     with dav.lock:
-        replace(dav, left + raw + right)
-    assert len(dav.files[SHELF]) == size
+        dav.collections.update(("/dav/kindle-legado/", V1))
+        dav.files.pop(SHELF, None)
+        dav.etags.pop(SHELF, None)
+        replace(dav, LEGACY, left + raw + right)
+    assert len(dav.files[LEGACY]) == size
     return raw
-
-
-def refused(dav, detail, groups):
-    old, tag = dav.files[SHELF], dav.etags[SHELF]
-    start = len(dav.calls)
-    status = phone(dav, "sync", expect=False)["status"]
-    assert "分组未同步" in status and detail in status, status
-    # A 413 from the fixture would be a failure: the client must not try a PUT.
-    assert dav.calls[start:] == [("GET", SHELF, 200)], dav.calls[start:]
-    assert (dav.files[SHELF], dav.etags[SHELF]) == (old, tag)
-    android(dav, groups)
 
 
 def run(dav):
     dav.RequestHandlerClass = LargeShelfDav
     scopes(dav)
     local = organize(dav, "create", name="本机")["movedTo"]
-    org = json.loads(dav.files[SHELF])["organization"]
+    org = json.loads(dav.files[SHELF])
     peer = "a" * 32
     org["groups"][peer] = {"revision": 1, "value": "云端"}
 
-    # The two-character names occupy the same number of UTF-8 bytes. This
-    # tests the inclusive boundary on both GET and PUT, even after the rename.
     for size, name in ((5 * MIB, "夜读"), (LIMIT, "行旅")):
         raw = install(dav, org, size, sources_first=size == LIMIT)
+        backup = dav.files[LEGACY]
         start = len(dav.calls)
         organize(dav, "rename", group=local, name=name)
-        assert dav.calls[start:] == [("GET", SHELF, 200), ("PUT", SHELF, 204)], dav.calls[start:]
-        assert raw in dav.files[SHELF] and len(dav.files[SHELF]) == size
-        org = json.loads(dav.files[SHELF])["organization"]
+        assert [p for m,p,s in dav.calls[start:] if m == "PUT"] == [SHELF], dav.calls[start:]
+        assert raw in backup and dav.files[LEGACY] == backup and RULES not in dav.files
+        org = json.loads(dav.files[SHELF])
         assert org["groups"][local]["value"] == name
         assert org["groups"][peer] == {"revision": 1, "value": "云端"}
         android(dav, {local: (name, set(), False), peer: ("云端", set(), False)})
-        print("PASS merged", size, "bytes, source rules and JS preserved byte-for-byte", flush=True)
+        print("PASS groups from", size, "legacy bytes without copying disabled rules", flush=True)
 
     pending = organize(dav, "create", name="待合并", local=True)["movedTo"]
     expected = {local: ("行旅", set(), False), peer: ("云端", set(), False),
                 pending: ("待合并", set(), False)}
-    refused(dav, "16 MiB", expected)
-    install(dav, org, LIMIT + 1)
-    refused(dav, "上限", expected)
-    print("PASS rejected oversized merge and 16 MiB + 1 byte GET without writing", flush=True)
-
-    raw = install(dav, org, LIMIT - 1024)
+    install(dav, org, LIMIT+1)
+    before = dav.files[LEGACY]
+    start = len(dav.calls)
+    assert "上限" in phone(dav, "sync", expect=False)["status"]
+    assert not any(m == "PUT" for m,_,_ in dav.calls[start:]) and dav.files[LEGACY] == before
+    android(dav, expected)
+    install(dav, org, LIMIT)
     start = len(dav.calls)
     phone(dav, "sync")
-    assert raw in dav.files[SHELF] and LIMIT - 1024 < len(dav.files[SHELF]) <= LIMIT
-    assert json.loads(dav.files[SHELF])["organization"]["groups"][pending]["value"] == "待合并"
     phone(dav, "sync")
-    assert dav.calls[start:] == [("GET", SHELF, 200), ("PUT", SHELF, 204),
-                                 ("GET", SHELF, 200)], dav.calls[start:]
+    assert [p for m,p,_ in dav.calls[start:] if m=="PUT"] == [SHELF]
+    assert json.loads(dav.files[SHELF])["groups"][pending]["value"] == "待合并"
     android(dav, expected)
-    print("PASS pending group published once after recovery, no duplicate PUT", flush=True)
+    print("PASS pending group published once after size recovery, no duplicate PUT")
 
 
 if __name__ == "__main__":

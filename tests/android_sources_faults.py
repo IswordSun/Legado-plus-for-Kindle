@@ -11,7 +11,7 @@ from android_sources_replay import (
 )
 from android_companion_replay import ENTRY, PACKAGE, adb, reverse
 from android_groups_replay import android, organize
-from android_webdav_guest import Dav, server
+from android_webdav_guest import GROUPS, V1, Dav, server
 from source_replay import make_sources
 
 
@@ -104,7 +104,7 @@ def offline_delete(dav):
     document = dict(organization=dict(groups={}, members={}, pins={}), sources={url: remote})
     with dav.lock:
         dav.collections.update(("/dav/kindle-legado/", "/dav/kindle-legado/legado/"))
-        replace(dav, SHELF, json.dumps(document).encode())
+        replace(dav, SHELF, json.dumps(document["sources"]).encode())
     scopes(dav)
     expected = {url: remote, api["bookSourceUrl"]: api}
     check_rules(sources(dav), expected)
@@ -136,7 +136,7 @@ def ledger_races(dav, before_read=False):
             else:
                 document["sources"][url] = restored
             replace(http, EDITS, json.dumps({key: change}).encode())
-            replace(http, SHELF, json.dumps(document).encode())
+            replace(http, SHELF, json.dumps(document["sources"]).encode())
 
         dav.race = peer_update
         start = len(dav.calls)
@@ -167,7 +167,9 @@ def switches(dav):
     source(dav, "import", rules=[html, api])
     source(dav, "assign", urls=urls, group="本机测试")
     assert all(rule["bookSourceGroup"] == "本机测试" for rule in manifest(dav)["sources"].values())
-    assert all(m == "MKCOL" or p in (SHELF, EDITS) for m, p, _ in dav.calls), dav.calls
+    assert all(m == "MKCOL" or p in (SHELF, EDITS) or (m == "GET" and
+               p in (V1+"shelf_data_v1.json", V1+"source_edits_v1.json"))
+               for m, p, _ in dav.calls), dav.calls
 
     # Groups and rules share a file. With source sync disabled the remote map
     # stays untouched, and source edits (including tombstones) remain local.
@@ -244,7 +246,10 @@ def interruptions(dav):
     remote = manifest(dav)
     remote["sources"][api["bookSourceUrl"]] = api
     remote["organization"]["groups"]["a"*32] = {"revision": 1, "value": "云端分组"}
-    dav.race = json.dumps(remote).encode()
+    def other_device(http):
+        replace(http, GROUPS, json.dumps(remote["organization"]).encode())
+        replace(http, SHELF, json.dumps(remote["sources"]).encode())
+    dav.race = other_device
     start = len(dav.calls)
     source(dav, "rename", url=url, name="手机改名", group="文学")
     assert ("PUT", SHELF, 412) in dav.calls[start:]
@@ -303,7 +308,7 @@ def interruptions(dav):
     ]
     for change in ({"bookSourceUrl": "https://other.test"}, {"bookSourceName": "  "}):
         document = json.loads(valid[SHELF])
-        document["sources"][url].update(change)
+        document[url].update(change)
         bad.append((SHELF, document))
     for path, corrupt in bad:
         with dav.lock:

@@ -7,12 +7,13 @@ from hashlib import sha256
 import json
 from pathlib import PurePosixPath
 
+from android_webdav_guest import catalog_with_positions
 from android_downloads_replay import cache, install, local, path, read, tasks, wait
 from android_illustrated_replay import LIGHT, PANEL, check_dav, read_phone
 from android_online_replay import PHONE_NOTE
 from android_sources_faults import restart, scopes
 from android_sources_replay import initialize, phone, reverse, server, source
-from android_webdav_replay import ANNOTATIONS, LIBRARY
+from android_webdav_replay import ANNOTATIONS
 from source_chapter_art_replay import ART, make_art
 
 
@@ -271,7 +272,7 @@ def run():
         art.check_phone(saved, 1, {1: PHONE_NOTE})
         check_dav(dav, art, 1, {1: PHONE_NOTE})
         assert json.loads(dav.files[ANNOTATIONS])["books"][art.key]["marks"] == marks
-        assert not json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+        assert not catalog_with_positions(dav)[book.key]["positions"]
         assert not phone(dav, "snapshot", id=book.mobile)["marks"]
         assert not dav.leaks and not site.leaks
         print("PASS local checks and repairs left DAV progress, bookmark and annotation records unchanged")

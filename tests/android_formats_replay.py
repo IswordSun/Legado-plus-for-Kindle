@@ -102,7 +102,7 @@ def roundtrip(dav, books, origin):
         before = len(dav.calls)
         shelf = mobile('sync')
         assert shelf['name'] == pw2.name and shelf['cloud'], shelf
-        assert not any(m == 'GET' and '/books/' in p for m, p, _ in dav.calls[before:])
+        assert not any(m == 'GET' and '/books/' in p.lower() for m, p, _ in dav.calls[before:])
         first = mobile('open')
         assert first['temporary'] and not first['cloud'], first
     assert pw2.raw in dav.files.values()

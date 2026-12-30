@@ -1,5 +1,5 @@
 #include "reader_find.h"
-#include "display.h"
+#include "menu_controls.h"
 #include "epub.h"
 #include "protocol/json_util.h"
 #include "reader_match.h"
@@ -9,7 +9,7 @@
 #include <string.h>
 
 typedef struct {
-    kl_core_ui_box title, close, toc, text, whole, field, clear, info, list, previous, page, next;
+    kl_core_ui_box close, toc, text, whole, field, clear, info, list, previous, page, next;
     int scale, row;
     size_t rows;
 } find_layout;
@@ -27,7 +27,7 @@ static find_layout arrange(int w, int h, int both) {
     int row = (footer - gap - top) / rows;
     return (find_layout){
         .scale = s, .rows = (size_t)rows, .row = row,
-        .title = {pad, gap, inside - button, bar}, .close = {w - pad - button, gap, button, bar},
+        .close = kl_menu_back_box(s, 0, tabs),
         .toc = {pad, tabs, third, both ? bar : 0}, .text = {pad + third + gap, tabs, third, both ? bar : 0},
         .whole = {w - pad - third, tabs, third, both ? bar : 0},
         .field = {pad, field, inside - button - gap, bar}, .clear = {w - pad - button, field, button, bar},
@@ -497,10 +497,10 @@ static int draw_results(kl_find *f, painter *p, const find_layout *g,
 int kl_find_draw(kl_find *f, painter *p, const kl_book *book, const kl_core_reader *reader) {
     find_layout g = arrange(p->w, p->h, book && reader);
     fill(p, (kl_core_ui_box){0, 0, p->w, p->h}, 255);
-    if (kl_core_font_size(p->font, kl_core_ui_text_size(g.scale, 42)) ||
-        label(p, g.title, book && reader ? "书内查找" : book ? "查找目录" : "查找本章", 0, 20) ||
+    if (kl_menu_heading(p, g.scale, g.close, book && reader ? "书内查找" : book ? "查找目录" : "查找本章",
+                        f->scan.current ? KL_MENU_BACK : "取消") ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g.scale, 31)) ||
-        button(p, g.close, f->scan.current ? "返回" : "取消", 0) || button(p, g.clear, "清空", 0)) return -1;
+        button(p, g.clear, "清空", 0)) return -1;
     if (g.toc.h && (button(p, g.toc, "目录", !f->text) || button(p, g.text, "本章正文", f->text == KL_FIND_CHAPTER) ||
                      button(p, g.whole, "全书正文", f->text == KL_FIND_BOOK))) return -1;
     outline(p, g.field, g.field.h / 4, f->keyboard ? 36 : 150);

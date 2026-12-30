@@ -34,7 +34,7 @@ typedef struct {
 } setting;
 
 typedef struct {
-    kl_core_ui_box panel, title, close, themes, card, rows, status;
+    kl_core_ui_box panel, close, themes, card, rows, status;
     int height;
 } settings_layout;
 
@@ -72,12 +72,11 @@ static settings_layout arrange(const kl_settings_menu *menu, const kl_core_reade
     int available = h - header - note - kl_core_ui_unit(w, 100);
     if (rows * row > available) row = available / rows;
     int y = h - header - rows*row - note;
-    int back_width = kl_core_ui_unit(w, 156);
+    int theme_width = kl_core_ui_unit(w, 200);
     return (settings_layout){
         .panel = {0,y,w,h-y},
-        .title = {margin+padding,y,w-2*margin-back_width-padding,header},
-        .close = {w-margin-back_width,y,back_width,header},
-        .themes = {w-margin-back_width-kl_core_ui_unit(w,220),y,kl_core_ui_unit(w,200),header},
+        .close = kl_menu_back_box(w, y, header),
+        .themes = {w-margin-theme_width,y,theme_width,header},
         .card = {margin,y+header,w-2*margin,rows*row},
         .rows = {margin+padding,y+header,w-2*(margin+padding),rows*row},
         .status = {margin+padding,h-note,w-2*(margin+padding),note},
@@ -276,15 +275,14 @@ static setting menu_setting(const kl_settings_menu *menu,const kl_core_reader *r
     const setting values[] = {
         {ROTATION, (int)display->landscape, 0, 3, "屏幕方向", NULL},
         {REFRESH_PAGES, (int)kl_core_reader_refresh_pages(s), 1, KL_CORE_READER_REFRESH_MAX, "全刷频率", NULL},
-        {PAGE_ANIMATION, s->page_animation, 0, 1, "翻页动画", s->page_animation ? "开" : "关"},
-        {LEFT_TAP_NEXT, menu->left_tap_next, 0, 1, "左侧点击下一页", menu->left_tap_next ? "开" : "关"},
+        {PAGE_ANIMATION, s->page_animation, 0, 1, "翻页动画", NULL},
+        {LEFT_TAP_NEXT, menu->left_tap_next, 0, 1, "左侧点击下一页", NULL},
         {LIGHT, menu->light.level, 0, menu->light.max, "亮度", menu->light.max ? NULL : "不可用"},
         {WARMTH, menu->warmth.level, 0, menu->warmth.max, "色温", NULL},
         {WIFI, menu->wifi_known && !menu->wifi_task ? menu->wifi.enabled : -1, 0, 1, "Wi-Fi", menu->wifi_task ? "切换中…" :
-         !menu->wifi_known ? (menu->wifi_misses > WIFI_FAST_RETRIES ? "点按重试" : "读取中…") :
-         menu->wifi.enabled ? "开" : "关"},
+         !menu->wifi_known ? (menu->wifi_misses > WIFI_FAST_RETRIES ? "点按重试" : "读取中…") : NULL},
         {BLUETOOTH, menu->bluetooth_task ? -1 : menu->bluetooth, 0, 1, "蓝牙",
-         menu->bluetooth_task ? "切换中…" : menu->bluetooth < 0 ? "不可用" : menu->bluetooth ? "开" : "关"},
+         menu->bluetooth_task ? "切换中…" : menu->bluetooth < 0 ? "不可用" : NULL},
     };
     for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         setting value = values[i];
@@ -360,6 +358,7 @@ static int draw_setting(painter *p, kl_core_ui_box row, setting s) {
     if (is_switch(s.key)) {
         kl_core_ui_box track = kl_switch_box(row, p->w);
         kl_draw_switch(p, track, s.value);
+        if (s.value >= 0) return 0;
         kl_core_ui_box state = {track.x - kl_core_ui_unit(p->w, 192), row.y, kl_core_ui_unit(p->w, 173), row.h};
         return label(p, state, s.display, 1, SECONDARY);
     }
@@ -598,20 +597,16 @@ int kl_settings_draw(const kl_settings_menu *menu,const kl_core_reader *reader,k
     fill(&p, g.panel, 247);
     fill(&p, (kl_core_ui_box){0, g.panel.y, p.w, 2}, 212);
     rounded(&p, g.card, kl_core_ui_unit(p.w, 23), 255);
-    kl_core_ui_box back = g.close;
-    back.y += g.close.h / 5;
-    back.h -= 2 * (g.close.h / 5);
-    rounded(&p, back, back.h / 2, 234);
     if (menu->page == KL_SETTINGS_TYPE) {
         kl_core_ui_box themes = g.themes;
-        themes.h = back.h;
-        themes.y = back.y;
+        themes.y += themes.h / 6;
+        themes.h -= 2 * (themes.h / 6);
         if (theme_button(&p, themes, "阅读主题", 1)) return -1;
     }
     const char *title = menu->page == KL_SETTINGS_THEMES ? "阅读主题" :
                         menu->page == KL_SETTINGS_TYPE ? "排版设置" :
                         menu->page == KL_SETTINGS_FONTS ? "正文字体" : "设备设置";
-    if (label(&p,g.title,title,0,INK) || label(&p,back,"‹ 返回",1,INK)) return -1;
+    if (kl_menu_heading(&p, p.w, g.close, title, KL_MENU_BACK)) return -1;
     int active = menu->page == KL_SETTINGS_THEMES ? active_theme(menu, &reader->style) : -1;
     for (int i = 0; i < (int)row_count(menu); i++) {
         kl_core_ui_box row = {g.rows.x,g.rows.y+i*g.height,g.rows.w,g.height};

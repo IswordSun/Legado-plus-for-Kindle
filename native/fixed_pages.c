@@ -294,7 +294,7 @@ static fixed_menu_layout arrange_fixed_menu(int w, int h, int rotation) {
     int tool = kl_core_ui_unit(w, 105);
     return (fixed_menu_layout){
         .header = {0, 0, w, bar},
-        .leave = {inset, 0, button, bar},
+        .leave = kl_menu_back_box(w, 0, bar),
         .rotation = {w - inset - button, bar / 7, button, bar - 2 * (bar / 7)},
         .download = {w - inset - tool - (rotation ? button + gap : 0), 0, tool, bar},
         .panel = {0, y, w, h - y},
@@ -335,9 +335,9 @@ static size_t directory_entry_at_page(const kl_book *book, size_t page) {
 static int draw_directory(painter *p, const kl_book *book, size_t page) {
     int row = control_height(p->w), margin = kl_core_ui_unit(p->w, 52);
     size_t rows = directory_rows(p->w, p->h), base = page * rows;
-    if (label(p, (kl_core_ui_box){margin, 0, p->w / 3 - margin, row}, "目录", 0, 22) ||
-        label(p, (kl_core_ui_box){p->w / 3, 0, p->w / 3, row}, "查找", 1, 22) ||
-        label(p, (kl_core_ui_box){p->w * 2 / 3, 0, p->w / 3, row}, "‹ 返回正文", 1, 22)) return -1;
+    kl_core_ui_box back = kl_menu_back_box(p->w, 0, row);
+    if (kl_menu_heading(p, p->w, back, "目录", KL_MENU_BACK) ||
+        label(p, (kl_core_ui_box){p->w - back.w, 0, back.w, row}, "查找", 1, 22)) return -1;
     size_t count = kl_toc_count(book);
     size_t raw = kl_toc_at(book, base);
     for (size_t i = base; i < count && i - base < rows; i++, raw = kl_toc_next(book, raw)) {
@@ -801,8 +801,9 @@ int kl_fixed_reader(kl_fixed_book *book, kl_core_font *font, kl_core_eink *displ
                 } else if (abs(dx) > abs(dy)) direction = dx < 0 ? 1 : -1;
             } else if (r.directory) {
                 size_t rows = directory_rows(w, h), count = kl_toc_count(book->book);
-                if (y < controls && x >= w * 2 / 3) r.directory = 0;
-                else if (y < controls && x >= w / 3) kl_find_open(&r.find, 0);
+                int edge_width = kl_menu_back_box(w, 0, controls).w;
+                if (y < controls && x < edge_width) r.directory = 0;
+                else if (y < controls && x >= w - edge_width) kl_find_open(&r.find, 0);
                 else if (y >= h - controls) {
                     if (x < w / 3 && r.directory_page) r.directory_page--;
                     if (x >= w * 2 / 3 && (r.directory_page + 1) * rows < count) r.directory_page++;

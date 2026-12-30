@@ -6,13 +6,9 @@ import json
 from pathlib import Path
 
 from android_groups_replay import PACKAGE, initialize, phone, reverse, server
-from android_webdav_guest import device
+from android_webdav_guest import DICTS, FONTS, DICT_DIR, FONT_DIR, asset, device
 from android_wifi_transfer import ANDROID, receive, adb
 from android_words_replay import words
-
-BASE = "/dav/kindle-legado/legado/"
-FILES = BASE + "files_v1/"
-FONTS, DICTS = (BASE + "reading_" + k + "_v1.json" for k in ("fonts", "dictionaries"))
 
 
 def connect(http, **options):
@@ -24,14 +20,14 @@ def catalog(http, domain):
     doc = json.loads(http.files[domain])
     assert doc["version"] == 1
     for key, item in doc["items"].items():
-        data = http.files[FILES + key + "." + item["format"]]
+        data = http.files[asset(key, "." + item["format"])]
         assert key == sha256(data).hexdigest() and len(data) == item["bytes"]
     return doc["items"]
 
 
 def bodies(http, start):
     return [(method, path, code) for method, path, code in http.calls[start:]
-            if path.startswith(FILES) and path != FILES and method in ("GET", "PUT")]
+            if path.startswith((FONT_DIR, DICT_DIR)) and path not in (FONTS, DICTS) and method in ("GET", "PUT")]
 
 
 class Reader:
@@ -97,16 +93,16 @@ def replay(http, readers, font):
     assert not any(p == DICTS for _, p, _ in http.calls[mark:])
     font_id, = catalog(http, FONTS)
     assert font_id == sha256(font).hexdigest()
-    assert bodies(http, mark) == [("PUT", FILES + font_id + ".ttf", 201)]
+    assert bodies(http, mark) == [("PUT", asset(font_id, ".ttf"), 201)]
     mark = len(http.calls)
     connect(http, dictionaries=True)
     assert not any(p == FONTS for _, p, _ in http.calls[mark:])
     dict_id, = catalog(http, DICTS)
-    assert bodies(http, mark) == [("PUT", FILES + dict_id + ".kld", 201)]
+    assert bodies(http, mark) == [("PUT", asset(dict_id, ".kld"), 201)]
     print("PASS Android opt-in separately, CAS retry without duplicate file")
 
     # A missing catalog must not turn an unverified file into a downloadable entry.
-    file_path = FILES + dict_id + ".kld"
+    file_path = asset(dict_id, ".kld")
     original = http.files[file_path]
     del http.files[DICTS], http.etags[DICTS]
     http.files[file_path] = original[:-1] + bytes([original[-1] ^ 1])
@@ -137,7 +133,7 @@ def replay(http, readers, font):
             mark = len(http.calls)
             assert reader.browse(id=key, kind=kind)["status"] == "installed"
             assert reader.browse(id=key, kind=kind)["status"] == "installed"
-            assert bodies(http, mark) == [("GET", FILES + key + suffix, 200)]
+            assert bodies(http, mark) == [("GET", asset(key, suffix), 200)]
         mark = len(http.calls)
         assert all(row["installed"] for row in reader.all_items())
         assert reader.sync()["resources"]["status"] == "synced"
@@ -179,7 +175,7 @@ def replay(http, readers, font):
     assert not bodies(http, mark)
     assert len(words(http, "catalog")["items"]) == 1
     for k, remote, suffix in (("fonts", other_id, ".ttf"), ("dictionaries", key, ".kld")):
-        path = FILES + remote + suffix
+        path = asset(remote, suffix)
         original = http.files[path]
         http.files[path] = original[:-1] + bytes([original[-1] ^ 1])
         phone(http, "resources", expect=False, kind=k, hash=remote)
@@ -196,10 +192,10 @@ def replay(http, readers, font):
     print("PASS PW2 → Android, damaged bodies refused, retry, both dictionaries searchable")
     # Even if the transport and SHA-256 both check out, a bad KLD index
     # must not be installed. Keep every pre-existing lookup available.
-    bad = bytearray(http.files[FILES + key + ".kld"])
+    bad = bytearray(http.files[asset(key, ".kld")])
     bad[-16] ^= 1
     damaged_id = sha256(bad).hexdigest()
-    blob = FILES + damaged_id + ".kld"
+    blob = asset(damaged_id, ".kld")
     prior = http.files[DICTS]
     http.files[blob] = bytes(bad)
     http.etags[blob] = "revision-" + damaged_id

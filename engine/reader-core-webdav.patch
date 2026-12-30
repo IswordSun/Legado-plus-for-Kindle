@@ -7,7 +7,7 @@
 +#[derive(Debug, thiserror::Error)]
 +#[error("WebDAV did not provide a strong ETag")]
 +pub struct StrongEtagRequired;
-+
++include!("legado_plus_webdav.rs");
 +#[derive(Debug, thiserror::Error)]
 +#[error("WebDAV {method} failed: HTTP {status}")]
 +pub struct WebDavStatusError {
@@ -18,7 +18,20 @@
  #[derive(Clone)]
  pub struct WebDavClient {
      client: Client,
-@@ -180,8 +191,257 @@
+@@ -131,4 +142,5 @@
+     config: WebDavConfig,
+     password: String,
+     root_url: Url,
++    plus_dirs: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+ }
+@@ -145,5 +157,6 @@
+             config,
+             password,
+             root_url,
++            plus_dirs: Default::default(),
+         })
+     }
+@@ -180,8 +193,264 @@
              )));
          }
          Ok(Some(res.json::<Value>().await?))
@@ -52,6 +65,13 @@
 +    async fn get_versioned_json<T: serde::de::DeserializeOwned>(
 +        &self, url: Url, limit: usize,
 +    ) -> Result<Option<(T, reqwest::header::HeaderValue)>, ReaderCoreError> {
++        let Some((data, tag)) = self.get_versioned_bytes(url, limit).await? else { return Ok(None); };
++        Ok(Some((serde_json::from_slice(&data)?, tag)))
++    }
++
++    async fn get_versioned_bytes(
++        &self, url: Url, limit: usize,
++    ) -> Result<Option<(Vec<u8>, reqwest::header::HeaderValue)>, ReaderCoreError> {
 +        use reqwest::header::{ACCEPT_ENCODING, CACHE_CONTROL, ETAG};
 +        use std::time::Duration;
 +
@@ -94,7 +114,7 @@
 +            }
 +            data.extend_from_slice(&chunk);
 +        }
-+        Ok(Some((serde_json::from_slice(&data)?, etag)))
++        Ok(Some((data, etag)))
 +    }
 +
 +    /// A false result means another writer won. The caller must read and merge again.
@@ -276,7 +296,7 @@
      async fn ensure_data_collections(&self) -> Result<(), ReaderCoreError> {
          self.ensure_collection(&self.root_url).await?;
          self.ensure_collection(&self.data_root_url()?).await?;
-@@ -198,21 +458,17 @@
+@@ -198,21 +467,17 @@
      async fn propfind_exists(&self, url: &Url) -> Result<bool, ReaderCoreError> {
          let propfind = Method::from_bytes(b"PROPFIND")
              .map_err(|err| ReaderCoreError::Message(format!("无效 WebDAV 方法: {err}")))?;
@@ -302,7 +322,7 @@
      }
  
      async fn mkcol(&self, url: &Url) -> Result<(), ReaderCoreError> {
-@@ -220,18 +476,18 @@
+@@ -220,18 +485,18 @@
              .map_err(|err| ReaderCoreError::Message(format!("无效 WebDAV 方法: {err}")))?;
          let res = self.request(mkcol, url.clone()).send().await?;
          let status = res.status();
@@ -327,7 +347,7 @@
              req
          } else {
              req.basic_auth(self.config.username.clone(), Some(self.password.clone()))
-@@ -292,6 +548,7 @@
+@@ -292,6 +557,7 @@
          let mut path = url
              .path_segments_mut()
              .map_err(|_| ReaderCoreError::Message("WebDAV URL 不能作为基础地址".to_string()))?;
@@ -335,7 +355,7 @@
          for segment in segments {
              path.push(segment);
          }
-@@ -347,13 +604,43 @@
+@@ -347,13 +613,43 @@
      status.is_success() || status.as_u16() == 207
  }
  

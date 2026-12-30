@@ -8,11 +8,15 @@ use std::os::unix::fs::FileExt;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_ENTRIES: usize = 500_000;
-const MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_LINE: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ImportError {
+    #[error("dictionary already installed")]
+    AlreadyInstalled,
+    #[error("too many installed dictionaries")]
+    CatalogFull,
     #[error("StarDict .syn file missing or unreadable")]
     MissingSynonyms,
     #[error("invalid StarDict synonym index")]
@@ -26,6 +30,8 @@ pub(super) enum ImportError {
 impl ImportError {
     pub(super) fn code(&self) -> &'static str {
         match self {
+            Self::AlreadyInstalled => "DICTIONARY_ALREADY_INSTALLED",
+            Self::CatalogFull => "DICTIONARY_CATALOG_FULL",
             Self::MissingSynonyms => "DICTIONARY_SYN_MISSING",
             Self::InvalidSynonyms => "DICTIONARY_SYN_INVALID",
             Self::EntryLimit => "DICTIONARY_ENTRY_LIMIT",
@@ -416,6 +422,54 @@ pub(super) fn install_cloud(state: &Path, id: &str, name: &str, count: usize,
     Ok(())
 }
 
+fn build_dictionary(dir: &Path, path: &Path, name: &str, id: &str) -> Result<(Dictionary, usize)> {
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged.write_all(&[0;12])?;
+    let mut builder = Builder {
+        writer: BufWriter::with_capacity(64 * 1024, staged.as_file_mut()),
+        offsets: vec![], index_sum: 0, end: 12, skipped: 0,
+    };
+    let title = if name.to_ascii_lowercase().ends_with(".ifo") {
+        builder.stardict(path,dir)?
+    } else { builder.text(path)?; String::new() };
+    let (count,skipped) = builder.finish()?;
+    let file = uuid::Uuid::new_v4().simple().to_string();
+    staged.persist(dir.join(&file))?;
+    let title = if title.is_empty() { Path::new(name).file_stem().and_then(|v| v.to_str()).ok_or("missing dictionary name")? } else { &title };
+    let entry = Dictionary {id:id.to_owned(),file,name:clip(title,120).replace(char::is_control," "),count,enabled:true};
+    Ok((entry, skipped))
+}
+
+// A browser upload uses a private, complete set of files. Do not stage partial
+// sets in the USB inbox or silently take over an existing dictionary.
+pub(super) fn install_upload(state: &Path, path: &Path, name: &str, cancelled: impl Fn() -> bool)
+    -> Result<(usize, usize)>
+{
+    if !state.ends_with("data/source-state") { return Err("expected Kindle state".into()); }
+    let (_guard, dir, mut catalog) = catalog(state)?;
+    let id = sync::digest(name.as_bytes());
+    if catalog.installed.iter().any(|d| d.id == id) {
+        return Err(ImportError::AlreadyInstalled.into());
+    }
+    if catalog.installed.len() >= 16 { return Err(ImportError::CatalogFull.into()); }
+    let (entry, skipped) = build_dictionary(&dir, path, name, &id)?;
+    let target = dir.join(&entry.file);
+    let count = entry.count;
+    let commit = || -> Result<()> {
+        if cancelled() { return Err("transfer cancelled".into()); }
+        if catalog.installed.iter().any(|d| d.name.eq_ignore_ascii_case(&entry.name)) {
+            return Err(ImportError::AlreadyInstalled.into());
+        }
+        catalog.installed.insert(0, entry);
+        sync::save(&dir.join("index.json"), &catalog)
+    };
+    if let Err(error) = commit() {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    Ok((count, skipped))
+}
+
 pub(super) fn run(state: &Path, action: &str, id: Option<String>) -> Result<Value> {
     if !state.ends_with("data/source-state") { return Err("expected Kindle state".into()); }
     let root = state.parent().unwrap().parent().unwrap();
@@ -437,21 +491,8 @@ pub(super) fn run(state: &Path, action: &str, id: Option<String>) -> Result<Valu
             if catalog.installed.len() >= 16 && !catalog.installed.iter().any(|d| d.id==id) {
                 return Err("dictionary limit".into());
             }
-            let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-            staged.write_all(&[0;12])?;
-            let mut builder = Builder {
-                writer: BufWriter::with_capacity(64 * 1024, staged.as_file_mut()),
-                offsets: vec![], index_sum: 0, end: 12, skipped: 0,
-            };
-            let title = if name.to_ascii_lowercase().ends_with(".ifo") {
-                builder.stardict(&path,&dir)?
-            } else { builder.text(&path)?; String::new() };
-            let count;
-            (count,skipped) = builder.finish()?;
-            let file = uuid::Uuid::new_v4().simple().to_string();
-            staged.persist(dir.join(&file))?;
-            let title = if title.is_empty() { path.file_stem().unwrap().to_str().unwrap() } else { &title };
-            let entry = Dictionary {id:id.clone(),file,name:clip(title,120).replace(char::is_control," "),count,enabled:true};
+            let (entry, ignored) = build_dictionary(&dir, &path, &name, &id)?;
+            skipped = ignored;
             if let Some(item) = catalog.installed.iter_mut().find(|d| d.id==id) {
                 retired = Some(std::mem::replace(item,entry).file);
             } else { catalog.installed.insert(0,entry); }

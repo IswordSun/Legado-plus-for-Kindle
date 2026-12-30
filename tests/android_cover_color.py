@@ -11,13 +11,14 @@ import time
 from PIL import Image
 
 from android_covers_replay import COVERS, Edition, sample, thumbnail
+from android_webdav_guest import V1
 from android_groups_replay import PACKAGE, adb, initialize, phone, reverse, server
 from android_groups_ui import cards, launch
 from source_replay import BOOK
 from webdav_edits_replay import Local, ref, sync
 from webdav_replay import binding_id
 
-OUT = Path(".build/lifecycle-evidence/cover-rgb")
+OUT = Path(".build/lifecycle-evidence/webdav-v2/cover-rgb")
 
 
 def shelf(expect_color, name):
@@ -42,10 +43,13 @@ def seed(owner, dav):
     assert owner.require("import_local_books", inbox=str(owner.inbox))["added"] == 1
     assert sync(owner)["covers"]["published"] == 1
     assert owner.require("publish_webdav_books", config=str(owner.config))["uploaded"] == 1
-    old = json.loads(dav.files[COVERS])[key]
-    assert thumbnail(dav, old)[25] == 0
+    old_index = V1 + "shelf_covers_v1.json"
+    backup = dav.files[old_index]
+    old = json.loads(backup)[key]
     row, = owner.require("shelf")
     phone(dav, "connect", auto=False)
+    assert dav.files[old_index] == backup and json.loads(dav.files[COVERS])[key] == old
+    assert thumbnail(dav, old)[25] == 0
     return Edition("local://" + key, binding_id(row), old, row["coverFile"])
 
 
@@ -94,7 +98,7 @@ def run(worker, legacy):
         assert book.android(dav)["hash"] == new
         shelf(True, "android-color")
         assert sync(owner)["covers"]["published"] == 0
-        assert not any(m == "GET" and "/books/" in path for m, path, _ in dav.calls[start:])
+        assert not any(m == "GET" and "/books/" in path.lower() for m, path, _ in dav.calls[start:])
         print("PASS Kindle migration, stale ETag retry, cached Android refresh without book GET")
 
         pending = book.android(dav, "choose", 55)

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from android_webdav_guest import BASE, catalog_with_positions, PROGRESS
 from android_groups_replay import organize
 from android_online_replay import Edition, discover
 from android_sources_faults import restart
@@ -24,7 +25,7 @@ from source_switch_replay import CHAPTER_BODY, SwitchHandler, source_spec
 FIRST_NOTE = "第一版来信里的灯塔"
 SECOND_NOTE = "备用版海风里的船声"
 GROUP = "海边来信"
-EDITIONS = LIBRARY.replace("library_v1", "shelf_editions_v1")
+EDITIONS = BASE + "Sync/editions.json"
 MODELS = ("PW2", "KPW3", "KV", "PW6")
 LABELS = ("first", "second", "third", "wrong")
 QUOTES = {1: "灯塔", 4: "灯塔", 2: "远处", 5: "远处", 6: "灯塔"}
@@ -176,7 +177,7 @@ def phone_state(dav, edition, index, notes):
 def cloud_state(dav, first, index, second):
     first.check_cloud(dav, index)
     second.check_cloud(dav, 5)
-    for path in (LIBRARY, ANNOTATIONS):
+    for path in (LIBRARY, PROGRESS, ANNOTATIONS):
         assert set(json.loads(dav.files[path])["books"]) == {first.key, second.key}, path
 
 
@@ -241,7 +242,7 @@ def roundtrip(dav, guests):
     shelf(dav, first, group)
     edit(dav, first, 1)
     phone_state(dav, first, 1, original)
-    assert set(json.loads(dav.files[LIBRARY])["books"]) == {first.key}
+    assert set(catalog_with_positions(dav)) == {first.key}
     print("PASS newer reading position won the race, no orphan binding was published", flush=True)
 
     assert switch(dav, first, second)["id"] == second.mobile
@@ -250,7 +251,7 @@ def roundtrip(dav, guests):
     shelf(dav, second, group)
     phone(dav, "sync", id=second.mobile)
     shelf(dav, second, group)
-    entry = json.loads(dav.files[LIBRARY])["books"][second.key]
+    entry = catalog_with_positions(dav)[second.key]
     position, = entry["positions"].values()
     second.check_anchor(position, 4)
     first.check_cloud(dav, 1)
@@ -345,7 +346,7 @@ def roundtrip(dav, guests):
         kindle_state(guest, first, 2, 1, FIRST_NOTE)
         kindle_state(guest, second, 6, 5, SECOND_NOTE)
     editions(dav, first, second, 4, first, second, third)
-    assert not dav.leaks and not any("/books/" in path for _, path, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS KV → inactive B7 required confirmation and a single chapter fetch, no credential leak or book upload")
 
 

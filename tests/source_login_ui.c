@@ -50,6 +50,7 @@ static kl_core_event up;
 static int stage;
 kl_login *login_from_library(kl_core_eink *, kl_core_font *, const char *, const char *, const char *, int);
 void personal_shelf_layout(kl_core_eink *,kl_core_font *);
+void wifi_library_ui(kl_core_eink *,kl_core_font *,const char *,const char *,const char *);
 void resource_library_ui(kl_core_eink *,kl_core_font *,const char *,const char *,const char *);
 void run_download(kl_downloads *,kl_download_task *);
 void check_phone_search(kl_login **,kl_core_eink *,kl_core_font *,const char *);
@@ -1855,8 +1856,9 @@ int main(int argc,char **argv) {
     screen=(kl_core_eink){.xres=w,.yres=h,.line_length=w,.page_count=1,.render_buffer=calloc(w,h)};
     app.reader.chrome=kl_core_font_open(app.menu_font,32);
     assert(screen.render_buffer && app.reader.chrome);
-    if (getenv("KL_TEST_RESOURCES")) {
-        resource_library_ui(&screen,app.reader.chrome,app.program,app.worker_state,argv[7]);
+    if (getenv("KL_TEST_WIFI_IMPORT") || getenv("KL_TEST_RESOURCES")) {
+        if (getenv("KL_TEST_WIFI_IMPORT")) wifi_library_ui(&screen,app.reader.chrome,app.program,app.worker_state,argv[7]);
+        else resource_library_ui(&screen,app.reader.chrome,app.program,app.worker_state,argv[7]);
         kl_core_font_close(app.reader.chrome);
         free(screen.render_buffer);
         return 0;

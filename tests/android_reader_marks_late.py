@@ -12,7 +12,7 @@ from android_groups_ui import IMPORTED, adb, cards, tap
 from android_reader_find_ui import text, wait_for
 from android_reader_marks_ui import KEY, LINE, NOTE, RAW, SECOND
 from android_sources_faults import replace
-from android_webdav_guest import Dav, LIBRARY
+from android_webdav_guest import Dav, PROGRESS
 from android_webdav_replay import ANNOTATIONS, phone, server
 from android_companion_replay import reader_reverse
 from webdav_replay import binding_id
@@ -43,7 +43,7 @@ def run(dav, baseline=False):
     # A peer bookmarks the same visible passage without editing the note.
     book = binding_id(dict(source="local-book", bookUrl=KEY))
     with dav.lock:
-        positions = json.loads(dav.files[LIBRARY])["books"][book]["positions"]
+        positions = json.loads(dav.files[PROGRESS])["books"][book]
         assert list(positions.values()) == [before["position"]]
         ledger = json.loads(dav.files[ANNOTATIONS])
         marks = ledger["books"][book]["marks"]
@@ -100,7 +100,7 @@ def run(dav, baseline=False):
     assert [m for m in after["marks"] if not m["bookmark"]] == before["marks"]
     assert len(after["marks"]) == 2
     with dav.lock:
-        assert json.loads(dav.files[LIBRARY])["books"][book]["positions"] == positions
+        assert json.loads(dav.files[PROGRESS])["books"][book] == positions
         assert json.loads(dav.files[ANNOTATIONS]) == ledger
     print("PASS late cloud bookmark appeared on the open page; existing note and nonzero position preserved")
     if not baseline:

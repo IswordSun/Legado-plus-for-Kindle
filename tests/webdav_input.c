@@ -25,6 +25,10 @@ int main(void) {
 
     char directory[] = "/tmp/kindle-legado-dav-input.XXXXXX";
     assert(mkdtemp(directory));
+    kl_dav_summary summary;
+    kl_dav_read_summary(directory, &summary);
+    assert(summary.selected == 3 && !summary.has_password && !summary.url[0]);
+    assert(!summary.enabled[KL_DAV_SYNC_FONTS] && !summary.enabled[KL_DAV_SYNC_DICTIONARIES]);
     assert(!kl_dav_set(directory, KL_DAV_PASSWORD, kl_core_text_input_query(&entry)));
     assert(!kl_dav_set(directory, KL_DAV_USER, " Reader@Example "));
     char loaded[sizeof(password)];
@@ -38,6 +42,10 @@ int main(void) {
     assert(!kl_dav_set(directory, KL_DAV_AUTO, "0"));
     assert(!kl_dav_get(directory, KL_DAV_AUTO, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
     assert(!kl_dav_get(directory, KL_DAV_PASSWORD, loaded, sizeof(loaded)) && !strcmp(loaded, password));
+
+    kl_dav_read_summary(directory, &summary);
+    assert(summary.has_password && !strcmp(summary.user, " Reader@Example "));
+    assert(!summary.enabled[KL_DAV_AUTO] && !summary.status[KL_DAV_PASSWORD]);
 
     char config[sizeof(directory) + sizeof("/webdav.json")];
     snprintf(config, sizeof(config), "%s/webdav.json", directory);
@@ -63,6 +71,9 @@ int main(void) {
     assert(!kl_dav_set(directory, KL_DAV_SYNC_DICTIONARIES, "1"));
     assert(!kl_dav_set(directory, KL_DAV_USER, "updated"));
     assert(!kl_dav_get(directory, KL_DAV_SYNC_FONTS, loaded, sizeof(loaded)) && !strcmp(loaded, "1"));
+    kl_dav_read_summary(directory, &summary);
+    assert(summary.selected == 3 && !summary.has_password && !summary.enabled[KL_DAV_SYNC_LIBRARY]);
+    assert(summary.enabled[KL_DAV_SYNC_FONTS] && summary.enabled[KL_DAV_SYNC_DICTIONARIES]);
     assert(!kl_dav_set(directory, KL_DAV_USER, "different"));
     assert(!kl_dav_get(directory, KL_DAV_SYNC_FONTS, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
     assert(!kl_dav_get(directory, KL_DAV_SYNC_DICTIONARIES, loaded, sizeof(loaded)) && !strcmp(loaded, "0"));
@@ -76,6 +87,13 @@ int main(void) {
     assert(!fclose(legacy));
     char options[sizeof(directory) + sizeof("/webdav-sync.json")];
     snprintf(options, sizeof(options), "%s/webdav-sync.json", directory);
+    kl_dav_read_summary(directory, &summary);
+    assert(summary.selected == 1 && !strcmp(summary.url, "https://other.example/"));
+    FILE *invalid = fopen(options, "w");
+    assert(invalid && fputs("{", invalid) >= 0 && !fclose(invalid));
+    kl_dav_read_summary(directory, &summary);
+    assert(summary.status[KL_DAV_SYNC_FONTS] && !summary.enabled[KL_DAV_SYNC_FONTS]);
+    assert(!summary.status[KL_DAV_URL] && !strcmp(summary.url, "https://other.example/"));
     assert(!unlink(options));
     assert(!unlink(config) && !rmdir(directory));
     puts("WebDAV credentials, exact input, sync switches and legacy configuration preservation passed");

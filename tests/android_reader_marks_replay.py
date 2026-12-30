@@ -2,8 +2,9 @@
 from base64 import b64decode
 import json
 
+from android_webdav_guest import PROGRESS
 from android_online_replay import (
-    ANNOTATIONS, HTML, KV_NOTE, LIBRARY, PHONE_NOTE, QUOTES, Edition, Sites, discover,
+    ANNOTATIONS, HTML, KV_NOTE, PHONE_NOTE, QUOTES, Edition, Sites, discover,
     phone, source, sources,
 )
 from android_switch_replay import main
@@ -45,7 +46,7 @@ def roundtrip(dav, guests):
         return json.loads(dav.files[ANNOTATIONS])["books"][book.key]["marks"]
 
     def position():
-        return json.loads(dav.files[LIBRARY])["books"][book.key]["positions"]
+        return json.loads(dav.files[PROGRESS])["books"][book.key]
 
     original = position()
     start = len(dav.calls)

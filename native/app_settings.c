@@ -407,29 +407,65 @@ static const char *dav_config_filename(kl_dav_field field) {
     return field >= KL_DAV_SYNC_LIBRARY ? "webdav-sync.json" : "webdav.json";
 }
 
-int kl_dav_get(const char *inbox, kl_dav_field field, char *value, unsigned capacity) {
-    char path[1024];
-    if (!capacity || (unsigned)field >= KL_DAV_FIELD_COUNT || path_to(path, inbox, dav_config_filename(field))) return -1;
-    size_t size;
-    char *json = dav_config(path, &size);
-    if (!json) return -1;
+static int dav_value(const char *json, size_t size, kl_dav_field field, char *value, unsigned capacity) {
     *value = '\0';
     const char *key = dav_fields[field].key;
-    int result = kl_core_json_validate_object(json, size);
-    if (!result) {
-        if (!kl_core_json_has(json, size, key)) {
-            if (strlen(dav_fields[field].fallback) >= capacity) result = KL_DAV_INVALID_VALUE;
-            else strcpy(value, dav_fields[field].fallback);
-        } else if (kl_dav_is_toggle(field)) {
-            int enabled;
-            if (capacity < 2 || kl_core_json_bool(json, size, key, &enabled)) result = KL_DAV_INVALID_VALUE;
-            else strcpy(value, enabled ? "1" : "0");
-        } else if (kl_core_json_str(json, size, key, value, capacity)) {
-            result = KL_DAV_INVALID_VALUE;
-        }
+    int result = 0;
+    if (!json) return -1;
+    if (!kl_core_json_has(json, size, key)) {
+        if (strlen(dav_fields[field].fallback) >= capacity) result = KL_DAV_INVALID_VALUE;
+        else strcpy(value, dav_fields[field].fallback);
+    } else if (kl_dav_is_toggle(field)) {
+        int enabled;
+        if (capacity < 2 || kl_core_json_bool(json, size, key, &enabled)) result = KL_DAV_INVALID_VALUE;
+        else strcpy(value, enabled ? "1" : "0");
+    } else if (kl_core_json_str(json, size, key, value, capacity)) {
+        result = KL_DAV_INVALID_VALUE;
     }
+    return result;
+}
+
+static char *dav_read(const char *inbox, kl_dav_field field, size_t *size) {
+    char path[1024];
+    if (path_to(path, inbox, dav_config_filename(field))) return NULL;
+    char *json = dav_config(path, size);
+    if (json && kl_core_json_validate_object(json, *size)) {
+        free(json);
+        return NULL;
+    }
+    return json;
+}
+
+int kl_dav_get(const char *inbox, kl_dav_field field, char *value, unsigned capacity) {
+    if (!capacity || (unsigned)field >= KL_DAV_FIELD_COUNT) return -1;
+    size_t size = 0;
+    char *json = dav_read(inbox, field, &size);
+    int result = dav_value(json, size, field, value, capacity);
     free(json);
     return result;
+}
+
+void kl_dav_read_summary(const char *inbox, kl_dav_summary *summary) {
+    memset(summary, 0, sizeof(*summary));
+    /* One read per file per redraw, even when showing all five categories. */
+    for (int first = KL_DAV_URL; first < KL_DAV_FIELD_COUNT; ) {
+        int end = first == KL_DAV_URL ? KL_DAV_SYNC_LIBRARY : KL_DAV_FIELD_COUNT;
+        size_t size = 0;
+        char *json = dav_read(inbox, (kl_dav_field)first, &size);
+        for (int i = first; i < end; ++i) {
+            char scratch[KL_DAV_VALUE_MAX_BYTES + 1];
+            char *value = i == KL_DAV_URL ? summary->url : i == KL_DAV_USER ? summary->user : scratch;
+            summary->status[i] = dav_value(json, size, (kl_dav_field)i, value, sizeof(scratch));
+            if (summary->status[i]) continue;
+            if (i == KL_DAV_PASSWORD) summary->has_password = *value != 0;
+            if (kl_dav_is_toggle((kl_dav_field)i)) {
+                summary->enabled[i] = *value == '1';
+                if (i >= KL_DAV_SYNC_LIBRARY) summary->selected += summary->enabled[i];
+            }
+        }
+        free(json);
+        first = end;
+    }
 }
 
 typedef struct { FILE *file; const char *replaced; } keep_dav_fields;

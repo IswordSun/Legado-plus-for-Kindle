@@ -16,10 +16,11 @@ import time
 from urllib.parse import urlsplit
 from zlib import crc32
 
+from android_webdav_guest import catalog_with_positions
 from android_online_replay import Edition, KV_NOTE, PHONE_NOTE, QUOTES, Sites, discover
 from android_sources_faults import restart
 from android_sources_replay import device, initialize, phone, reverse, server, source, sources
-from android_webdav_replay import ANNOTATIONS, LIBRARY, PACKAGE, adb
+from android_webdav_replay import ANNOTATIONS, PACKAGE, adb
 from source_chapter_art_replay import ART, ART_B64, make_art
 from source_illustrations_replay import fixture, original_text
 from source_replay import make_sources
@@ -309,7 +310,7 @@ def check_repair(dav, book):
 
 def sync_and_read(dav, guests, book, batch=False):
     phone(dav, "sync", id=book.mobile)
-    assert not json.loads(dav.files[LIBRARY])["books"][book.key]["positions"], "repair advanced reading progress"
+    assert not catalog_with_positions(dav)[book.key]["positions"], "repair advanced reading progress"
     notes = {1: PHONE_NOTE}
     edited = phone(dav, "edit", id=book.mobile, index=1, quote=QUOTES[1], note=PHONE_NOTE)
     book.check_phone(edited, 1, notes)
@@ -349,7 +350,7 @@ def sync_and_read(dav, guests, book, batch=False):
     book.check_phone(phone(dav, "snapshot", id=book.mobile), 0, notes)
     assert not dav.visits[start:], dav.visits[start:]
     dav.site_down = False
-    assert not any("/books/" in path for _, path, _ in dav.calls)
+    assert not any("/books/" in path.lower() for _, path, _ in dav.calls)
     assert not any(b"panel.png" in data or b"light.bmp" in data for data in dav.files.values())
     print("PASS cached illustrations and anchors survived Android restart with both chapter pages offline")
 

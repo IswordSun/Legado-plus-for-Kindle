@@ -1,7 +1,7 @@
 """Exercise WebDAV shelf and bookmark sync with two independent Kindle states."""
 
 import argparse
-from base64 import b64decode, b64encode
+from base64 import b64encode
 from contextlib import contextmanager
 from datetime import date, timedelta
 from fcntl import LOCK_EX, flock
@@ -21,16 +21,18 @@ from source_replay import request
 from local_fb2_replay import fb2, zipped_fb2
 
 
-DOMAIN = "/dav/kindle-legado/legado/library_v1.json"
-ORDER = "/dav/kindle-legado/legado/shelf_order_v1.json"
-STATS = "/dav/kindle-legado/legado/reading_stats_v1.json"
+BASE = "/dav/LegadoPlus/"
+DOMAIN = BASE + "Sync/progress.json"
+CATALOG = BASE + "Sync/library.json"
+ORDER = BASE + "Sync/order.json"
+STATS = BASE + "Sync/statistics.json"
 FILES = "/dav/kindle-legado/legado/files_v1/"
-CLOUD_FILES = "/dav/legado/books/"
-LOCATIONS = "/dav/kindle-legado/legado/book_file_"
-COVERS = "/dav/kindle-legado/legado/shelf_covers_v1.json"
-EDITS = {f"/dav/kindle-legado/legado/{kind}_edits_v1.json" for kind in ("shelf", "source", "cover")}
-EDITS.add("/dav/kindle-legado/legado/shelf_editions_v1.json")
-THUMBNAILS = "/dav/kindle-legado/legado/cover_thumbnail_"
+CLOUD_FILES = BASE + "Books/"
+LOCATIONS = BASE + "Sync/resources.json"
+THUMBNAILS = BASE + "Covers/"
+COVERS = THUMBNAILS + "index.json"
+EDITS = {BASE + group + "/changes.json" for group in ("Sync", "Sources", "Covers")}
+EDITS.update({BASE + "Sync/editions.json", CATALOG})
 ANCESTORS_MISSING = b'<D:error xmlns:D="DAV:" xmlns:S="urn:nutstore"><S:exception>AncestorsNotFound</S:exception></D:error>'
 UNRELATED_CONFLICT = b'<D:error xmlns:D="DAV:" xmlns:S="urn:nutstore"><S:exception>Conflict</S:exception></D:error>'
 ONLINE = {
@@ -39,6 +41,11 @@ ONLINE = {
 }
 PEER = {**ONLINE, "source": "peer.legado.json", "bookUrl": "https://peer.test/book",
         "tocUrl": "https://peer.test/book/toc"}
+
+
+def wire(data):
+    # A DAV server returns the same representation as the client's PUT.
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 def binding_id(book):
@@ -82,7 +89,7 @@ class Dav(BaseHTTPRequestHandler):
 
     def do_MKCOL(self):
         if self.authorize():
-            assert self.path in {"/dav/kindle-legado/", "/dav/kindle-legado/legado/", FILES, "/dav/legado/", CLOUD_FILES}, self.path
+            assert self.path in {BASE, BASE+"Sync/", BASE+"Covers/", BASE+"Sources/", CLOUD_FILES}, self.path
             self.server.collections.add(self.path)
             self.respond(201)
 
@@ -106,7 +113,7 @@ class Dav(BaseHTTPRequestHandler):
             if order is None:
                 self.respond(404)
             else:
-                self.respond(200, json.dumps(order).encode(), ETag=f'"order-{self.server.order_revision}"')
+                self.respond(200, wire(order), ETag=f'"order-{self.server.order_revision}"')
             return
         if self.path == STATS:
             revision, data = getattr(self.server, "reading_stats", (0, b""))
@@ -125,7 +132,7 @@ class Dav(BaseHTTPRequestHandler):
                 self.respond(200, data[:8] if self.server.interrupt_file else data,
                              **{"Content-Length": len(data)})
             return
-        if self.path.startswith(LOCATIONS):
+        if self.path == LOCATIONS:
             entry = self.server.__dict__.setdefault("locations", {}).get(self.path)
             if entry is None:
                 self.respond(404)
@@ -154,7 +161,7 @@ class Dav(BaseHTTPRequestHandler):
             if self.server.weak_reads_remaining:
                 self.server.weak_reads_remaining -= 1
             forced = getattr(self.server, "forced_etag", None)
-            self.respond(200, json.dumps(self.server.data).encode(),
+            self.respond(200, wire(self.server.data),
                          ETag=forced if forced is not None else ("W/" + etag if weak else etag))
 
     def do_PUT(self):
@@ -224,7 +231,7 @@ class Dav(BaseHTTPRequestHandler):
                 files[name] = raw
                 self.respond(201)
             return
-        if self.path.startswith(LOCATIONS):
+        if self.path == LOCATIONS:
             locations = server.__dict__.setdefault("locations", {})
             version, _ = locations.get(self.path, (0, None))
             if (self.headers.get("If-Match") == f'"book-{version}"' if version else
@@ -242,10 +249,13 @@ class Dav(BaseHTTPRequestHandler):
         submitted = json.loads(raw)
         if server.race:
             server.race = False
-            server.data["books"][binding_id(PEER)] = {
+            revision, catalog = server.covers[CATALOG]
+            catalog = json.loads(catalog)
+            catalog["books"][binding_id(PEER)] = {
                 "name": PEER["name"], "author": PEER["author"],
-                "binding": {key: PEER[key] for key in ("source", "bookUrl", "tocUrl")}, "positions": {},
+                "binding": {key: PEER[key] for key in ("source", "bookUrl", "tocUrl")},
             }
+            server.covers[CATALOG] = revision + 1, json.dumps(catalog).encode()
             server.version += 1
         if hasattr(server, "conditions"):
             server.conditions.append((self.headers.get("If-Match"), self.headers.get("If-None-Match")))
@@ -448,7 +458,7 @@ def bare_etag_roundtrip(root, worker):
         version = http.version
         a.save_position(ONLINE, 18, "天已经黑了。")
         assert a.sync()["status"] == "synced"
-        assert http.rejected == 1 and binding_id(PEER) in http.data["books"]
+        assert http.rejected == 1 and binding_id(PEER) in json.loads(http.covers[CATALOG][1])["books"]
         assert http.conditions[:3] == [(None, "*"), (f"revision-{version}", None),
                                        (f"revision-{version + 1}", None)]
         b.sync()
@@ -478,7 +488,7 @@ def lost_response(root, worker, *, peer_reads):
         b.sync()
 
         def offsets():
-            positions = http.data["books"][binding_id(ONLINE)]["positions"]
+            positions = http.data["books"][binding_id(ONLINE)]
             return sorted(anchor["offset"] for anchor in positions.values())
 
         a.save_position(ONLINE, 18, "天已经黑了。")
@@ -539,7 +549,7 @@ def background_sync(a, b, http):
         assert not b.sync(background=True)["conflicts"]
         assert b.position(ONLINE)["offset"] == 86
         assert not b.sync(background=True)["conflicts"]
-        [saved] = http.data["books"][binding_id(ONLINE)]["positions"].values()
+        [saved] = http.data["books"][binding_id(ONLINE)].values()
         assert saved["offset"] == 86
     assert a.sync(background=True)["positions"] == 1
     assert a.position(ONLINE)["offset"] == 86
@@ -569,9 +579,14 @@ def book_file_transfer(a, b, http):
     assert http.cloud_files == {"雨.txt": raw} and not http.files
     assert b.require("list_android_books", config=str(b.config), folder=[], offset=0)["rows"] == [{"name": "雨.txt", "directory": False}]
     http.cloud_files["雨.txt"] = b"a conflicting original"
-    assert a.transfer(local, True)["status"] == "name_conflict"
+    assert a.transfer(local, True)["status"] == "uploaded"
+    alternate = f"雨-{hash_value[:12]}.txt"
+    assert http.cloud_files[alternate] == raw
+    assert json.loads(http.locations[LOCATIONS][1])["books"][hash_value] == alternate
     assert http.cloud_files["雨.txt"] == b"a conflicting original"
     http.cloud_files["雨.txt"] = raw
+    assert a.transfer(local, True)["status"] == "uploaded"
+    assert json.loads(http.locations[LOCATIONS][1])["books"][hash_value] == "雨.txt"
     http.interrupt_file = True
     result = request(b.worker, "transfer_webdav_book", config=str(b.config),
                      progress=str(b.progress), id=cloud["id"], binding=cloud["bindingId"], upload=False)
@@ -610,7 +625,7 @@ def book_file_transfer(a, b, http):
     assert original.read_bytes() == raw and a.bookmark(local).read_bytes() == saved
 
     remote = Device(a.state.parent.parent / "legacy-files", Path(a.worker[0]), http)
-    del http.locations[f"{LOCATIONS}{hash_value}.json"]
+    del http.locations[LOCATIONS]
     http.files[f"{hash_value}.txt"] = http.cloud_files.pop("雨.txt")
     remote.sync()
     parked = next(book for book in remote.shelf() if book["id"] == local["id"])
@@ -770,15 +785,15 @@ def cloud_cover_roundtrip(root, worker):
         cover_index = json.loads(http.covers[COVERS][1])
         assert set(cover_index) == {fingerprint}
         image = cover_index[fingerprint]
-        path = THUMBNAILS + image + ".json"
+        path = THUMBNAILS + image + ".png"
         version, raw = http.covers[path]
-        thumbnail = b64decode(json.loads(raw), validate=True)
+        thumbnail = raw
         assert sha256(thumbnail).hexdigest() == image and unpack(">II", thumbnail[16:24]) == (360, 540)
         assert thumbnail[24:26] == bytes((8, 2))  # RGB over a white matte
         assert decompress(thumbnail[41:41+int.from_bytes(thumbnail[33:37], "big")]) == (
             b"\0" + bytes([132, 157, 182]) * 360) * 540
 
-        http.covers[path] = (version, json.dumps(b64encode(b"damaged").decode()).encode())
+        http.covers[path] = (version, b"damaged")
         assert sync(b)["added"] == 2 and all(not row.get("coverFile") for row in b.shelf())
         http.covers[path] = (version, raw)
         reply = sync(b)
@@ -959,13 +974,13 @@ def main():
         assert b.shelf()[0]["id"] == binding_id(ONLINE)
         assert "password" not in json.dumps(http.data) and "username" not in json.dumps(http.data)
         assert all("px" not in anchor for record in http.data["books"].values()
-                   for anchor in record["positions"].values())
+                   for anchor in record.values())
 
         a.save_position(ONLINE, 18, "天已经黑了。")
         b.save_position(ONLINE, 36, "屋里点着灯。", px=53)
         http.race = True
         a.sync()
-        assert http.rejected == 1 and len(http.data["books"]) == 2
+        assert http.rejected == 1 and len(json.loads(http.covers[CATALOG][1])["books"]) == 2
         assert b.sync()["conflicts"] == 1 and b.position(ONLINE)["offset"] == 36
         assert a.sync()["conflicts"] == 1 and a.position(ONLINE)["offset"] == 18
         assert len(a.shelf()) == 2

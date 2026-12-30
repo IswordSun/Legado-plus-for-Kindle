@@ -1,7 +1,7 @@
 """Preview and confirm links on LegadoLab and four loopback Kindle workers."""
-import json
 import re
 
+from android_webdav_guest import catalog_with_positions, PROGRESS
 from android_online_replay import (
     ANNOTATIONS, HTML, JSON, KV_NOTE, LIBRARY, PHONE_NOTE, PW6_NOTE, QUOTES,
     Edition, Sites, phone, source, sources,
@@ -33,12 +33,12 @@ def roundtrip(dav, guests):
     verify(preview, first, False)
     assert dav.visits == ["/html/book", "/html/toc"], dav.visits
     assert first.mobile not in phone(dav, "folders")["visible"]
-    assert LIBRARY not in dav.files or not json.loads(dav.files[LIBRARY])["books"]
+    assert LIBRARY not in dav.files or not catalog_with_positions(dav)
     saved = phone(dav, "online", action="link", text=share, confirm=True)["result"]
     assert saved["added"] and saved["id"] == first.mobile, saved
     assert dav.visits == ["/html/book", "/html/toc"] * 2, dav.visits
     phone(dav, "sync", id=first.mobile)
-    assert not json.loads(dav.files[LIBRARY])["books"][first.key]["positions"]
+    assert not catalog_with_positions(dav)[first.key]["positions"]
     print("PASS Android HTML link preview read detail and TOC only, explicit add synced without reading progress")
 
     first.read_phone(dav, 1)
@@ -57,10 +57,10 @@ def roundtrip(dav, guests):
     phone(dav, "connect", auto=True, sources=True)
     notes = {0: KV_NOTE, 1: PHONE_NOTE}
     first.check_phone(phone(dav, "open", id=first.mobile), 0, notes)
-    before = [dav.files[path] for path in (LIBRARY, ANNOTATIONS)]
+    before = [dav.files[path] for path in (LIBRARY, PROGRESS, ANNOTATIONS)]
     duplicate = phone(dav, "online", action="link", text=first.origin + "/book#other", confirm=True)["result"]
     verify(duplicate, first, True)
-    assert not duplicate["added"] and before == [dav.files[path] for path in (LIBRARY, ANNOTATIONS)]
+    assert not duplicate["added"] and before == [dav.files[path] for path in (LIBRARY, PROGRESS, ANNOTATIONS)]
     first.check_phone(phone(dav, "snapshot", id=first.mobile), 0, notes)
     print("PASS duplicate after KV edit kept both devices' annotations, position and DAV documents")
 
@@ -88,8 +88,8 @@ def roundtrip(dav, guests):
     assert not duplicate["added"] and phone(dav, "snapshot", id=second.mobile)["cloud"]
     second.check_phone(phone(dav, "open", id=second.mobile), 0, {0: PW6_NOTE})
     first.check_phone(phone(dav, "snapshot", id=first.mobile), 0, notes)
-    assert set(json.loads(dav.files[LIBRARY])["books"]) == {first.key, second.key}
-    assert not dav.leaks and not any("/books/" in p for _, p, _ in dav.calls)
+    assert set(catalog_with_positions(dav)) == {first.key, second.key}
+    assert not dav.leaks and not any("/books/" in p.lower() for _, p, _ in dav.calls)
     print("PASS same-title JSON link added on PW6 remained cloud-only until opened, with separate marks")
 
 

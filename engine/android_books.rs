@@ -116,9 +116,20 @@ fn page(entries: Option<Vec<Entry>>, offset: usize, page_size: usize) -> Value {
 }
 
 async fn book_entries(dav: &WebDavClient, directory: &str, folder: &[String]) -> Result<Option<Vec<Entry>>> {
-    let (url, response) = dav.list_android_books(directory, folder).await
+    let (url, response) = dav.plus_books(folder).await
         .map_err(|error| sync::dav_error(error, "WebDAV book list failed"))?;
-    read_listing(url, response, false).await
+    let current = read_listing(url, response, false).await?;
+    // Keep user-supplied V1 folders browsable. Never add new books to them.
+    let (url, response) = dav.list_android_books(directory, folder).await
+        .map_err(|error| sync::dav_error(error, "legacy WebDAV book list failed"))?;
+    let old = read_listing(url, response, false).await?;
+    if current.is_none() { return Ok(old); }
+    let Some(old) = old else { return Ok(current); };
+    let mut entries = BTreeMap::new();
+    for row in old.into_iter().chain(current.into_iter().flatten()) {
+        entries.insert((!row.directory, row.name.clone()), row);
+    }
+    Ok(Some(entries.into_values().collect()))
 }
 
 pub(super) async fn list(config: &Path, folder: &[String], offset: usize, page_size: Option<usize>) -> Result<Value> {
@@ -174,8 +185,16 @@ async fn download_original(state: &Path, dav: &WebDavClient, directory: &str, pa
 {
     let name = path.last().filter(|name| safe_segment(name)).ok_or("invalid remote book filename")?;
     let extension = format(name).ok_or("unsupported WebDAV book type")?;
-    let Some(response) = dav.open_android_book(directory, path).await
-        .map_err(|error| sync::dav_error(error, "WebDAV book download failed"))? else { return Ok(None); };
+    let segments: Vec<_> = path.iter().map(String::as_str).collect();
+    let response = match dav.plus_open("Books", &segments).await
+        .map_err(|error| sync::dav_error(error, "WebDAV cloud book download failed"))? {
+        Some(response) => response,
+        None => match dav.open_android_book(directory, path).await
+            .map_err(|error| sync::dav_error(error, "legacy WebDAV cloud book download failed"))? {
+            Some(response) => response,
+            None => return Ok(None),
+        },
+    };
     let original = sync::receive_file_with_progress(state, response, name, progress).await?;
     let title = Path::new(name).file_stem().and_then(|title| title.to_str()).unwrap_or(name);
     let added = local_books::import_download(state, original.open()?, &original.hash, extension, title, false)?;
@@ -224,7 +243,7 @@ pub(super) async fn download_all(state: &Path, config: &Path, folder: &[String],
     Ok(json!({"status":"complete","downloaded":downloaded,"alreadyLocal":already_local,"failed":failed}))
 }
 
-fn upload_name(title: &str, extension: &str) -> String {
+pub(super) fn upload_name(title: &str, extension: &str) -> String {
     let stem: String = title.chars().map(|ch|
         if ch.is_control() || "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect();
     let stem = stem[..stem.floor_char_boundary(stem.len().min(225))].trim_matches(['.', ' ']);
@@ -234,7 +253,6 @@ fn upload_name(title: &str, extension: &str) -> String {
 
 pub(super) async fn upload(state: &Path, config: &Path, id: &str, binding: &str) -> Result<Value> {
     let Some(config) = sync::Connection::load(config)? else { return Ok(json!({"status":"unconfigured"})); };
-    let directory = config.android_directory().to_owned();
     let (dav, _) = config.open()?;
     let shelf = read_shelf(state)?;
     let Some(book) = shelf.iter().find(|row| row.id == id && row.binding.source == local_books::SOURCE) else {
@@ -242,24 +260,36 @@ pub(super) async fn upload(state: &Path, config: &Path, id: &str, binding: &str)
     };
     if book.binding.id()? != binding { return Ok(json!({"status":"changed"})); }
     let hash = local_books::book_hash(&book.binding.book_url)?;
-    upload_original(state, &dav, &directory, hash, &book.name).await
+    let result = upload_original(state, &dav, hash, &book.name).await?;
+    if let Some(file) = result["file"].as_str() { sync::v2::register(&dav, hash, file).await?; }
+    Ok(result)
 }
 
 pub(super) async fn upload_original(
-    state: &Path, dav: &WebDavClient, directory: &str, hash: &str, title: &str,
+    state: &Path, dav: &WebDavClient, hash: &str, title: &str,
 ) -> Result<Value> {
     let Some((original, extension, length)) = local_books::original(state, hash)? else {
         return Ok(json!({"status":"original_missing"}));
     };
-    let filename = upload_name(title, extension);
-    if dav.put_android_book(directory, filename.clone(), sync::file_body(original, length), length).await
-        .map_err(|error| sync::dav_error(error, "WebDAV cloud book upload failed"))? {
-        return Ok(json!({"status":"uploaded","file":filename}));
+    let (file, created) = store(dav, hash, title, extension, original, length).await?;
+    Ok(json!({"status":if created { "uploaded" } else { "already_uploaded" }, "file":file}))
+}
+
+pub(super) async fn store(dav: &WebDavClient, hash: &str, title: &str, extension: &str,
+                         mut original: File, length: u64) -> Result<(String, bool)> {
+    use std::io::Seek;
+    let name = upload_name(title, extension);
+    let short = &title[..title.floor_char_boundary(200.min(title.len()))];
+    let alternate = upload_name(&format!("{}-{}", short, &hash[..12]), extension);
+    for file in [name, alternate] {
+        original.rewind()?;
+        let created = dav.plus_upload("Books", &file, sync::file_body(original.try_clone()?, length), length).await
+            .map_err(|error| sync::dav_error(error, "WebDAV cloud book upload failed"))?;
+        let response = dav.plus_open("Books", &[&file]).await
+            .map_err(|error| sync::dav_error(error, "WebDAV cloud book verification failed"))?
+            .ok_or("missing WebDAV original after upload")?;
+        if sync::matches_original(response, hash, length).await? { return Ok((file, created)); }
+        if created { return Err("stored WebDAV book failed verification".into()); }
     }
-    let Some(response) = dav.open_android_book(directory, std::slice::from_ref(&filename)).await
-        .map_err(|error| sync::dav_error(error, "WebDAV cloud book verification failed"))? else {
-        return Ok(json!({"status":"missing_file"}));
-    };
-    let identical = sync::matches_original(response, hash, length).await?;
-    Ok(json!({"status":if identical { "already_uploaded" } else { "name_conflict" }, "file":filename}))
+    Err("both WebDAV filenames in use".into())
 }

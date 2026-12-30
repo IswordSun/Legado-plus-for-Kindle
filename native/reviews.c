@@ -1,4 +1,5 @@
 #include "reviews.h"
+#include "menu_controls.h"
 #include "text_projection.h"
 #include "protocol/json_util.h"
 #include "ui/painter.h"
@@ -182,11 +183,11 @@ int kl_comments_overlay_top(const kl_core_reader *reader) {
 static comment_layout arrange(int w, int h, int origin) {
     int scale = w < h ? w : h;
     int inset = kl_core_ui_unit(scale, 44), bar = kl_core_ui_unit(scale, 92), foot = kl_core_ui_unit(scale, 100);
-    int gap = kl_core_ui_unit(scale, 14), close = kl_core_ui_unit(scale, 156), width = w - 2 * inset;
+    int gap = kl_core_ui_unit(scale, 14), width = w - 2 * inset;
     int button = width / 3, top = origin + bar + gap, bottom = h - foot;
     return (comment_layout){
-        .title = {inset, origin, width - close - gap, bar},
-        .close = {w - inset - close, origin + gap, close, bar - 2 * gap},
+        .title = {inset, origin, width, bar},
+        .close = kl_menu_back_box(scale, origin, bar),
         .left = {inset, bottom, button, foot},
         .middle = {inset + button, bottom, width - 2 * button, foot},
         .right = {w - inset - button, bottom, button, foot},
@@ -877,14 +878,10 @@ int kl_comments_draw(kl_comments *comments, kl_core_font *font, kl_core_eink *di
     int header_bottom = layout.title.y + layout.title.h;
     fill(&p, (kl_core_ui_box){0, header_bottom - 1, p.w, 1}, 214);
     fill(&p, (kl_core_ui_box){layout.left.x, layout.left.y, p.w - 2 * layout.left.x, 1}, 205);
-    rounded(&p, layout.close, layout.close.h / 2, 235);
     const char *title = thread ? (list->detail ? "回复详情" : "回复") :
                         list->detail ? "评论详情" : comments->paragraph ? "段评" : comments->title;
-    const char *back = comments->paragraph ? "‹ 段评" : "‹ 章评";
-    const char *close = thread ? (list->detail ? "‹ 回复" : comments->list.detail ? "‹ 详情" : back) :
-                        list->detail ? "‹ 评论" : "关闭";
-    if (kl_core_font_size(font, kl_core_ui_text_size(scale, 36)) || label(&p, layout.title, title, 0, 23) ||
-        kl_core_font_size(font, kl_core_ui_text_size(scale, 30)) || label(&p, layout.close, close, 1, 23)) return -1;
+    if (kl_menu_heading(&p, scale, layout.close, title, KL_MENU_BACK) ||
+        kl_core_font_size(font, kl_core_ui_text_size(scale, 30))) return -1;
     if (list->detail) {
         if (comment_detail(list, &comments->detail_link, &p, layout, scale)) return -1;
     } else {

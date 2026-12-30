@@ -3,14 +3,14 @@ from hashlib import sha256
 import json
 from android_groups_replay import SHELF, android, initialize, organize, phone
 from android_companion_replay import ENTRY, PACKAGE, adb, reverse
-from android_webdav_guest import Dav, server
+from android_webdav_guest import Dav, RULES, V1, server
 
 
 class RacingDav(Dav):
     def dispatch(self, path, body):
         remote=self.server
         if self.command=="PUT" and path==SHELF and remote.conflict:
-            # Another client's rule update lands between the phone's GET and PUT.
+            # Another client's group update lands between the phone's GET and PUT.
             replace(remote, remote.conflict)
             remote.conflict=None
         super().dispatch(path, body)
@@ -48,7 +48,7 @@ def first_connection(a,b):
     assert SHELF not in b.files
     android(b,{group:("保留",set(),False)})
     scopes(b)
-    assert json.loads(b.files[SHELF])["organization"]["groups"][group]["value"]=="保留"
+    assert json.loads(b.files[SHELF])["groups"][group]["value"]=="保留"
     a.RequestHandlerClass=Dav
     scopes(a)
     android(a,{})
@@ -64,7 +64,7 @@ def run(a,b):
     a.drop=False
     scopes(a)
     group=organize(a,"create",name="小组")["movedTo"]
-    assert json.loads(a.files[SHELF])["sources"]=={}
+    assert RULES not in a.files
     doc=json.loads(a.files[SHELF])
     # The source payload contains syntax used by scripted rules and an integer
     # that can lose precision when converted through a Java double.
@@ -72,18 +72,20 @@ def run(a,b):
           "jsLib":'f("}\\x01{")', "ruleSearch":{"name":"$.name"},
           "bookSourceType":0,"metadata":[True, None, 18446744073709551614]}
     raw=json.dumps({rule["bookSourceUrl"]:rule},ensure_ascii=False,indent=2).encode()
-    a.conflict=b'{"sources":'+raw+b',"organization":'+json.dumps(doc["organization"]).encode()+b'}'
+    a.files[RULES]=raw
+    a.etags[RULES]='"unchanged"'
+    a.conflict=json.dumps(doc,indent=2).encode()
     start=len(a.calls)
     organize(a,"rename",group=group,name="夜读")
-    assert raw in a.files[SHELF]
+    assert raw == a.files[RULES]
     assert [(m,s) for m,p,s in a.calls[start:]]==[("GET",200),("PUT",412),("GET",200),("PUT",204)]
     a.drop=True
     start=len(a.calls)
     organize(a,"set_group_pinned",group=group,enabled=True)
-    assert raw in a.files[SHELF] and not a.drop
+    assert raw == a.files[RULES] and not a.drop
     assert [(m,s) for m,p,s in a.calls[start:]]==[("GET",200),("PUT",204),("GET",200)]
-    assert all(p==SHELF or m=="MKCOL" for m,p,s in a.calls)
-    print("PASS groups-only sync, concurrent source change, raw rule preservation, lost PUT acknowledgement")
+    assert all(p==SHELF or m=="MKCOL" or (m=="GET" and p==V1+"shelf_data_v1.json") for m,p,s in a.calls), a.calls
+    print("PASS groups-only sync, concurrent group change, raw rule preservation, lost PUT acknowledgement")
 
     scopes(a,False)
     start=len(a.calls)
@@ -96,8 +98,8 @@ def run(a,b):
     separate=organize(b,"create",name="第二个账号")["movedTo"]
     scopes(a)
     android(a,{group:("远航",set(),True)})
-    assert raw in a.files[SHELF] and separate.encode() not in a.files[SHELF]
-    assert json.loads(a.files[SHELF])["organization"]["groups"][group]["value"]=="远航"
+    assert raw == a.files[RULES] and separate.encode() not in a.files[SHELF]
+    assert json.loads(a.files[SHELF])["groups"][group]["value"]=="远航"
     print("PASS local edits while disabled, catch-up on enable, accounts isolated")
 
     healthy=a.files[SHELF]
@@ -108,8 +110,7 @@ def run(a,b):
         healthy.replace(b'"value":true',b'"value":"true"',1),
         healthy.replace(group.encode(),b"NOT-AN-ID",1),
         healthy.replace(b'"members":{}',b'"members":{"'+b'b'*32+b'":{}}',1),
-        healthy.replace(b'"bookSourceUrl": "https://example.test"',b'"bookSourceUrl": "https://other.test"',1),
-        healthy.replace(b'"sources":',b'"sources":{},"sources":',1),
+        healthy.replace(b'"groups":',b'"groups":{},"groups":',1),
         healthy.replace(b'"groups":',b'"unknown":true,"groups":',1),
     ]
     assert len(set(bad+[healthy]))==len(bad)+1
@@ -125,8 +126,8 @@ def run(a,b):
     with a.lock:
         replace(a,healthy)
     phone(a,"sync")
-    assert json.loads(a.files[SHELF])["organization"]["groups"][group]["value"]=="回家"
-    assert raw in a.files[SHELF]
+    assert json.loads(a.files[SHELF])["groups"][group]["value"]=="回家"
+    assert raw == a.files[RULES]
     print("PASS",len(bad),"invalid payloads preserved, pending edits recovered")
 
 

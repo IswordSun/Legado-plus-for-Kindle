@@ -55,6 +55,19 @@
   .panel h2 { font-size: 1.05rem; }
   .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: .6rem; margin-bottom: 1rem; }
   .count { color: var(--muted); font-size: .82rem; }
+  .kinds {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .18rem;
+    margin-bottom: 1rem; padding: .24rem; border-radius: .8rem; background: #edf0e9;
+  }
+  .kinds button {
+    border: 0; background: transparent; border-radius: .62rem; min-height: 2.7rem;
+    color: #415248; font-weight: 650; font-size: .92rem; padding: 0;
+  }
+  .kinds button[aria-pressed="true"] { background: var(--green); color: white; }
+  .kinds button:not(:disabled):hover { box-shadow: inset 0 0 0 1px var(--green); }
+  #tip { padding: .8rem .1rem 0; line-height: 1.65; }
+  .remove { border: 0; background: none; color: var(--muted); font-size: .82rem; padding: .5rem 0; }
+  .remove:hover { color: var(--error); }
   .drop {
     min-height: 12.25rem; padding: 1rem; display: grid; place-items: center; align-content: center;
     gap: .65rem; text-align: center; border: 1px dashed #9bb19d; border-radius: .75rem; background: #f8faf5;
@@ -80,7 +93,7 @@
   }
   .queue { list-style: none; margin: .7rem 0 0; padding: 0; max-height: 17rem; overflow-y: auto; }
   .queue li {
-    display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: .7rem;
+    display: grid; grid-template-columns: 2.5rem minmax(0, 1fr) auto; gap: .7rem;
     padding: .82rem 0; align-items: start; border-bottom: 1px solid var(--line);
   }
   .queue li:last-child { border-bottom: 0; padding-bottom: 0; }
@@ -128,6 +141,9 @@
     .workspace { grid-template-columns: minmax(0, 1fr); gap: .85rem; }
     .page-intro { margin-bottom: 1.12rem; }
     .drop { min-height: 10rem; }
+    .kinds { gap: .08rem; }
+    .kinds button { font-size: .88rem; }
+    .panel { padding: .88rem; }
   }
 </style>
 <header class="masthead">
@@ -139,21 +155,28 @@
 <main class="shell">
   <div class="page-intro">
     <h1>Wi-Fi 传书</h1>
-    <p>保持 Kindle 和这台设备连接同一个 Wi-Fi。</p>
+    <p>让 Kindle 与这台设备连接同一 Wi-Fi，选择文件并输入访问码。</p>
   </div>
   <form class="workspace" autocomplete="off">
     <section class="panel" aria-labelledby="books-title">
       <div class="panel-head">
-        <h2 id="books-title">书籍与书源</h2>
+        <h2 id="books-title">选择文件</h2>
         <span class="count" id="count" hidden></span>
+      </div>
+      <div class="kinds" role="group" aria-label="文件类型">
+        <button type="button" data-kind="books" aria-pressed="true">书籍</button>
+        <button type="button" data-kind="fonts" aria-pressed="false">字体</button>
+        <button type="button" data-kind="dictionary" aria-pressed="false">词典</button>
+        <button type="button" data-kind="sources" aria-pressed="false">书源</button>
+        <button type="button" data-kind="wallpapers" aria-pressed="false">壁纸</button>
       </div>
       <div class="drop" id="drop">
         <span class="drop-icon" aria-hidden="true"></span>
-        <input class="visually-hidden" id="files" type="file" aria-label="书籍与书源" tabindex="-1"
-          accept=".txt,.epub,.fb2,.fbz,.fb2.zip,.zip,.mobi,.azw3,.pdf,.cbz,.html,.htm,.docx,.rtf,.json" multiple>
-        <button class="button" id="choose" type="button">选择文件</button>
-        <p>拖入书籍或书源 JSON，可同时上传多个文件</p>
+        <input class="visually-hidden" id="files" type="file" tabindex="-1" multiple>
+        <button class="button" id="choose" type="button">选择书籍</button>
+        <p id="formats"></p>
       </div>
+      <p id="tip" class="help" aria-live="polite"></p>
       <ol class="queue" id="queue" hidden></ol>
     </section>
     <section class="panel" aria-labelledby="access-title">
@@ -163,12 +186,14 @@
         placeholder="8 位数字" aria-describedby="access-help">
       <p class="help" id="access-help">访问码显示在 Kindle 的传书页面上。</p>
       <button class="button primary" id="send" type="submit" disabled>开始上传</button>
-      <p class="session" id="session" role="status">请选择书籍或书源 JSON。</p>
+      <p class="session" id="session" role="status">可拖入文件，支持多选。</p>
     </section>
   </form>
   <details>
     <summary>支持的格式与大小</summary>
-    <p>书源支持单条或多条 JSON，最大 16 MiB。相同地址的规则将更新，请仅导入可信来源。</p>
+    <p>字体支持 TTF、OTF、TTC，每个文件最多 64 MiB。壁纸支持 PNG、JPG、JPEG，最多 8 MiB、8388608 像素。透明 PNG 会保留透明区域。</p>
+    <p>词典支持 UTF-8 文本和 StarDict，单个文件最多 512 MiB，每部最多 50 万条。请将同名配套文件一起选择。已安装的同名词典不会被覆盖。</p>
+    <p>书源支持单条或多条 JSON，最大 16 MiB。请在 Kindle 上确认后导入。同地址的规则将更新，请仅导入可信来源。</p>
     <p>TXT 最大 256 MiB，FB2、FBZ、FB2.ZIP、HTML、DOCX 和 RTF 最大 16 MiB。MOBI 和 AZW3 原文件最大 512 MiB，支持流式转换的 UTF-8 书籍解压后文本须小于 256 MiB，其他书籍限制更低。EPUB 单章或固定版式单页的标记文件解压后最大 16 MiB。EPUB、PDF 和 CBZ 大小取决于 Kindle 的剩余空间和文件系统。</p>
   </details>
 </main>
@@ -183,6 +208,30 @@
   const session = document.querySelector('#session');
   const send = document.querySelector('#send');
   const finish = document.querySelector('#finish');
+  const tabs = document.querySelectorAll('[data-kind]');
+  const kinds = {
+    books: ['书籍', '.txt,.epub,.fb2,.fbz,.fb2.zip,.zip,.mobi,.azw3,.pdf,.cbz,.html,.htm,.docx,.rtf',
+      '支持 TXT、EPUB、MOBI、AZW3、PDF、CBZ 等格式。', '书籍会自动加入书架。传 TXT 词典时，请先切换到「词典」。'],
+    fonts: ['字体', '.ttf,.otf,.ttc', '支持 TTF、OTF、TTC，单个文件最多 64 MiB。',
+      '传完后，在阅读页「排版 → 正文字体」中选择。'],
+    dictionary: ['词典', '.tsv,.tab,.txt,.u8,.ifo,.idx,.gz,.dict,.dz,.syn',
+      '支持 UTF-8 文本词典和 StarDict。', '每行用制表符分隔词语和释义。StarDict 请同时选择同名的 .ifo、.idx 或 .idx.gz、.dict 或 .dict.dz，有 .syn 也一起选。'],
+    sources: ['书源', '.json', '支持单个书源或书源数组，最多 16 MiB。', '请在 Kindle 上确认导入。同地址书源会更新，仅上传可信 JSON。'],
+    wallpapers: ['壁纸', '.png,.jpg,.jpeg', '支持 PNG、JPG、JPEG，单张最多 8 MiB。', '请在「设置 → 休眠壁纸」中选择图片。透明 PNG 可在息屏时保留底下的画面。']
+  };
+  let kind = 'books';
+  function selectKind(next) {
+    kind = next;
+    const [title, accept, formats, tip] = kinds[kind];
+    tabs.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.kind === kind)));
+    choose.textContent = '选择' + title;
+    files.setAttribute('aria-label', title);
+    files.accept = accept;
+    document.querySelector('#formats').textContent = formats;
+    document.querySelector('#tip').textContent = tip;
+  }
+  tabs.forEach(tab => tab.addEventListener('click', () => selectKind(tab.dataset.kind)));
+  selectKind(kind);
   let entries = [];
   let busy = false, ended = false;
 
@@ -192,6 +241,8 @@
   }
   function setControls() {
     choose.disabled = files.disabled = code.disabled = finish.disabled = busy || ended;
+    tabs.forEach(tab => tab.disabled = busy || ended);
+    entries.forEach(entry => entry.remove.disabled = busy || ended);
     send.disabled = busy || ended || !entries.some(entry => !entry.done);
   }
   function formatSize(bytes) {
@@ -205,10 +256,9 @@
     if (text) result.textContent = text;
     return result;
   }
-  function rowFor(file) {
+  function rowFor(batch) {
     const row = document.createElement('li');
-    const extension = file.name.split('.').pop();
-    const kind = extension !== file.name ? extension.slice(0, 5).toUpperCase() : '文件';
+    const file = batch.find(part => /\.ifo$/i.test(part.name)) || batch[0];
     const content = document.createElement('div');
     const name = element('div', 'file-name', file.name);
     name.title = file.name;
@@ -218,10 +268,18 @@
     progress.max = 100;
     progress.value = 0;
     progress.setAttribute('aria-label', file.name + ' 上传进度');
-    info.append(element('span', '', formatSize(file.size)), state);
+    const bytes = batch.reduce((n, part) => n + part.size, 0);
+    info.append(element('span', '', formatSize(bytes)), state);
     content.append(name, info, progress);
-    row.append(element('span', 'file-kind', kind), content);
-    const entry = {file, row, state, progress, done: false};
+    const remove = element('button', 'remove', '移除');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', '从队列移除 ' + file.name);
+    row.append(element('span', 'file-kind', kinds[kind][0]), content, remove);
+    const entry = {file, batch, kind, row, state, progress, remove, done: false};
+    remove.addEventListener('click', () => {
+      entries = entries.filter(other => other !== entry);
+      updateQueue();
+    });
     setRow(entry, 'queued', '等待上传');
     return entry;
   }
@@ -230,14 +288,42 @@
     entry.state.textContent = text;
     entry.progress.value = percent;
   }
+  function updateQueue() {
+    queue.replaceChildren(...entries.map(entry => entry.row));
+    queue.hidden = count.hidden = !entries.length;
+    count.textContent = entries.length + ' 项';
+    const pending = entries.filter(entry => !entry.done).length;
+    setMessage(pending ? '已选 ' + pending + ' 项，输入访问码即可发送。' : '可继续选择文件。');
+    setControls();
+  }
   function selectFiles(selection) {
     if (busy || ended || !selection.length) return;
-    entries = Array.from(selection, rowFor);
-    queue.replaceChildren(...entries.map(entry => entry.row));
-    queue.hidden = count.hidden = false;
-    count.textContent = entries.length + ' 个';
-    setMessage('已选 ' + entries.length + ' 个文件。');
-    setControls();
+    const groups = new Map();
+    for (const file of selection) {
+      const match = kind === 'dictionary' && file.name.match(/\.(ifo|idx(\.gz)?|dict(\.dz)?|syn)$/i);
+      const key = match ? file.name.slice(0, match.index) : file;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(file);
+    }
+    let rejected = '';
+    for (const [key, batch] of groups) {
+      const names = batch.map(part => part.name.toLowerCase());
+      if (typeof key === 'string') {
+        const suffixes = names.map(name => name.slice(key.toLowerCase().length));
+        const count = pattern => suffixes.filter(ext => pattern.test(ext)).length;
+        if (count(/^\.ifo$/) !== 1 || count(/^\.idx(\.gz)?$/) !== 1 ||
+            count(/^\.dict(\.dz)?$/) !== 1 || count(/^\.syn$/) > 1) {
+          rejected = '请一次选齐同名的 IFO、IDX 和 DICT 文件，有 SYN 也一起选。';
+          continue;
+        }
+      } else if (!files.accept.split(',').some(ext => names[0].endsWith(ext))) {
+        rejected = '部分文件格式不符，请检查所选类型。';
+        continue;
+      }
+      entries.push(rowFor(batch));
+    }
+    updateQueue();
+    if (rejected) setMessage(rejected, true);
   }
 
   choose.addEventListener('click', () => files.click());
@@ -268,14 +354,19 @@
         setRow(entry, 'uploading', '上传中 ' + percent + '%', percent);
       });
       xhr.upload.addEventListener('load', () => {
-        setRow(entry, 'importing', '正在导入书架', 100);
-        setMessage('文件已传完，Kindle 正在导入。');
+        const review = entry.kind === 'sources';
+        setRow(entry, 'importing', review ? '等待 Kindle 确认' : '正在导入' + kinds[entry.kind][0], 100);
+        setMessage(review ? '请在 Kindle 上核对书源并确认导入。' : '文件已传完，Kindle 正在导入。');
       });
       xhr.addEventListener('load', () => resolve(xhr));
       xhr.addEventListener('error', () => reject(new Error('连接中断')));
-      xhr.open('POST', '/upload?' + new URLSearchParams({name: entry.file.name}));
+      const query = new URLSearchParams({name: entry.file.name, kind: entry.kind});
+      if (entry.batch.length > 1) {
+        query.set('parts', JSON.stringify(entry.batch.map(({name, size}) => ({name, size}))));
+      }
+      xhr.open('POST', '/upload?' + query);
       xhr.setRequestHeader('X-Kindle-Code', code.value);
-      xhr.send(entry.file);
+      xhr.send(entry.batch.length > 1 ? new Blob(entry.batch) : entry.file);
     });
   }
 
@@ -295,7 +386,20 @@
           if (reply.status === 200) {
             const result = JSON.parse(reply.responseText);
             entry.done = true;
-            if (result.sources) {
+            if (result.fonts) {
+              setRow(entry, 'added', '已保存 · 请在排版中选择', 100);
+              continue;
+            }
+            if (result.dictionaries) {
+              const skipped = result.skipped ? ' · 跳过 ' + result.skipped + ' 条' : '';
+              setRow(entry, 'added', '已安装 ' + result.entries + ' 条' + skipped, 100);
+              continue;
+            }
+            if (result.wallpapers) {
+              setRow(entry, 'added', '已保存 · 请在休眠壁纸中选择', 100);
+              continue;
+            }
+            if ('sources' in result) {
               const summary = '书源 · 新增 ' + result.added + ' · 更新 ' + result.updated +
                 ' · 未变 ' + result.unchanged + ' · 跳过 ' + result.skipped;
               setRow(entry, 'added', summary, 100);
@@ -319,7 +423,7 @@
       }
       const failed = entries.filter(entry => !entry.done).length;
       setMessage(failed ? '已完成 ' + (entries.length - failed) + ' 个，' + failed + ' 个失败。' :
-        '已完成。书籍在书架中查看，书源在「搜书 → 书源管理」中查看。', failed > 0);
+        '已完成。可继续添加文件，或点击「结束传书」。', failed > 0);
     } finally {
       busy = false;
       setControls();
@@ -334,6 +438,7 @@
       const reply = await fetch('/finish', {method: 'POST', headers: {'X-Kindle-Code': code.value}});
       if (reply.ok || reply.status === 410) {
         ended = true;
+        code.value = '';
         setMessage('传书已结束，可以关闭页面。');
       } else {
         setMessage(await reply.text() || '无法结束传书。', true);

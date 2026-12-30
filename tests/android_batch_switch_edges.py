@@ -6,6 +6,7 @@ and share a single reverse tunnel. No Kindle worker is needed for this test.
 import json
 from urllib.parse import urlsplit
 
+from android_webdav_guest import BASE, catalog_with_positions, PROGRESS
 from android_batch_switch_replay import seed_batch
 from android_sources_faults import replace
 from android_switch_edges import move
@@ -15,7 +16,7 @@ from android_switch_replay import (
 )
 
 
-ORDER = LIBRARY.replace("library_v1", "shelf_order_v1")
+ORDER = BASE + "Sync/order.json"
 SAMPLE = "plus-story-1"
 
 
@@ -71,7 +72,7 @@ def replay(dav):
     assert shelf(dav, group, new, older, fresh) == times
     assert order(dav) == {**original, new.key: original[old.key]}
     editions(dav, old, new, 1, old, new)
-    assert duplicate.key not in json.loads(dav.files[LIBRARY])["books"]
+    assert duplicate.key not in catalog_with_positions(dav)
     phone_state(dav, older, 1, {})
     phone_state(dav, new, 4, {})
     print("PASS sample and duplicate body skipped, recent book and pin followed the exact switch", flush=True)
@@ -88,7 +89,7 @@ def replay(dav):
     restart()
     times = shelf(dav, group, old, older, fresh)
     prior_order = order(dav)
-    before = {key: json.loads(dav.files[key]) for key in (ORDER, LIBRARY, EDITIONS, ANNOTATIONS)}
+    before = {key: json.loads(dav.files[key]) for key in (ORDER, LIBRARY, PROGRESS, EDITIONS, ANNOTATIONS)}
     dav.visits.clear()
     batch(dav, new, (old.mobile, "skipped", "目标版本有云端新进度"),
           (older.mobile, "skipped", "当前版本确认云端进度"))
@@ -117,7 +118,7 @@ def replay(dav):
     restart()
     assert shelf(dav, group, old, older, cold) == times
     assert order(dav) == {**prior_order, cold.key: 0}
-    records = json.loads(dav.files[LIBRARY])["books"]
+    records = catalog_with_positions(dav)
     assert not records[fresh.key]["positions"] and not records[cold.key]["positions"]
     assert records[new.key]["positions"] == target_position
     assert records[older.key]["positions"] == current_position
@@ -125,7 +126,7 @@ def replay(dav):
         **before[EDITIONS], fresh.key: dict(revision=1, selected=cold.key, members=sorted([fresh.key, cold.key]))
     }
     assert json.loads(dav.files[ANNOTATIONS]) == before[ANNOTATIONS]
-    assert not dav.leaks and not any("/books/" in path for _, path, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS cloud-only unread migrated without opening either edition or moving recent reading", flush=True)
 
     # The new edition was read most recently on a peer but the old edition is
@@ -144,7 +145,7 @@ def replay(dav):
     state = phone(dav, "folders")
     assert state["lastOpened"][old.mobile] == times[0] and state["last"] == old.mobile, state
     assert state["displayOpened"][old.mobile] == newest > state["displayOpened"][older.mobile], state
-    assert json.loads(dav.files[LIBRARY])["books"][new.key]["positions"] == target_position
+    assert catalog_with_positions(dav)[new.key]["positions"] == target_position
     print("PASS recency follows the latest edition while its pending position stays independent")
 
 

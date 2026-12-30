@@ -131,19 +131,15 @@ pub(super) async fn exchange(dav: &WebDavClient, local: &Families, library: &Col
     }
     timeout(Duration::from_secs(10), async {
         for _ in 0..4 {
-            let (mut rows, tag) = match dav.get_versioned_domain(DOMAIN, MAX_RESPONSE).await
-                .map_err(|e| dav_error(e, "WebDAV edition read failed"))? {
-                Some((value, validator)) => (serde_json::from_value(value)?, Some(validator)),
-                None => (Families::new(), None),
-            };
+            let (old, version) = v2::read::<Families>(dav, DOMAIN, MAX_RESPONSE).await?;
+            let mut rows = old.unwrap_or_default();
             validate(&rows, library)?;
             let blocked = conflicts(&rows, local);
-            if merge(&mut rows, local, &blocked) {
+            if merge(&mut rows, local, &blocked) || version.legacy {
                 validate(&rows, library)?;
                 let bytes = serde_json::to_vec(&rows)?;
                 if bytes.len() > MAX_RESPONSE { return Err("WebDAV edition list exceeds size limit".into()); }
-                if !dav.put_versioned_domain(DOMAIN, bytes, tag.as_ref()).await
-                    .map_err(|e| dav_error(e, "WebDAV edition write failed"))? {
+                if !v2::write(dav, DOMAIN, bytes, &version).await? {
                     continue;
                 }
             }

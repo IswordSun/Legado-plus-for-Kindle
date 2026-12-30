@@ -2,18 +2,14 @@
 #define KINDLE_LEGADO_READER_CONTROLS_H
 
 #include "reader_chrome.h"
-#include "ui/painter.h"
+#include "menu_controls.h"
 
 int kl_draw_reader_action(painter *p, kl_core_ui_box area, kl_menu_action action, const char *name, int enabled);
 
 static inline int kl_draw_reader_header(painter *p, kl_core_ui_box bar, kl_core_ui_box leave, int from_shelf) {
     fill(p, bar, 255);
     fill(p, (kl_core_ui_box){bar.x, bar.y + bar.h - 1, bar.w, 1}, 212);
-    int inset = bar.h / 7;
-    leave.y += inset;
-    leave.h -= 2 * inset;
-    rounded(p, leave, leave.h / 2, 241);
-    return label(p, leave, from_shelf ? "书架" : "退出", 1, 22);
+    return kl_menu_heading(p, p->w, leave, NULL, from_shelf ? "‹ 书架" : "退出");
 }
 
 static inline void kl_draw_reader_dock(painter *p, kl_core_ui_box dock, int columns) {
@@ -32,31 +28,10 @@ static inline void kl_stepper_boxes(kl_core_ui_box row, int w, kl_core_ui_box *l
     *less = (kl_core_ui_box){right - 3 * button, row.y + gap, button, row.h - 2 * gap};
 }
 
-static inline kl_core_ui_box kl_switch_box(kl_core_ui_box row, int w) {
-    int height = row.h - 2 * kl_core_ui_unit(w, 15), max = kl_core_ui_unit(w, 52);
-    if (height > max) height = max;
-    return (kl_core_ui_box){row.x + row.w - 2 * height, row.y + (row.h - height) / 2, 2 * height, height};
-}
-
 static inline kl_core_ui_box kl_slider_box(kl_core_ui_box row, int w) {
     int left = row.x + kl_core_ui_unit(w, 200);
     int right = row.x + row.w - kl_core_ui_unit(w, 324);
     return (kl_core_ui_box){left, row.y, right - left, row.h};
-}
-
-static inline void kl_draw_switch(painter *p, kl_core_ui_box track, int value) {
-    int inset = kl_core_ui_unit(p->w, 7), thumb = track.h - 2 * inset;
-    if (value >= 0) {
-        rounded(p, track, track.h / 2, value ? 22 : 223);
-        int x = track.x + (value ? track.w - thumb - inset : inset);
-        kl_core_ui_box knob = {x, track.y + inset, thumb, thumb};
-        if (value) rounded(p, knob, thumb / 2, 255);
-        else outline(p, knob, thumb / 2, 188);
-    } else {
-        outline(p, track, track.h / 2, 218);
-        int dot = kl_core_ui_unit(p->w, 9), center = track.x + track.w / 2;
-        rounded(p, (kl_core_ui_box){center - dot / 2, track.y + (track.h - dot) / 2, dot, dot}, dot / 2, 169);
-    }
 }
 
 static inline void kl_draw_reader_slider(painter *p, int x, int y, int width, int filled) {

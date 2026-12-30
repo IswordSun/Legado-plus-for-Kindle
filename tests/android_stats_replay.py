@@ -12,11 +12,12 @@ import re
 import time
 
 from android_webdav_replay import (
-    ENTRY, LIBRARY, NAME, NOTE, PACKAGE, adb, check_position, device, phone,
+    ENTRY, NAME, NOTE, PACKAGE, adb, check_position, device, phone,
     server, verify_emulator,
 )
 
-STATS = LIBRARY.replace("library_v1", "reading_stats_v1")
+from android_webdav_guest import STATS
+
 TODAY = 20261227
 KINDLE_SESSIONS = ((20251231, 36), (20261226, 52), (TODAY, 65))
 

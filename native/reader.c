@@ -1976,19 +1976,11 @@ static int paint_title_image(reading *app, kl_core_eink *display) {
     uint8_t *pixels = kl_core_eink_draw_page(display);
     painter p = {pixels, reader->width, reader->height, (int)display->line_length, reader->chrome};
     int scale = p.w < p.h ? p.w : p.h;
-    int inset = kl_core_ui_unit(scale, 46), height = kl_core_ui_unit(scale, 60);
-    int header = height + 2 * inset;
+    int header = kl_core_ui_unit(scale, 96);
     if (kl_core_reader_preview_opening_image(reader, image, pixels, p.s, header)) return -1;
-    int button = kl_core_ui_unit(scale, 156);
-    kl_core_ui_box close = {p.w - inset - button, inset, button, height};
-    outline(&p, close, height / 2, 172);
-    fill(&p, (kl_core_ui_box){inset, header - 1, p.w - 2 * inset, 1}, 212);
-    unsigned original = kl_core_font_current_size(p.font);
+    fill(&p, (kl_core_ui_box){0, header - 1, p.w, 1}, 212);
     const char *title = app->title_photo_notice ? app->title_photo_notice : "章首图片";
-    int failed = kl_core_font_size(p.font, kl_core_ui_text_size(scale, 36)) ||
-                 label(&p, (kl_core_ui_box){inset, inset, close.x - 2 * inset, height}, title, 0, 22) ||
-                 kl_core_font_size(p.font, kl_core_ui_text_size(scale, 30)) || label(&p, close, "返回正文", 1, 22);
-    if (kl_core_font_size(p.font, original) || failed) return -1;
+    if (kl_menu_heading(&p, scale, kl_menu_back_box(scale, 0, header), title, KL_MENU_BACK)) return -1;
     return kl_core_eink_present(display, KL_CORE_EINK_SCENE_UI, 0);
 }
 
@@ -2191,11 +2183,11 @@ static toc_layout arrange_toc(const reading *app) {
     int row = available / rows;
     int right = w - inset - button_width;
     toc_layout layout = {
-        .title = {inset + pad, 0, w - 2 * inset - 2 * button_width - 3 * pad, header},
-        .find = {right - button_width - pad, (header - button) / 2, button_width, button},
+        .title = kl_menu_title_box(w, kl_menu_back_box(scale, 0, header), 0),
+        .find = {right, (header - button) / 2, button_width, button},
         .total = {inset + pad, header - pad / 2, w / 2 - inset - pad, meta},
         .cached = {w / 2, header - pad / 2, w / 2 - inset - pad, meta},
-        .close = {right, (header - button) / 2, button_width, button},
+        .close = kl_menu_back_box(scale, 0, header),
         .rows = {inset, top, w - 2 * inset, row * rows},
         .previous = {inset, footer, button_width, button},
         .page_number = {inset + button_width, footer, w - 2 * (inset + button_width), button},
@@ -2535,11 +2527,9 @@ static int draw_toc(painter *p, const reading *app, size_t page, const toc_layou
         }
     }
     fill(p, (kl_core_ui_box){0, 0, p->w, p->h}, 255);
-    if (kl_core_font_size(p->font, kl_core_ui_text_size(scale, 46)) ||
-        label(p, layout->title, "目录", 0, 22) ||
+    if (kl_menu_heading(p, scale, layout->close, "目录", KL_MENU_BACK) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(scale, 30)) ||
         draw_toc_button(p, layout->find, "查找", 1, 0) ||
-        draw_toc_button(p, layout->close, opening_failed(app) ? "‹ 返回" : "‹ 返回正文", 1, 0) ||
         label(p, layout->total, total, 0, 83) ||
         label(p, layout->cached, cached, 1, 83)) return -1;
     if (layout->download.w &&

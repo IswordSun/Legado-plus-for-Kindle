@@ -2,8 +2,9 @@
 import json
 import sys
 
+from android_webdav_guest import PROGRESS
 from android_online_replay import (
-    ANNOTATIONS, HTML, KV_NOTE, LIBRARY, PHONE_NOTE, QUOTES, Edition, Sites,
+    ANNOTATIONS, HTML, KV_NOTE, PHONE_NOTE, QUOTES, Edition, Sites,
     discover, phone, source, sources,
 )
 from android_groups_ui import adb, cards, press, tap
@@ -64,7 +65,7 @@ def roundtrip(dav, guests):
     def history():
         def row(path):
             return json.loads(dav.files[path])["books"][book.key]
-        return row(LIBRARY)["positions"], row(ANNOTATIONS)["marks"]
+        return row(PROGRESS), row(ANNOTATIONS)["marks"]
 
     def chapter(name, warm=False):
         wait_for("reader at bookmark", lambda ui: "2 / 2 章" in text(ui) and QUOTES[1] in text(ui))

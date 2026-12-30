@@ -36,6 +36,13 @@ int kl_read_time_get(const char *state, kl_read_time *reading);
 void kl_read_time_record(kl_read_time_pending *pending, time_t end, unsigned seconds);
 int kl_read_time_save(const char *state, kl_read_time_pending *pending, const char *book_id, const char *title);
 int kl_read_ranking(const char *state, int recent, kl_read_rank ranks[KL_READ_RANKS], size_t *count);
+/* UI snapshot. Never retain a cleartext password in the menu. */
+typedef struct {
+    char url[KL_DAV_VALUE_MAX_BYTES + 1], user[KL_DAV_VALUE_MAX_BYTES + 1];
+    int status[KL_DAV_FIELD_COUNT], enabled[KL_DAV_FIELD_COUNT];
+    int has_password, selected;
+} kl_dav_summary;
+void kl_dav_read_summary(const char *inbox, kl_dav_summary *summary);
 int kl_dav_get(const char *inbox, kl_dav_field field, char *value, unsigned capacity);
 int kl_dav_set(const char *inbox, kl_dav_field field, const char *value);
 int kl_dav_is_toggle(kl_dav_field field);

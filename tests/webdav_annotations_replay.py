@@ -10,25 +10,26 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 
-from webdav_replay import Dav, Device, ONLINE, PEER
+from webdav_replay import BASE, Dav, Device, ONLINE, PEER, wire
 
 
-ANNOTATIONS = "/dav/kindle-legado/legado/annotations_v1.json"
-SHELF = "/dav/kindle-legado/legado/shelf_data_v1.json"
+ANNOTATIONS = BASE + "Sync/annotations.json"
+SHELF = BASE + "Sync/groups.json"
+RULES = BASE + "Sources/rules.json"
 
 
 class AnnotationDav(Dav):
     def do_GET(self):
-        if self.path == SHELF:
+        if self.path in (SHELF, RULES):
             if self.authorize():
                 if getattr(self.server, "before_shelf_data", None):
                     action, self.server.before_shelf_data = self.server.before_shelf_data, None
                     action()
-                data, version = self.server.shelf_data
+                data, version = self.server.shelf_data.get(self.path, (None, 0))
                 if data is None:
                     self.respond(404)
                 else:
-                    self.respond(200, json.dumps(data).encode(), ETag=f'"shelf-{version}"')
+                    self.respond(200, wire(data), ETag=f'"shelf-{version}"')
             return
         if self.path != ANNOTATIONS:
             return super().do_GET()
@@ -41,18 +42,18 @@ class AnnotationDav(Dav):
         if server.annotations is None:
             self.respond(404)
         else:
-            self.respond(200, json.dumps(server.annotations).encode(), ETag=f'"{server.mark_version}"')
+            self.respond(200, wire(server.annotations), ETag=f'"{server.mark_version}"')
 
     def do_PUT(self):
-        if self.path == SHELF:
+        if self.path in (SHELF, RULES):
             if self.authorize():
-                data, version = self.server.shelf_data
+                data, version = self.server.shelf_data.get(self.path, (None, 0))
                 if data is None:
                     assert self.headers["If-None-Match"] == "*"
                 else:
                     assert self.headers["If-Match"] == f'"shelf-{version}"'
                 body = self.rfile.read(int(self.headers["Content-Length"]))
-                self.server.shelf_data = (json.loads(body), version + 1)
+                self.server.shelf_data[self.path] = (json.loads(body), version + 1)
                 self.respond(201)
             return
         if self.path != ANNOTATIONS:
@@ -90,7 +91,7 @@ def server():
         http.collections, http.files = set(), {}
         http.cloud_files, http.locations = {}, {}
         http.annotations = http.before_annotations_get = None
-        http.shelf_data = (None, 0)
+        http.shelf_data = {}
         http.mark_version = http.mark_rejected = 0
         http.mark_race = http.drop_mark_put = False
         thread = Thread(target=http.serve_forever, daemon=True)

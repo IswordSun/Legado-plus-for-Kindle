@@ -11,13 +11,13 @@ import time
 from xml.etree import ElementTree
 
 from android_webdav_replay import (
-    ENTRY, LIBRARY, OTHER, OTHER_URL, PACKAGE, adb, control, phone, server, verify_emulator,
+    ENTRY, OTHER, OTHER_URL, PACKAGE, adb, control, phone, server, verify_emulator,
 )
 from android_companion_replay import reverse
 from webdav_replay import binding_id
 
 OUT = Path(".build/lifecycle-evidence/android-groups")
-SHELF = LIBRARY.replace("library_v1", "shelf_data_v1")
+from android_webdav_guest import GROUPS as SHELF
 BOOK = binding_id(dict(source="local-book", bookUrl=OTHER_URL))
 IMPORTED, SAMPLE, THIRD = "星港样书", "山野手记", "橘子汽水"
 
@@ -100,7 +100,7 @@ def synced(dav, name, *, group_pin, book_pin, member):
     until = time.monotonic() + 12
     while time.monotonic() < until:
         with dav.lock:
-            org = json.loads(dav.files.get(SHELF, b"{}")).get("organization", {})
+            org = json.loads(dav.files.get(SHELF, b"{}"))
         if org.get("groups"):
             group, = org["groups"]
             pins = {key: row["value"] for key, row in org["pins"].items()}

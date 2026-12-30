@@ -13,6 +13,7 @@ import re
 import secrets
 from urllib.parse import urlsplit
 
+from android_webdav_guest import catalog_with_positions, PROGRESS
 from android_sources_replay import (
     Fixture, device, initialize, manifest, phone, reverse, server, source, sources,
 )
@@ -91,7 +92,7 @@ class Edition:
         assert value["offset"] == self.offset(index), value
 
     def check_cloud(self, dav, index):
-        entry = json.loads(dav.files[LIBRARY])["books"][self.key]
+        entry = catalog_with_positions(dav)[self.key]
         assert entry["binding"] == self.binding and entry["name"] == BOOK and entry["author"] == AUTHOR
         position, = entry["positions"].values()
         self.check_anchor(position, index)
@@ -242,7 +243,7 @@ def serial_exchange(dav, guests, first):
     for guest in guests:
         guest.sync()
         annotated.check_guest(guest, 0, {0: KV_NOTE, 1: PHONE_NOTE})
-    assert not dav.leaks and not any("/books/" in p for _, p, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in p.lower() for _, p, _ in dav.calls)
     print("PASS KV insert position and marks reached Android, PW2, KPW3 and PW6 alongside the original note")
 
 
@@ -254,19 +255,19 @@ def roundtrip(dav, guests, serial=False):
     source(dav, "import", rules=[html])
     first = Edition(html["bookSourceUrl"], sources(dav)[html["bookSourceUrl"]]["kindleSourceFile"], HTML)
     info, toc = discover(dav, first)
-    assert LIBRARY not in dav.files or not json.loads(dav.files[LIBRARY])["books"]
+    assert LIBRARY not in dav.files or not catalog_with_positions(dav)
     added = phone(dav, "online", action="add", info=info, chapters=toc)["result"]
     assert added["id"] == first.mobile, (added, first)
     first.read_phone(dav, 0)
     first.read_phone(dav, 1)
     assert dav.visits == ["/html/" + x for x in ("search", "book", "toc", "chapter-1", "chapter-2")], dav.visits
     phone(dav, "sync", id=first.mobile)
-    assert not json.loads(dav.files[LIBRARY])["books"][first.key]["positions"], "read-ahead advanced position"
-    dav.stale_once(LIBRARY)
+    assert not catalog_with_positions(dav)[first.key]["positions"], "read-ahead advanced position"
+    dav.stale_once(PROGRESS)
     dav.stale_once(ANNOTATIONS)
     start = len(dav.calls)
     edited = phone(dav, "edit", id=first.mobile, index=1, quote=QUOTES[1], note=PHONE_NOTE)
-    for path in (LIBRARY, ANNOTATIONS):
+    for path in (PROGRESS, ANNOTATIONS):
         assert ("PUT", path, 412) in dav.calls[start:], dav.calls[start:]
     first.check_phone(edited, 1, {1: PHONE_NOTE})
     first.check_cloud(dav, 1)
@@ -294,7 +295,7 @@ def roundtrip(dav, guests, serial=False):
     second.read_guest(pw6)
     second.edit_guest(pw6, 0, PW6_NOTE)
     second.check_cloud(dav, 0)
-    assert set(json.loads(dav.files[LIBRARY])["books"]) == {first.key, second.key}
+    assert set(catalog_with_positions(dav)) == {first.key, second.key}
     assert manifest(dav)["sources"][second.origin]["kindleSourceFile"] == name
     phone(dav, "connect", auto=False, sources=True)
     cloud = phone(dav, "sync", id=second.mobile)
@@ -302,7 +303,7 @@ def roundtrip(dav, guests, serial=False):
     count = len(dav.visits)
     start = len(dav.calls)
     second.check_phone(phone(dav, "open", id=second.mobile), 0, {0: PW6_NOTE})
-    assert all(path not in (LIBRARY, ANNOTATIONS) for _, path, _ in dav.calls[start:]), dav.calls[start:]
+    assert all(path not in (LIBRARY, PROGRESS, ANNOTATIONS) for _, path, _ in dav.calls[start:]), dav.calls[start:]
     print("PASS manual exchange made the online position, bookmark and note available without a second DAV fetch")
     second.read_phone(dav, 0)
     second.read_phone(dav, 1)
@@ -333,7 +334,7 @@ def roundtrip(dav, guests, serial=False):
         assert len(rows) == 3 and sum(not m["note"] for m in rows) == 2
         assert all(m["note"] != KV_NOTE for m in rows)
         second.check_guest(guest, 0, {0: PW6_NOTE})
-    assert not any("/books/" in path for _, path, _ in dav.calls), "online books uploaded as originals"
+    assert not any("/books/" in path.lower() for _, path, _ in dav.calls), "online books uploaded as originals"
     assert not dav.leaks, "DAV credentials sent to a book source"
     print("PASS targeted deletion preserved the other edition and bookmarks, no original transfer or DAV auth leakage")
 
@@ -351,7 +352,7 @@ def roundtrip(dav, guests, serial=False):
         assert rows[second.key].get("coverFile") != first.key + ".img"
         assert guest.run(f"cat {guest.root}/state/covers/{first.key}.img") == image
     untouched.verify_android(dav)
-    assert not any("/books/" in path for _, path, _ in dav.calls)
+    assert not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS online book cover reached all four Kindles, other source with the same title kept its own cover")
 
 

@@ -17,6 +17,13 @@ static int library_start(kl_worker *worker,const char *program,const char *state
     return 0;
 }
 
+#include "wifi_address.h"
+static int test_wifi_ip(char *ip,char *mask) {
+    strcpy(ip,"127.0.0.1");
+    strcpy(mask,"255.0.0.0");
+    return 0;
+}
+#define wifi_ip test_wifi_ip
 #define kl_worker_start library_start
 #define kl_core_eink_present present_buffer
 #include "library.c"
@@ -31,6 +38,78 @@ int login_from_shelf(kl_login *d);
 
 static void tap_box(library *ui,kl_core_eink *display,kl_core_font *font,kl_core_ui_box box) {
     assert(box.w>0 && box.h>0 && tap(ui,display,font,layout(display),box.x+box.w/2,box.y+box.h/2));
+}
+
+/* Drive the actual Wi-Fi upload worker via the same private socket and touch
+   handlers as a device. Only the emulated interface is replaced by loopback. */
+void wifi_library_ui(kl_core_eink *display,kl_core_font *font,const char *program,
+                     const char *state,const char *inbox) {
+    static library ui;
+    static kl_shelf_cache cache;
+    kl_auto_sync sync={.state=state,.inbox=inbox,.program=program,.progress=state};
+    ui.state=state; ui.inbox=inbox; ui.program=program; ui.auto_sync=&sync; ui.shelf_cache=&cache;
+    static kl_selection selection;
+    static kl_downloads queue;
+    ui.selection=&selection; ui.downloads=&queue; ui.progress=state;
+    kl_shelf_controls_init(&ui.controls);
+    ui.dav_field=-1; ui.view=SHELF; ui.columns=4; ui.importing=IMPORT_METHODS;
+    geometry g=layout(display);
+    tap_box(&ui,display,font,arrange_import(g,0).wifi);
+    assert(ui.importing==IMPORT_WIFI && ui.uploader.sidecar);
+    int started=0,reviewed=0;
+    for(int i=0;i<6000 && ui.uploader.pid;i++) {
+        if (poll_upload(&ui) && ui.uploader.pid) {
+            if (!started && ui.upload_url[0]) {
+                started=1;
+                printf("{\"address\":\"%s\",\"code\":\"%s\"}\n",ui.upload_url,ui.upload_code);
+                fflush(stdout);
+            }
+            if (ui.review_sources) {
+                assert(ui.review_sources==1 && !strcmp(ui.review_title,"样本"));
+                assert(!draw(&ui,font,display,g,1));
+                save_screen("wifi-review.pgm");
+                import_geometry popup=arrange_import(g,1);
+                assert(popup.decline.x+popup.decline.w<popup.accept.x);
+                tap_box(&ui,display,font,reviewed ? popup.accept : popup.decline);
+                assert(!ui.review_sources);
+                reviewed++;
+            }
+        }
+        poll(NULL,0,25);
+    }
+    assert(started && reviewed==2 && !ui.uploader.pid && ui.importing==IMPORT_HIDDEN);
+    assert(sync.returned_to_shelf && ui.upload_counts[0]==1 && ui.upload_counts[1]==1 &&
+           ui.upload_counts[2]==1 && ui.upload_counts[3]==3 && ui.upload_counts[4]==1);
+    for(int i=0;ui.pending!=IDLE && i<1200;i++) { receipt(&ui); poll(NULL,0,20); }
+    assert(ui.notice && !strcmp(ui.notice,"已导入 7 项"));
+    assert(ui.rows.count==1 && !draw(&ui,font,display,g,1));
+    save_screen("wifi-result.pgm");
+    // Uploading a wallpaper must never switch the current mode.
+    kl_wallpaper_load(state,&ui.wallpaper);
+    assert(ui.wallpaper.mode==KL_WALLPAPER_SYSTEM && !*ui.wallpaper.fixed);
+    ui.settings_page=APP_WALLPAPER;
+    app_geometry panel=arrange_app(settings_viewport(g));
+    tap_box(&ui,display,font,panel.rows[0]);
+    tap_box(&ui,display,font,panel.rows[4]);
+    assert(ui.settings_page==APP_WALLPAPER_PICK && ui.wallpaper_files.count==1);
+    tap_box(&ui,display,font,panel.rows[0]);
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("wifi-wallpaper.pgm");
+    kl_wallpaper_load(state,&ui.wallpaper);
+    assert(!strcmp(ui.wallpaper.fixed,"月光 01.PNG"));
+    char rotation[KL_WALLPAPER_NAME];
+    int width=0,height=0,solid=0,transparent=0;
+    uint8_t *pixels=kl_wallpaper_pick_image(state,inbox,&ui.wallpaper,0,&width,&height,rotation);
+    assert(pixels && width>0 && height>0);
+    for(int i=0;i<width*height;i++) {
+        solid |= pixels[2*i+1]==255;
+        transparent |= pixels[2*i+1]==0;
+    }
+    assert(solid && transparent);
+    free(pixels);
+    kl_wallpaper_list_close(&ui.wallpaper_files);
+    free_list(&ui.rows);
+    puts("PASS Wi-Fi import, private confirmation, summary and transparent sleep wallpaper");
 }
 
 static void resource_wait(library *ui) {
@@ -56,11 +135,13 @@ void resource_library_ui(kl_core_eink *display,kl_core_font *font,const char *pr
     ui.settings_page=APP_WEBDAV;
     geometry g=layout(display),content=settings_viewport(g);
     app_geometry panel=arrange_app(content);
-    fit_dav_settings(content,&panel);
+    fit_dav_settings(content,&panel,0);
     assert(!draw(&ui,font,display,g,1));
     save_screen("resources-cloud.pgm");
     tap_box(&ui,display,font,panel.rows[DAV_CONTENT_ROW]);
     assert(ui.settings_page==APP_DAV_CONTENT);
+    panel=arrange_app(content);
+    fit_dav_settings(content,&panel,1);
     int first=KL_DAV_SYNC_LIBRARY, browse=KL_DAV_FIELD_COUNT-first;
     assert(panel.rows[browse+2].y+panel.rows[browse+2].h<=g.nav.top);
     assert(!reading_resources_enabled(inbox));
@@ -129,7 +210,28 @@ void resource_library_ui(kl_core_eink *display,kl_core_font *font,const char *pr
     assert(!ui.resources.page);
     tap_box(&ui,display,font,list.back);
     assert(ui.settings_page==APP_DAV_CONTENT && !ui.resources.rows);
-    puts("PASS WebDAV resource switches, list, pagination, downloads, refresh and return");
+    assert(panel.back.x==0 && panel.back.h>=kl_core_ui_unit(g.width,90));
+    assert(panel.back.w>=kl_core_ui_unit(g.width,230) && panel.back.w<g.width/2);
+    assert(tap(&ui,display,font,g,1,panel.back.h/2) && ui.settings_page==APP_WEBDAV);
+    assert(tap(&ui,display,font,g,g.width/2,panel.back.h/2) && ui.settings_page==APP_WEBDAV);
+    assert(tap(&ui,display,font,g,panel.back.w-1,panel.back.h-1) && ui.settings_page==APP_SETTINGS);
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-home.pgm");
+    ui.settings_page=APP_CLOSED;
+    ui.view=SHELF;
+    ui.columns=4;
+    ui.importing=IMPORT_METHODS;
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-import.pgm");
+    import_geometry popup=arrange_import(g,1);
+    assert(popup.box.x>=0 && popup.box.y>=0 && popup.box.y+popup.box.h<=g.height);
+    assert(popup.close.y+popup.close.h<=popup.box.y+popup.box.h);
+    ui.importing=IMPORT_WIFI;
+    strcpy(ui.upload_url,"http://192.0.2.10:52012");
+    strcpy(ui.upload_code,"12345678");
+    assert(!draw(&ui,font,display,g,1));
+    save_screen("resources-wifi.pgm");
+    puts("PASS WebDAV resource switches, list, pagination, downloads, refresh, return and Wi-Fi import panel");
 }
 
 static void choose_filter(library *ui,kl_core_eink *display,kl_core_font *font,

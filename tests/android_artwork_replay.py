@@ -134,7 +134,7 @@ def exchange(dav, guests):
     start = len(dav.calls)
     phone(dav, "sync", id=first.mobile)
     assert not pw2.sync().get("coversFailed")
-    assert not any(path.startswith(THUMBNAILS) for _, path, _ in dav.calls[start:])
+    assert not any(path.startswith(THUMBNAILS) and path.endswith(".png") for _, path, _ in dav.calls[start:])
     print("PASS custom edit then reset, no site ticket on DAV, no chapter requests or repeat thumbnail transfer")
 
 

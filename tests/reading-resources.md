@@ -8,7 +8,12 @@
 bash scripts/build-worker.sh host
 worker=$(find .build -path '*/target/release/examples/kindle-worker' -type f -print -quit)
 python3 tests/reading_resources_replay.py "$worker"
+python3 tests/wifi_upload_replay.py "$worker"
+font=../Legado-plus-for-Android/app/src/main/assets/fonts/LegadoRareHan.ttf
+python3 tests/wifi_resources_replay.py "$worker" "$font"
 ```
+
+`font` 可替换为本机有效的 TTF 样本。传书测试检查分类、重复文件、断线清理、StarDict 配套文件、透明 PNG 原图及 TXT 词典和同名书籍分开导入。
 
 检查传输途中关闭同步、更换账号和关闭自动同步。模拟文件写入后清单更新中断，核对重新同步时只收录校验通过的文件。损坏清单不得覆盖已安装内容。
 
@@ -38,10 +43,16 @@ bash scripts/build-worker.sh armv7-unknown-linux-musleabi
 bash scripts/build-worker.sh armv7-unknown-linux-musleabihf
 KL_TEST_SOURCE_LOGIN=1 bash scripts/build-native.sh kindlepw2
 KL_TEST_SOURCE_LOGIN=1 bash scripts/build-native.sh kindlehf
+wifi=(--key ../eink-emulator/build/ssh/id_ed25519 --font "$font" --out .build/reading-resource-ui)
+python3 tests/wifi_resources_guest.py "${wifi[@]}" --port 4872 --target kindlepw2
+python3 tests/wifi_resources_guest.py "${wifi[@]}" --port 4892 --target kindlehf
+python3 tests/wifi_resources_guest.py "${wifi[@]}" --port 4890 --target kindlehf
 python3 tests/android_reading_resources.py "${guests[@]}"
 python3 tests/android_reading_resources_ui.py "${guests[@]}" --extended --out .build/reading-resource-ui
 ```
 
-Kindle 界面测试默认使用开发环境中已有的中文字体，也可传入 `--font /path/to/menu.ttf`。扩展视口覆盖 167、212、300 PPI 及横竖屏，结果只代表对应尺寸的布局。截图保存在输出目录，安卓为 PNG，Kindle 为 PGM。
+Wi-Fi 测试通过回环端口实传五类文件，先在 Kindle 上拒绝书源再确认，检查传书结束后的书架计数、壁纸模式和透明像素。传书测试中 `--font` 指待上传的字体，菜单字体可用 `--display-font` 指定。
+
+WebDAV 界面测试默认使用开发环境中已有的中文字体，也可传入 `--font /path/to/menu.ttf`。扩展视口覆盖 167、212、300 PPI 及横竖屏，结果只代表对应尺寸的布局。截图保存在输出目录，安卓为 PNG，Kindle 为 PGM。
 
 检查双向同步、内容相同的文件去重、同名不同内容并存、并发冲突、错误字节数、损坏的词库索引和失败后重试。每个新文件点一次「下载」只应取回一次文件内容，重复点按和刷新不能重下。

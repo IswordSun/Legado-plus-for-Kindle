@@ -7,8 +7,9 @@ from dataclasses import dataclass
 import json
 from urllib.parse import parse_qs, urlsplit
 
+from android_webdav_guest import catalog_with_positions
 from android_switch_replay import (
-    ANNOTATIONS, AUTHOR, EDITIONS, FIRST_NOTE, GROUP, LIBRARY, MODELS, SECOND_NOTE,
+    ANNOTATIONS, AUTHOR, EDITIONS, FIRST_NOTE, GROUP, MODELS, SECOND_NOTE,
     SwitchBook, SwitchSite, configure, edit, kindle_state, main, organize, phone,
     phone_state, restart, source, source_spec, sources, switch,
 )
@@ -176,7 +177,7 @@ def check_phone(dav, cases, group, changed):
 
 
 def check_cloud(dav, cases, original, returned=False):
-    records = json.loads(dav.files[LIBRARY])["books"]
+    records = catalog_with_positions(dav)
     assert set(records) == set(original) | {cases[k][1].key for k in SWITCHED}, records.keys()
     expected = {}
     for label, (a, b) in cases.items():
@@ -223,7 +224,7 @@ def roundtrip(dav, guests):
     # The probe must be inside the paragraph. Offset zero means chapter
     # start and deliberately stays zero when a preface is inserted.
     assert old.offset(1) > 0 and new.offset(4) == old.offset(1) + len(PREFIX.encode())
-    original = json.loads(dav.files[LIBRARY])["books"]
+    original = catalog_with_positions(dav)
     assert set(original) == {book.key for book, _ in cases.values()}
     before_marks = json.loads(dav.files[ANNOTATIONS])["books"][old.key]
     check_phone(dav, cases, group, set())
@@ -270,7 +271,7 @@ def roundtrip(dav, guests):
         check_kindle(guest, cases, group, {"fresh"})
     check_cloud(dav, cases, original, returned=True)
     assert dav.visits == visits, dav.visits[len(visits):]
-    assert not dav.leaks and not any("/books/" in path for _, path, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS offline switch back after restart, independent notes intact, unrelated unread edition unchanged")
 
 

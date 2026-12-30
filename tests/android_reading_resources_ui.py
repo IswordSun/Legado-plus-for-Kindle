@@ -9,8 +9,8 @@ from xml.etree import ElementTree
 
 from android_groups_replay import PACKAGE, initialize, reverse, server
 from android_groups_ui import adb, control, tap, launch, nodes
-from android_reading_resources import ANDROID, BASE, DICTS, FILES, FONTS, Reader, bodies, connect
-from android_webdav_guest import device
+from android_reading_resources import ANDROID, Reader, bodies, connect
+from android_webdav_guest import BASE, DICTS, FONTS, FONT_DIR, DICT_DIR, asset, device
 from android_wifi_transfer import receive
 
 
@@ -21,10 +21,10 @@ def seed(http):
 
     def resource(entries, name, ext, payload):
         key = sha256(payload).hexdigest()
-        store(FILES + key + "." + ext, payload)
+        store(asset(key, "." + ext), payload)
         entries[key] = dict(format=ext, name=name, bytes=len(payload))
 
-    http.collections.update({"/dav/kindle-legado/", BASE, FILES})
+    http.collections.update({BASE, FONT_DIR, DICT_DIR})
     fonts, dictionaries = {}, {}
     resource(fonts, "远山字体", "ttf", (ANDROID / "app/src/main/assets/fonts/LegadoRareHan.ttf").read_bytes())
     for i in range(8):
@@ -160,8 +160,8 @@ def android_automatic(http):
     addition, = current - existing
     assert existing < current
     assert not any(path == FONTS for _, path, _ in http.calls[mark:])
-    assert bodies(http, mark) == [("PUT", FILES + addition + ".kld", 201)]
-    assert sha256(http.files[FILES + addition + ".kld"]).hexdigest() == addition
+    assert bodies(http, mark) == [("PUT", asset(addition, ".kld"), 201)]
+    assert sha256(http.files[asset(addition, ".kld")]).hexdigest() == addition
     print("PASS automatic Wi-Fi dictionary upload on shelf return, cloud-only files stay online, fonts untouched")
 
 
@@ -196,7 +196,8 @@ def kindle(args, http, out):
                 assert [path[-4:] for _, path, _ in bodies(http, start)] == [".ttf", ".kld"]
                 catalogs = [p for method, p, _ in http.calls[start:] if method == "GET" and p in (FONTS, DICTS)]
                 assert catalogs == [FONTS] * 3 + [DICTS] * 3, catalogs
-                for name in ("cloud", "defaults", "options", "before", "after", "dictionaries", "page2"):
+                for name in ("cloud", "defaults", "options", "before", "after", "dictionaries", "page2",
+                             "home", "import", "wifi"):
                     (out / f"{label}-{name}.pgm").write_bytes(run(f"cat {root}/resources-{name}.pgm"))
                 print("PASS", label, screen, "menu, toggles, paged list, file selection and refresh")
                 # Keep the previous installation intact. Each next screen size has a fresh volume.

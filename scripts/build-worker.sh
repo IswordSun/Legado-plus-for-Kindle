@@ -98,7 +98,7 @@ cp "$root/engine/fixed_pages.rs" "$checkout/crates/reader-core/examples/kindle_f
 cp "$root/engine/fixed_epub.rs" "$checkout/crates/reader-core/examples/kindle_fixed_epub.rs"
 cp "$root/engine/imported-epub.css" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/update-key.hex" "$checkout/crates/reader-core/examples/"
-for module in source_tools app_update maintenance dictionaries reading_formats reading_resources source_reviews source_progress phone_reading phone_shelf; do
+for module in upload_files source_tools app_update maintenance dictionaries reading_formats reading_resources source_reviews source_progress phone_reading phone_shelf; do
     cp "$root/engine/$module.rs" "$checkout/crates/reader-core/examples/kindle_$module.rs"
 done
 cp "$root/engine/upload.rs" "$checkout/crates/reader-core/examples/kindle_upload.rs"
@@ -106,6 +106,8 @@ cp "$root/engine/upload.html" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/authorize.html" "$checkout/crates/reader-core/examples/"
 cp "$root/engine/sync_edits.rs" "$checkout/crates/reader-core/examples/kindle_sync_edits.rs"
 cp "$root/engine/sync_editions.rs" "$checkout/crates/reader-core/examples/kindle_sync_editions.rs"
+cp "$root/engine/reader_core_plus.rs" "$checkout/crates/reader-core/src/service/legado_plus_webdav.rs"
+cp "$root/engine/dav_v2.rs" "$checkout/crates/reader-core/examples/kindle_dav_v2.rs"
 cp "$root/engine/sync.rs" "$checkout/crates/reader-core/examples/kindle_sync.rs"
 cp "$root/engine/shelf_groups.rs" "$checkout/crates/reader-core/examples/kindle_shelf_groups.rs"
 cp "$root/engine/shelf_exchange.rs" "$checkout/crates/reader-core/examples/kindle_shelf_exchange.rs"

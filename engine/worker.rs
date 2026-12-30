@@ -2197,7 +2197,7 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
         Request::AndroidTypography { inbox, exchange } => android_typography::run(&inbox, exchange),
         Request::ImportLocalBooks { inbox } => local_books::import_inbox(state, &inbox),
         Request::FixedPage { url, index, view, raw } => fixed_pages::render(state, &url, index, view, raw),
-        Request::UploadBooks { address, netmask } => upload::serve(state, address, netmask).await,
+        Request::UploadBooks { .. } => unreachable!("handled before database initialization"),
         Request::AuthorizeBrowser { .. } | Request::PhoneInput { .. } => unreachable!("handled before database initialization"),
         Request::Import { sources } => import_sources(core, state, sources).await,
         Request::ImportSourcesFile { inbox } => import_sources(core, state, read_source_import(&inbox)?).await,
@@ -2648,6 +2648,11 @@ async fn run() -> Result<Value, Box<dyn Error>> {
         return maintenance::run(&state, &action);
     }
     guard.try_lock_shared()?;
+    // File transfers do not need a source database until a source is accepted.
+    if let Request::UploadBooks { address, netmask } = request {
+        fs::create_dir_all(&state)?;
+        return upload::serve(&state, address, netmask, option.is_some()).await;
+    }
     // The original, interactive worker owns the login. The temporary browser
     // page neither opens the database nor needs access to the source session.
     if let Request::AuthorizeBrowser { address, netmask, mode, url, qr } = request {

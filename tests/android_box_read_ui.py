@@ -70,7 +70,7 @@ def handoff(args, offline):
         state = phone(dav, "snapshot")
         check_position(state, 2)
         assert len(state["marks"]) == 2
-        assert not any(method == "GET" and "/books/" in path
+        assert not any(method == "GET" and "/books/" in path.lower()
                        for method, path, _ in dav.calls[start:])
         print(args.model, "PASS Box original, WebDAV chapter and annotations, no second download")
 

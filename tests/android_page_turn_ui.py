@@ -53,7 +53,10 @@ def check_menu(page, menu, closed):
     diff = ImageChops.difference(page, menu)
     print("overlay body delta", diff.crop((0, 235, 840, 1360)).getbbox())
     print("restored delta", ImageChops.difference(page, closed).crop((0, 95, 840, 1530)).getbbox())
-    assert not diff.crop((0, 235, 840, 1360)).getbbox()
+    # The emulator can re-rasterize a composited text layer with up to
+    # three levels of edge antialiasing. A shifted glyph changes by > 100.
+    middle = diff.crop((0, 235, 840, 1360))
+    assert max(high for _, high in middle.getextrema()) <= 3, middle.getbbox()
     assert not ImageChops.difference(page, closed).crop((0, 95, 840, 1530)).getbbox()
     assert diff.crop((110, 1390, 720, 1450)).getbbox()
     band = [y for y in range(1370, 1590) if menu.getpixel((65, y)) == (232, 240, 233)]

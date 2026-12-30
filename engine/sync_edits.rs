@@ -1,7 +1,7 @@
 // Explicit edits are separate from the original additive v1 snapshots. Old
 // clients can still update progress and groups, but cannot undo a removal by
 // sending their (possibly offline for months) copy of the catalog.
-use super::{covers, fs, read_shelf, state_lock, sync::{self, dav_error, digest, hex_id},
+use super::{covers, fs, read_shelf, state_lock, sync::{self, digest, hex_id},
             Deserialize, Error, Path, Serialize, MAX_RESPONSE};
 use reader_core::service::sync_webdav::WebDavClient;
 use reader_core::model::book_source::BookSource;
@@ -71,16 +71,20 @@ impl<T: Clone + Ord + Serialize + serde::de::DeserializeOwned> Ledger<T> {
                       before_write: impl AsyncFn(&str, &T) -> Result<()>) -> Result<Edits<T>> {
         timeout(Duration::from_secs(25), async {
             for _ in 0..4 {
-                let (mut entries, tag) = match dav.get_versioned_domain(domain, MAX_RESPONSE).await
-                    .map_err(|error| dav_error(error, "WebDAV edit read failed"))? {
-                    Some((value, tag)) => (serde_json::from_value::<Edits<T>>(value)?, Some(tag)),
-                    None => (BTreeMap::new(), None),
-                };
+                let (old, version) = sync::v2::read::<Edits<T>>(dav, domain, MAX_RESPONSE).await?;
+                let mut entries = old.unwrap_or_default();
                 if entries.iter().any(|(key, row)| !hex_id(key, key_size) || row.revision == 0 ||
                     row.revision == u64::MAX || !validate(&row.value)) {
                     return Err("invalid WebDAV edit".into());
                 }
-                let mut changed = false;
+                if version.legacy && domain == COVERS {
+                    for edit in entries.values() {
+                        if let Some(hash) = serde_json::to_value(&edit.value)?.as_str() {
+                            sync::cloud_thumbnail(dav, hash).await?;
+                        }
+                    }
+                }
+                let mut changed = version.legacy;
                 for (key, edit) in &self.entries {
                     if entries.get(key).is_none_or(|remote| remote < edit) {
                         before_write(key, &edit.value).await?;
@@ -91,8 +95,7 @@ impl<T: Clone + Ord + Serialize + serde::de::DeserializeOwned> Ledger<T> {
                 if !changed { return Ok(entries); }
                 let bytes = serde_json::to_vec(&entries)?;
                 if bytes.len() > MAX_RESPONSE { return Err("WebDAV edits too large".into()); }
-                if dav.put_versioned_domain(domain, bytes, tag.as_ref()).await
-                    .map_err(|error| dav_error(error, "WebDAV edit write failed"))? {
+                if sync::v2::write(dav, domain, bytes, &version).await? {
                     return Ok(entries);
                 }
             }

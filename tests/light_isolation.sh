@@ -135,8 +135,8 @@ done
 echo "PROFILE_CACHE_OK"
 
 # 2. User opt-in, incompatible devices and recovery override the fast path.
-sed -n '/^light_model_supported() (/ ,/^)/p; /^light_mode_requested() {/,/^}/p' "$ROOT_DIR/device/start.sh" |
-    sed "s|/var/local/system/userpasswdenabled|$WORK/passcode|g" > "$WORK/lm_fn.sh"
+sed -n '/^light_policy_allows() {/,/^wait_document_launcher() {/ { /^wait_document_launcher() {/!p; }' "$ROOT_DIR/device/start.sh" |
+    sed "s|/var/local/system/userpasswdenabled|$WORK/passcode|g; s|/dev/keypad|$WORK/keypad|g" > "$WORK/lm_fn.sh"
 . "$WORK/lm_fn.sh"
 PRIVATE="$WORK/private"
 GUARD="$WORK/guard"
@@ -169,10 +169,54 @@ for flag in "$ROOT/.strict-isolation" "$GUARD/pending" "$PRIVATE/runs/active" "$
     ( export KL_ISOLATION_MODE=light; expect_strict "" )
     rm -f "$flag"
 done
-for model in Voyage Touch2011 unknown Unknown KindleXMigu ""; do
+for model in Touch2011 unknown Unknown KindleXMigu ""; do
     ( export MOCK_MODEL="$model"; expect_strict "" )
     ( export MOCK_MODEL="$model" KL_ISOLATION_MODE=light; expect_strict "" )
 done
+# Voyage is opt-in only when the actual probe agrees with the cached profile.
+# /dev/null stands in for a readable character device; no ioctls run on host.
+(
+    export MOCK_MODEL=Voyage
+    KL_CORE_DEVICE_MODEL=Voyage
+    KL_CORE_EINK_DRIVER=classic
+    LIGHT_REQ=1
+    recovering=0
+    fsr=1
+    expect_strict ""
+    ln -s /dev/null "$WORK/keypad"
+    light_mode_requested ""
+    [ "$LIGHT_MODEL" = Voyage ]
+    printf 'check_firmware() { [ "$firmware" = valid ]; }\n' > "$RUNTIME/bin/power-guard.sh"
+    initctl() {
+        [ "$*" = "status framework" ] || return 1
+        echo "framework $framework"
+    }
+    firmware=valid
+    framework='start/running, process 123'
+    expect_fallback() {
+        if light_mode_ready; then echo "unexpected fast path on Voyage" >&2; exit 1; fi
+    }
+    expect_fallback
+    touch "$bin/fsr-session"
+    chmod +x "$bin/fsr-session"
+    light_mode_ready
+    ( firmware=unknown; expect_fallback )
+    ( framework=stop/waiting; expect_fallback )
+    ( fsr=0; expect_fallback )
+    ( KL_CORE_EINK_DRIVER=zelda; expect_fallback )
+    ( KL_CORE_DEVICE_MODEL=Paperwhite3; expect_fallback )
+    ( recovering=1; expect_fallback )
+    ( LIGHT_REQ=0; expect_fallback )
+    for flag in "$WORK/passcode" "$ROOT/.strict-isolation"; do
+        touch "$flag"
+        expect_fallback
+        ( export KL_ISOLATION_MODE=light; expect_strict "" )
+        rm -f "$flag"
+    done
+    rm -f "$WORK/keypad"
+    expect_fallback
+    echo "LIGHT_VOYAGE_GATES_OK"
+)
 light_mode_requested "--smoke-test"
 expect_strict "--recover"
 rm -f "$PRIVATE/experimental-fast-start"
@@ -693,3 +737,28 @@ unset MOCK_HOME_FAIL
 light_restore_body > "$STATE/retry.log"
 [ -e "$STATE/done" ]
 echo "LIGHT_RECOVERY_RETRY_OK"
+
+# 13. Voyage must release the stock UI even if restoring PagePress fails.
+# Retry only the incomplete step, using the original per-group state.
+fault_prepare pagepress
+FSR_TOOL="$BIN/mock-fsr"
+printf '0 1\n' > "$STATE/fsr.before"
+cat > "$FSR_TOOL" <<'EOF'
+#!/bin/sh
+[ "$1" = restore ] && [ "$(cat "$2")" = '0 1' ] || exit 2
+echo "fsr restore" >> "$EVENTS"
+[ ! -f "$2.fail" ]
+EOF
+chmod +x "$FSR_TOOL"
+touch "$STATE/fsr.before.fail"
+expect_pending
+[ ! -e "$STATE/restore.fsr.done" ]
+[ -f "$STATE/restore.ui.done" ]
+[ -f "$STATE/restore.screen.done" ]
+rm -f "$STATE/fsr.before.fail"
+light_restore_body > "$STATE/retry.log"
+[ -f "$STATE/restore.fsr.done" ]
+[ -f "$STATE/done" ]
+[ "$(grep -c '^fsr restore$' "$EVENTS")" -eq 2 ]
+[ "$(grep -c '^fw light-restore$' "$EVENTS")" -eq 1 ]
+echo "LIGHT_VOYAGE_RESTORE_OK"

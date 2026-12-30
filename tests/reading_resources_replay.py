@@ -5,14 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 
-from android_webdav_guest import Dav, PASSWORD, USER, server
+from android_webdav_guest import DICTS, FONTS, DICT_DIR, Dav, PASSWORD, USER, server
 from source_replay import request
-
-BASE = "/dav/kindle-legado/legado/"
-DICTS = BASE + "reading_dictionaries_v1.json"
-FONTS = BASE + "reading_fonts_v1.json"
-FILES = BASE + "files_v1/"
-
 
 class ChangeDuringTransfer(Dav):
     def dispatch(self, path, body):
@@ -78,14 +72,14 @@ def exercise(root, worker, http):
     assert publish() == "synced" and http.intercept is None
     items = json.loads(http.files[DICTS])["items"]
     assert len(items) == 2
-    assert sum(m == "PUT" and p.startswith(FILES) for m, p, _ in http.calls) == 2
+    assert sum(m == "PUT" and p.startswith(DICT_DIR) and p.endswith(".kld") for m, p, _ in http.calls) == 2
     assert all(p != FONTS for _, p, _ in http.calls)
     assert all(row["installed"] for row in browse()["items"])
     print("PASS conflict reuses verified uploads without re-sending them")
 
     # Simulate a process that completed its file PUT but never wrote the catalog.
     digest = next(iter(items))
-    path = FILES + digest + ".kld"
+    path = DICT_DIR + digest + ".kld"
     original = http.files[path]
     assert sha256(original).hexdigest() == digest
     del http.files[DICTS], http.etags[DICTS]
@@ -96,7 +90,7 @@ def exercise(root, worker, http):
     start = len(http.calls)
     assert publish() == "synced" and json.loads(http.files[DICTS])["items"] == items
     assert ("GET", path, 200) in http.calls[start:]
-    assert not any(m == "PUT" and p.startswith(FILES) and code < 300 for m, p, code in http.calls[start:])
+    assert not any(m == "PUT" and p.startswith(DICT_DIR) and p.endswith(".kld") and code < 300 for m, p, code in http.calls[start:])
     print("PASS orphaned uploads validated before reuse, damaged objects never published or overwritten")
 
     # Simulate a new device, never drag the original local dictionary IDs across.
@@ -125,7 +119,7 @@ def exercise(root, worker, http):
         http.files[DICTS] = json.dumps(dict(version=version, items=entries)).encode()
         before = len(http.calls)
         browse(good=False)
-        assert not any(path.startswith(FILES) for _, path, _ in http.calls[before:])
+        assert not any(path.startswith(DICT_DIR) and path.endswith(".kld") for _, path, _ in http.calls[before:])
         assert len(call("dictionary", action="list")["items"]) == 1
     http.files[DICTS] = original
     assert len(browse()["items"]) == 2

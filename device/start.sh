@@ -33,9 +33,24 @@ koreader_active() {
     return 1
 }
 
-# Check the model before holding a document launcher or creating a persistent
-# runtime. USB storage is normally noexec. The default path never runs this.
-light_model_supported() (
+# Apply the same exclusions to the document launcher, a forced light start and
+# the preference shown in Settings. Voyage also needs its PagePress device.
+light_policy_allows() {
+    [ ! -e "$ROOT/.strict-isolation" ] && [ ! -L "$ROOT/.strict-isolation" ] &&
+        [ ! -e /var/local/system/userpasswdenabled ] && [ ! -L /var/local/system/userpasswdenabled ]
+}
+
+light_model_supported() {
+    case "$1" in
+        ''|Touch2011|unknown|Unknown|KindleXMigu) return 1 ;;
+        Voyage) [ -c /dev/keypad ] && [ -r /dev/keypad ] ;;
+        *) return 0 ;;
+    esac
+}
+
+# Probe before holding a document launcher or creating a persistent runtime.
+# USB storage is normally noexec. The default path never runs this.
+light_probe_model() (
     abi=kindlepw2
     if [ -e /lib/ld-linux-armhf.so.3 ]; then abi=kindlehf; fi
     probe="$ROOT/bin/$abi/device-info"
@@ -45,8 +60,7 @@ light_model_supported() (
         cp "$probe" "$dir/probe" && chmod 700 "$dir/probe" || exit 1
         model=$("$dir/probe" --model) || exit 1
     fi
-    case "$model" in ''|Voyage|Touch2011|unknown|Unknown|KindleXMigu) exit 1 ;; esac
-    exit 0
+    printf '%s\n' "$model"
 )
 
 light_mode_requested() {
@@ -56,11 +70,30 @@ light_mode_requested() {
         '') [ -f "$PRIVATE/experimental-fast-start" ] && [ ! -L "$PRIVATE/experimental-fast-start" ] || return 1 ;;
         *) return 1 ;;
     esac
-    [ ! -e "$ROOT/.strict-isolation" ] && [ ! -L "$ROOT/.strict-isolation" ] || return 1
-    [ ! -e /var/local/system/userpasswdenabled ] && [ ! -L /var/local/system/userpasswdenabled ] || return 1
+    light_policy_allows || return 1
     [ ! -e "$GUARD/pending" ] && [ ! -L "$GUARD/pending" ] && [ ! -e "$PRIVATE/runs/active" ] || return 1
     pidof awesome >/dev/null 2>&1 || return 1
-    light_model_supported
+    LIGHT_MODEL=$(light_probe_model) || return 1
+    light_model_supported "$LIGHT_MODEL"
+}
+
+# Light isolation leaves the stock Voyage framework in charge of power events.
+# Check its availability at the point of use, after any wait for stock setup.
+voyage_power_supported() {
+    ( . "$RUNTIME/bin/power-guard.sh"; check_firmware ) &&
+        initctl status framework | grep -q '^framework start/running'
+}
+
+light_profile_supported() {
+    light_policy_allows && light_model_supported "$KL_CORE_DEVICE_MODEL" || return 1
+    [ "$KL_CORE_DEVICE_MODEL" = Voyage ] || return 0
+    [ "$KL_CORE_EINK_DRIVER" = classic ] && [ "$fsr" = 1 ] && [ -x "$bin/fsr-session" ]
+}
+
+light_mode_ready() {
+    [ "$LIGHT_REQ" = 1 ] && [ "$recovering" = 0 ] &&
+        [ "$LIGHT_MODEL" = "$KL_CORE_DEVICE_MODEL" ] && light_profile_supported || return 1
+    [ "$KL_CORE_DEVICE_MODEL" != Voyage ] || voyage_power_supported
 }
 
 wait_document_launcher() {
@@ -920,13 +953,6 @@ else
     fail 'cannot read Kindle hardware profile'
 fi
 export KL_CORE_DEVICE_MODEL KL_CORE_EINK_DRIVER KL_CORE_REVERSE_PAGE_KEYS KL_CORE_HAS_FRONTLIGHT
-case "$KL_CORE_DEVICE_MODEL" in
-    ''|Voyage|Touch2011|unknown|Unknown|KindleXMigu) ;;
-    *) if [ ! -e /var/local/system/userpasswdenabled ] && [ ! -L /var/local/system/userpasswdenabled ] &&
-          [ ! -e "$ROOT/.strict-isolation" ] && [ ! -L "$ROOT/.strict-isolation" ]; then
-           export KL_FAST_START_FILE="$PRIVATE/experimental-fast-start"
-       fi ;;
-esac
 export KL_COVER_STATE=''
 if [ "$KL_CORE_DEVICE_MODEL" = Voyage ]; then
     cover=/sys/devices/system/wario_hall/wario_hall0/hall_detect
@@ -953,9 +979,7 @@ if [ "$recovering" = 1 ]; then
     stage_runtime || fail 'cannot prepare the current native runtime'
 fi
 KL_LIGHT_MODE=0
-if [ "$LIGHT_REQ" = 1 ] && [ "$recovering" = 0 ] && [ -n "${KL_FAST_START_FILE:-}" ]; then
-    KL_LIGHT_MODE=1
-fi
+if light_mode_ready; then KL_LIGHT_MODE=1; fi
 export KL_LIGHT_MODE
 if [ "$KL_LIGHT_MODE" = 1 ]; then
     if [ "${KL_RUNTIME_CACHED:-0}" != 1 ]; then
@@ -996,8 +1020,7 @@ else
     if [ -e /var/local/system/userpasswdenabled ] || [ -L /var/local/system/userpasswdenabled ]; then
         : # Stock handles authentication after taking the display back.
     elif [ "$KL_CORE_DEVICE_MODEL" = Voyage ]; then
-        if ( . "$RUNTIME/bin/power-guard.sh"; check_firmware ) &&
-            initctl status framework | grep -q '^framework start/running'; then
+        if voyage_power_supported; then
             KL_CORE_FRAMEWORK_MODE=pause
             KL_CORE_NATIVE_SLEEP=1 KL_CORE_POWER_ROUTE=1
         fi
@@ -1011,6 +1034,11 @@ else
     if [ "$KL_CORE_NATIVE_SLEEP" = 1 ]; then KL_COVER_STATE=''; fi
 fi
 unset KL_LIGHT_FAST_DETACH
+# On Voyage both the strict pause path and the light path set native sleep
+# only after checking the firmware and framework. Hide the switch otherwise.
+if light_profile_supported && { [ "$KL_CORE_DEVICE_MODEL" != Voyage ] || [ "$KL_CORE_NATIVE_SLEEP" = 1 ]; }; then
+    export KL_FAST_START_FILE="$PRIVATE/experimental-fast-start"
+fi
 if [ ! -d "$ROOT/data" ] || [ -L "$ROOT/data" ] || [ -f "$ROOT/data/.legacy-imported" ] || [ -f "$ROOT/backups/.restore-pending" ]; then
     prepare_data >> "$PRIVATE/launch.log" 2>&1 || fail 'cannot prepare USB reading data'
 fi

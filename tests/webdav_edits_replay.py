@@ -1,7 +1,6 @@
 """Replay shelf, source and custom-cover edits with two independent Kindle states."""
 
 import argparse
-from base64 import b64decode
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,8 +9,8 @@ from tempfile import TemporaryDirectory
 from zlib import compress, crc32
 
 from source_replay import make_sources
-from webdav_annotations_replay import annotation, marks, server
-from webdav_replay import Device, ONLINE, PEER, THUMBNAILS
+from webdav_annotations_replay import RULES, annotation, marks, server
+from webdav_replay import BASE, Device, ONLINE, PEER, THUMBNAILS
 
 
 def png(shade):
@@ -77,13 +76,13 @@ def roundtrip(a, b, http):
     for d in a, b:
         row = next(r for r in d.require("sources") if r["source"] == file)
         assert row["name"] == "Renamed" and not row["enabled"], row
-    assert http.shelf_data[0]["sources"][first["bookSourceUrl"]]["searchUrl"] == changed["searchUrl"]
+    assert http.shelf_data[RULES][0][first["bookSourceUrl"]]["searchUrl"] == changed["searchUrl"]
     print("Rule update + offline toggle merged without renaming the book binding")
 
     assert b.require("delete_sources", sources=[file, other])["removed"] == 2
     sync(b)
     assert sync(a)["shelfData"]["removed"] == 2
-    assert not a.require("sources") and not http.shelf_data[0]["sources"] and a.shelf()
+    assert not a.require("sources") and not http.shelf_data[RULES][0] and a.shelf()
     assert a.require("import", sources=first)["added"] == 1
     sync(a)
     assert sync(b)["shelfData"]["sources"] == 1
@@ -117,7 +116,7 @@ def roundtrip(a, b, http):
     assert a.read(a.state / "covers" / name) == png(45)
     received = b.read(b.state / "covers" / name)
     assert unpack(">II", received[16:24]) == (360, 540)
-    assert received == b64decode(json.loads(http.covers[THUMBNAILS + sha256(received).hexdigest() + ".json"][1]))
+    assert received == http.covers[THUMBNAILS + sha256(received).hexdigest() + ".png"][1]
     assert not http.files and not http.cloud_files
     cover(b, cloud, 200)
     sync(b)
@@ -155,8 +154,8 @@ def retry_and_upgrade(root, worker):
         cover(a, one, 5)
         cover(a, two, 180)
         sync(a)
-        index = json.loads(http.covers["/dav/kindle-legado/legado/cover_edits_v1.json"][1])
-        path = THUMBNAILS + index[two["id"]]["value"] + ".json"
+        index = json.loads(http.covers[BASE+"Covers/changes.json"][1])
+        path = THUMBNAILS + index[two["id"]]["value"] + ".png"
         original = http.covers[path]
         prior = c.read(c.state / "covers" / (two["id"] + ".img"))
         http.covers[path] = (original[0], b'"AAAA"')
@@ -169,7 +168,7 @@ def retry_and_upgrade(root, worker):
 
         # Another writer removed the second book between our GET and PUT.
         a.require("remove_book", **ref(one))
-        path = "/dav/kindle-legado/legado/shelf_edits_v1.json"
+        path = BASE+"Sync/changes.json"
         http.edit_race = (path, {two["bindingId"]: {"revision": 1, "value": True}})
         flags = c.inbox / "webdav-sync.json"
         c.write(flags, b'{"library":false}')
@@ -213,7 +212,7 @@ def stale_sources(root, worker):
         assert b.require("sources")
         c.require("import", sources=dict(first, bookSourceName="Offline C"))
         assert sync(c)["shelfData"]["removed"] == 1
-        assert not c.require("sources") and not http.shelf_data[0]["sources"]
+        assert not c.require("sources") and not http.shelf_data[RULES][0]
         b.write(flags, b'{}')
         assert sync(b)["shelfData"]["removed"] == 1
         renamed = dict(first, bookSourceName="Different name")

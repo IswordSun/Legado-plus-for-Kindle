@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::{timeout, Duration};
 
+#[path = "kindle_dav_v2.rs"]
+pub(super) mod v2;
 const DOMAIN: &str = "library_v1";
 const SHELF_DOMAIN: &str = "shelf_data_v1";
 const ORDER_DOMAIN: &str = "shelf_order_v1";
@@ -276,24 +278,22 @@ async fn sync_shelf_order(dav: &WebDavClient, local: ShelfOrder) -> Result<Optio
     local.validate()?;
     timeout(Duration::from_secs(10), async {
         for _ in 0..4 {
-            let (order, validator) = match dav.get_versioned_domain(ORDER_DOMAIN, MAX_RESPONSE).await
-                .map_err(|error| dav_error(error, "WebDAV shelf order read failed"))? {
-                Some((value, validator)) => {
-                    let mut remote: ShelfOrder = serde_json::from_value(value)?;
+            let (remote, validator) = v2::read::<ShelfOrder>(dav, ORDER_DOMAIN, MAX_RESPONSE).await?;
+            let order = match remote {
+                Some(mut remote) => {
                     remote.validate()?;
-                    if !remote.merge(&local) { return Ok(Some(remote)); }
-                    (remote, Some(validator))
+                    if !remote.merge(&local) && !validator.legacy { return Ok(Some(remote)); }
+                    remote
                 }
                 None if local.books.is_empty() => return Ok(None),
                 None => {
                     check_base(dav).await?;
-                    (ShelfOrder { books: local.books.clone() }, None)
+                    ShelfOrder { books: local.books.clone() }
                 }
             };
             let bytes = serde_json::to_vec(&order)?;
             if bytes.len() > MAX_RESPONSE { return Err("WebDAV shelf order exceeds size limit".into()); }
-            if dav.put_versioned_domain(ORDER_DOMAIN, bytes, validator.as_ref()).await
-                .map_err(|error| dav_error(error, "WebDAV shelf order write failed"))? {
+            if v2::write(dav, ORDER_DOMAIN, bytes, &validator).await? {
                 return Ok(Some(order));
             }
         }
@@ -866,6 +866,7 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
         return Ok(json!({"status": "no_content"}));
     }
     if !progress.is_absolute() { return Err("invalid bookmark directory".into()); }
+    let directory = connection.android_directory().to_owned();
     let (dav, account) = connection.open()?;
     let library = async {
         if content.library {
@@ -939,6 +940,14 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
             json!({"status":"failed"})
         });
     }
+    if content.library && !background && !checkpoint {
+        // Do not delay opening a book, sleep or reader checkpoints.
+        match v2::migrate_books(state, &dav, &directory).await {
+            Ok(0) => (),
+            Ok(n) => result["migrated"] = json!(n),
+            Err(_) => result["migrationPending"] = true.into(),
+        }
+    }
     if assets {
         // Large uploads run only in the idle publisher, or on explicit sync.
         if background { result["resourcesPending"] = true.into(); }
@@ -949,28 +958,42 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
 
 type CoverIndex = BTreeMap<String, String>;
 
-async fn read_cover_index(dav: &WebDavClient) -> Result<(CoverIndex, Option<HeaderValue>)> {
-    let Some((value, etag)) = dav.get_versioned_domain(COVERS_DOMAIN, MAX_RESPONSE).await
-        .map_err(|error| dav_error(error, "WebDAV shelf cover index read failed"))? else {
-        return Ok((CoverIndex::new(), None));
-    };
-    let index: CoverIndex = serde_json::from_value(value)?;
+async fn read_cover_index(dav: &WebDavClient) -> Result<(CoverIndex, v2::Version)> {
+    let (old, version) = v2::read::<CoverIndex>(dav, COVERS_DOMAIN, MAX_RESPONSE).await?;
+    let index = old.unwrap_or_default();
     if index.iter().any(|(book, image)| !hex_id(book, 64) || !hex_id(image, 64)) {
         return Err("invalid WebDAV shelf cover index".into());
     }
-    Ok((index, Some(etag)))
+    if version.legacy {
+        for image in index.values().collect::<BTreeSet<_>>() { cloud_thumbnail(dav, image).await?; }
+    }
+    Ok((index, version))
+}
+
+async fn raw_thumbnail(dav: &WebDavClient, image: &str) -> Result<Option<Vec<u8>>> {
+    if !hex_id(image, 64) { return Err("invalid cover key".into()); }
+    let Some(mut response) = dav.plus_open("Covers", &[&format!("{image}.png")]).await
+        .map_err(|e| dav_error(e, "WebDAV cover read failed"))? else { return Ok(None); };
+    let mut data = Vec::new();
+    while let Some(chunk) = timeout(Duration::from_secs(10), response.chunk()).await?
+        .map_err(|_| "WebDAV cover interrupted")? {
+        if data.len() + chunk.len() > covers::SHARED_COVER_LIMIT { return Err("cover size limit".into()); }
+        data.extend_from_slice(&chunk);
+    }
+    if digest(&data) != image || !covers::valid_thumbnail(&data) { return Err("invalid WebDAV cover".into()); }
+    Ok(Some(data))
 }
 
 pub(super) async fn publish_cover(dav: &WebDavClient, bytes: &[u8]) -> Result<String> {
     let image = digest(bytes);
-    let domain = format!("cover_thumbnail_{image}");
-    let wire = serde_json::to_vec(&STANDARD.encode(bytes))?;
-    dav.put_versioned_domain(&domain, wire, None).await
+    if !covers::valid_thumbnail(bytes) { return Err("invalid WebDAV cover image".into()); }
+    dav.plus_upload("Covers", &format!("{image}.png"), bytes.to_vec().into(), bytes.len() as u64).await
         .map_err(|error| dav_error(error, "WebDAV cover thumbnail upload failed"))?;
+    raw_thumbnail(dav, &image).await?.ok_or("missing WebDAV cover after upload")?;
     Ok(image)
 }
 
-async fn save_cover_index(dav: &WebDavClient, mut index: CoverIndex, mut tag: Option<HeaderValue>,
+async fn save_cover_index(dav: &WebDavClient, mut index: CoverIndex, mut tag: v2::Version,
                           uploaded: &CoverIndex) -> Result<(CoverIndex, usize)> {
     // Preserve the value observed before the upload across ETag retries.
     let expected: CoverIndex = uploaded.keys().filter_map(|key|
@@ -983,11 +1006,10 @@ async fn save_cover_index(dav: &WebDavClient, mut index: CoverIndex, mut tag: Op
                 added += 1;
             }
         }
-        if added == 0 { return Ok((index, 0)); }
+        if added == 0 && !tag.legacy { return Ok((index, 0)); }
         let bytes = serde_json::to_vec(&index)?;
         if bytes.len() > MAX_RESPONSE { return Err("WebDAV shelf cover index exceeds size limit".into()); }
-        if dav.put_versioned_domain(COVERS_DOMAIN, bytes, tag.as_ref()).await
-            .map_err(|error| dav_error(error, "WebDAV shelf cover index write failed"))? {
+        if v2::write(dav, COVERS_DOMAIN, bytes, &tag).await? {
             return Ok((index, added));
         }
         (index, tag) = read_cover_index(dav).await?;
@@ -995,7 +1017,8 @@ async fn save_cover_index(dav: &WebDavClient, mut index: CoverIndex, mut tag: Op
     Err("WebDAV shelf cover index changed repeatedly".into())
 }
 
-pub(super) async fn cache_cloud_cover(dav: &WebDavClient, path: &Path, image: &str) -> Result<()> {
+pub(super) async fn cloud_thumbnail(dav: &WebDavClient, image: &str) -> Result<Vec<u8>> {
+    if let Some(data) = raw_thumbnail(dav, image).await? { return Ok(data); }
     let domain = format!("cover_thumbnail_{image}");
     let (value, _) = dav.get_versioned_domain(&domain, COVER_WIRE_LIMIT).await
         .map_err(|error| dav_error(error, "WebDAV cover thumbnail download failed"))?
@@ -1004,7 +1027,12 @@ pub(super) async fn cache_cloud_cover(dav: &WebDavClient, path: &Path, image: &s
     if digest(&bytes) != image || !covers::valid_thumbnail(&bytes) {
         return Err("invalid WebDAV cover thumbnail".into());
     }
-    save_bytes(path, &bytes)
+    publish_cover(dav, &bytes).await?;
+    Ok(bytes)
+}
+
+pub(super) async fn cache_cloud_cover(dav: &WebDavClient, path: &Path, image: &str) -> Result<()> {
+    save_bytes(path, &cloud_thumbnail(dav, image).await?)
 }
 
 // Local originals use their file hash. Online titles have no file, and their
@@ -1424,11 +1452,7 @@ async fn sync_shelf_data(core: &ReaderCore, state: &Path, dav: &WebDavClient, ac
     };
     let (remote, conflicts) = timeout(Duration::from_secs(25), async {
         for attempt in 0..4 {
-            let (remote, validator) = match dav.get_versioned_domain(SHELF_DOMAIN, MAX_SOURCE_IMPORT_BYTES).await
-                .map_err(|error| dav_error(error, "WebDAV shelf data read failed"))? {
-                Some((value, tag)) => (serde_json::from_value::<ShelfData>(value)?, Some(tag)),
-                None => (ShelfData::default(), None),
-            };
+            let (remote, version) = v2::shelf(dav).await?;
             if attempt > 0 || recheck_source_edits(&remote.sources, &source_snapshot, &baseline, &membership) {
                 // A peer can delete or restore a rule between the two GETs,
                 // or while we are trying to write the shelf with If-Match.
@@ -1443,11 +1467,9 @@ async fn sync_shelf_data(core: &ReaderCore, state: &Path, dav: &WebDavClient, ac
             merged.organization.merge(&organization);
             merged.organization.validate()?;
             let conflicts = merge_rules(&mut merged.sources, &source_snapshot, &baseline, &membership)?;
-            if remote == merged { return Ok((merged, conflicts)); }
-            let bytes = serde_json::to_vec(&merged)?;
-            if bytes.len() > MAX_SOURCE_IMPORT_BYTES { return Err("WebDAV shelf data exceeds size limit".into()); }
-            if dav.put_versioned_domain(SHELF_DOMAIN, bytes, validator.as_ref()).await
-                .map_err(|error| dav_error(error, "WebDAV shelf data write failed"))? { return Ok((merged, conflicts)); }
+            if (remote == merged && !version.migrating) || v2::save_shelf(dav, &version, &merged).await? {
+                return Ok((merged, conflicts));
+            }
         }
         Err::<(ShelfData, usize), Box<dyn Error>>("WebDAV shelf data changed repeatedly".into())
     }).await??;
@@ -1545,33 +1567,18 @@ async fn sync_connected(
     };
     let library = timeout(Duration::from_secs(25), async {
         for _ in 0..4 {
-            let (mut remote, validator): (Collection, _) = match dav.get_versioned_domain(DOMAIN, MAX_RESPONSE).await {
-                Ok(Some((value, validator))) => (serde_json::from_value(value)?, Some(validator)),
-                Ok(None) => {
-                    // A new account and a mistyped base path can both return 404 for the snapshot.
-                    check_base(dav).await?;
-                    (Collection::empty(), None)
-                }
-                Err(error) => return Err(dav_error(error, "WebDAV read failed")),
-            };
+            let (mut remote, version) = v2::library(dav).await?;
             remote.validate()?;
             let mut attempted = journal.attempted.clone();
-            if !merge(&mut remote, &shelf, &local, &journal, &mut attempted)? { return Ok(remote); }
+            if !merge(&mut remote, &shelf, &local, &journal, &mut attempted)? && !version.migrating { return Ok::<Collection, Box<dyn Error>>(remote); }
             remote.validate()?;
-            let bytes = serde_json::to_vec(&remote)?;
-            if bytes.len() > MAX_RESPONSE { return Err("WebDAV library exceeds size limit".into()); }
             // The server can commit the PUT even if the client never receives its response.
             let attempts_changed = attempted != journal.attempted;
             let previous = std::mem::replace(&mut journal.attempted, attempted);
             if attempts_changed { save(&journal_path, &journal)?; }
-            match dav.put_versioned_domain(DOMAIN, bytes, validator.as_ref()).await {
-                Ok(true) => return Ok(remote),
-                Ok(false) => {
-                    journal.attempted = previous;
-                    if attempts_changed { save(&journal_path, &journal)?; }
-                }
-                Err(error) => return Err(dav_error(error, "WebDAV write failed")),
-            }
+            if v2::save_library(dav, &version, &remote).await? { return Ok(remote); }
+            journal.attempted = previous;
+            if attempts_changed { save(&journal_path, &journal)?; }
         }
         Err(WebDavAccessError(StatusCode::PRECONDITION_FAILED, "PUT").into())
     });
@@ -1626,9 +1633,15 @@ async fn get_file(state: &Path, dav: &WebDavClient, filename: &str) -> Result<Op
 
 // Verifying an already uploaded book only needs its digest. Do not
 // occupy a second book's worth of free space on a nearly full device.
-pub(super) async fn matches_original(mut response: reqwest::Response, hash: &str, length: u64) -> Result<bool> {
-    if response.content_length().is_some_and(|size| size != length) { return Ok(false); }
-    let mut remaining = length;
+pub(super) async fn matches_original(response: reqwest::Response, hash: &str, length: u64) -> Result<bool> {
+    matches_bytes(response, hash, Some(length), length).await
+}
+
+async fn matches_bytes(mut response: reqwest::Response, hash: &str, expected: Option<u64>, limit: u64) -> Result<bool> {
+    if let Some(size) = response.content_length() {
+        if size == 0 || size > limit || expected.is_some_and(|n| n != size) { return Ok(false); }
+    }
+    let mut remaining = limit;
     let mut digest = Sha256::new();
     while let Some(chunk) = timeout(Duration::from_secs(15), response.chunk()).await?
         .map_err(|_| "WebDAV book verification interrupted")?
@@ -1637,7 +1650,7 @@ pub(super) async fn matches_original(mut response: reqwest::Response, hash: &str
         remaining = left;
         digest.update(&chunk);
     }
-    Ok(remaining == 0 && hex::encode(digest.finalize()) == hash)
+    Ok(remaining < limit && expected.is_none_or(|n| n == limit - remaining) && hex::encode(digest.finalize()) == hash)
 }
 
 async fn receive_file(state: &Path, response: reqwest::Response, filename: &str) -> Result<ReceivedBook> {
@@ -1725,18 +1738,6 @@ pub(super) fn file_body(file: File, length: u64) -> reqwest::Body {
     reqwest::Body::wrap_stream(stream)
 }
 
-async fn publish_book_filename(dav: &WebDavClient, hash: &str, filename: &str) -> Result<()> {
-    let domain = format!("book_file_{hash}");
-    for _ in 0..4 {
-        let existing = dav.get_versioned_domain(&domain, 1024).await
-            .map_err(|error| dav_error(error, "WebDAV cloud book location read failed"))?;
-        if existing.as_ref().is_some_and(|(value, _)| value.as_str() == Some(filename)) { return Ok(()); }
-        if dav.put_versioned_domain(&domain, serde_json::to_vec(filename)?, existing.as_ref().map(|(_, tag)| tag)).await
-            .map_err(|error| dav_error(error, "WebDAV cloud book location write failed"))? { return Ok(()); }
-    }
-    Err("WebDAV cloud book location changed repeatedly".into())
-}
-
 pub(super) async fn publish_originals(state: &Path, config: &Path) -> Result<Value> {
     let content = SyncContent::load(config)?;
     let Some(connection) = Connection::load(config)? else { return Ok(json!({"status":"unconfigured"})); };
@@ -1751,34 +1752,28 @@ pub(super) async fn publish_originals(state: &Path, config: &Path) -> Result<Val
     } else { None };
     if !content.library { return Ok(json!({"status":"synced","uploaded":0,"resources":resources})); }
     let path = state.join("kindle-webdav-originals.json");
-    let profile = digest(&serde_json::to_vec(&(account, &directory))?);
+    let profile = digest(&serde_json::to_vec(&("v2", account, &directory))?);
     let (stored, mut published): (String, BTreeSet<String>) = load(&path, MAX_RESPONSE)?.unwrap_or_default();
     if stored != profile { published.clear(); }
     let books = read_shelf(state)?;
     let mut uploaded = 0;
+    let names = v2::filenames(&dav).await?;
     for book in books.iter().filter(|book| book.binding.source == local_books::SOURCE && !book.cloud_only) {
         let hash = local_books::book_hash(&book.binding.book_url)?;
         if published.contains(hash) { continue; }
-        let location = dav.get_versioned_domain(&format!("book_file_{hash}"), 1024).await
-            .map_err(|error| dav_error(error, "WebDAV cloud book location read failed"))?;
-        if !location.is_some_and(|(value, _)| value.as_str().is_some_and(|filename|
-            android_books::safe_segment(filename) && android_books::format(filename).is_some()))
-        {
-            let mut result = android_books::upload_original(state, &dav, &directory, hash, &book.name).await?;
-            if result["status"] == "name_conflict" {
-                let limit = book.name.floor_char_boundary(200.min(book.name.len()));
-                let title = format!("{}-{}", &book.name[..limit], &hash[..12]);
-                result = android_books::upload_original(state, &dav, &directory, hash, &title).await?;
-            }
+        if !names.contains_key(hash) {
+            let result = android_books::upload_original(state, &dav, hash, &book.name).await?;
             if !matches!(result["status"].as_str(), Some("uploaded" | "already_uploaded")) { continue; }
             let filename = result["file"].as_str().ok_or("missing cloud book filename")?;
-            publish_book_filename(&dav, hash, filename).await?;
+            v2::register(&dav, hash, filename).await?;
             uploaded += 1;
         }
         published.insert(hash.into());
         save(&path, &(&profile, &published))?;
     }
+    let migrated = v2::migrate_books(state, &dav, &directory).await?;
     let mut result = json!({"status":"synced", "uploaded":uploaded});
+    if migrated > 0 { result["migrated"] = json!(migrated); }
     if let Some(resources) = resources { result["resources"] = resources; }
     Ok(result)
 }
@@ -1795,24 +1790,20 @@ async fn download_book(state: &Path, dav: &WebDavClient, directory: &str, book: 
     -> Result<&'static str>
 {
     let hash = local_books::book_hash(&book.binding.book_url)?;
-    let domain = format!("book_file_{hash}");
-    if let Some((location, _)) = dav.get_versioned_domain(&domain, 1024).await
-        .map_err(|error| dav_error(error, "WebDAV cloud book location read failed"))? {
-        let filename = location.as_str().filter(|filename| android_books::safe_segment(filename))
-            .ok_or("invalid WebDAV cloud book location")?;
-        let extension = android_books::format(filename).ok_or("unsupported WebDAV cloud book type")?;
-        if let Some(incoming) = shared_book(state, dav, directory, filename).await? {
+    if let Some(name) = v2::filenames(dav).await?.get(hash) {
+        if let Some(response) = dav.plus_open("Books", &[name]).await
+            .map_err(|e| dav_error(e, "WebDAV book download failed"))? {
+            let incoming = receive_file(state, response, name).await?;
             if incoming.hash != hash { return Ok("invalid_file"); }
-            local_books::import_download(state, incoming.open()?, hash, extension, &book.name, temporary)?;
+            let ext = android_books::format(name).ok_or("invalid file type")?;
+            local_books::import_download(state, incoming.open()?, hash, ext, &book.name, temporary)?;
             return Ok("downloaded");
         }
     }
-    for extension in local_books::SYNC_EXTENSIONS {
-        if let Some(incoming) = get_file(state, dav, &format!("{hash}.{extension}")).await? {
-            if incoming.hash != hash { return Ok("invalid_file"); }
-            local_books::import_download(state, incoming.open()?, hash, extension, &book.name, temporary)?;
-            return Ok("downloaded");
-        }
+    if let Some((incoming, ext)) = v2::old_book(state, dav, directory, hash).await? {
+        if incoming.hash != hash { return Ok("invalid_file"); }
+        local_books::import_download(state, incoming.open()?, hash, ext, &book.name, temporary)?;
+        return Ok("downloaded");
     }
     Ok("not_uploaded")
 }
@@ -1822,17 +1813,12 @@ async fn download_book(state: &Path, dav: &WebDavClient, directory: &str, book: 
 pub(super) async fn opening_domain<T: serde::de::DeserializeOwned>(dav: &WebDavClient, domain: &str)
     -> Result<Option<T>>
 {
-    let response = timeout(Duration::from_millis(350),
-        dav.get_versioned_domain_as::<T>(domain, 1024 * 1024)).await??;
-    Ok(response.map(|(value, _)| value))
+    let (response, _) = timeout(Duration::from_millis(350), v2::read(dav, domain, 1024 * 1024)).await??;
+    Ok(response)
 }
 
 async fn opening_anchor(dav: &WebDavClient, binding: &str, book: &BookBinding) -> Result<Option<Anchor>> {
-    let Some(mut remote) = opening_domain::<Collection>(dav, DOMAIN).await? else { return Ok(None); };
-    remote.books.retain(|id, _| id == binding);
-    remote.validate()?;
-    Ok(remote.books.remove(binding).filter(|row| row.binding.same_book(book) && row.positions.len() == 1)
-        .and_then(|row| row.positions.into_values().next()))
+    timeout(Duration::from_millis(350), v2::opening(dav, binding, book)).await?
 }
 
 // Only accept an unambiguous successor of the last position acknowledged on
@@ -1940,11 +1926,11 @@ pub(super) async fn transfer_book(
             book.binding.validate()?;
             if book.binding.id()? != binding { return Err("book source changed".into()); }
             let hash = local_books::book_hash(&book.binding.book_url)?;
-            let result = android_books::upload_original(state, &dav, &directory, hash, &book.name).await?;
+            let result = android_books::upload_original(state, &dav, hash, &book.name).await?;
             if !matches!(result["status"].as_str(), Some("uploaded" | "already_uploaded")) { return Ok(result); }
             if content.library {
                 let filename = result["file"].as_str().ok_or("missing cloud book filename")?;
-                if let Err(error) = publish_book_filename(&dav, hash, filename).await {
+                if let Err(error) = v2::register(&dav, hash, filename).await {
                     eprintln!("WebDAV cloud book location: {error}");
                     published = false;
                 }

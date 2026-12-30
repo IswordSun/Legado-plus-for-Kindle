@@ -6,16 +6,17 @@ from io import StringIO
 import json
 import time
 
-from android_formats_guest import make_book
-from android_webdav_guest import Dav, LIBRARY, server
+from urllib.parse import quote, unquote
+from android_formats_guest import make_book, NAMES
+from android_webdav_guest import ANNOTATIONS, BASE, Dav, RESOURCES, server
 from android_webdav_replay import ENTRY, PACKAGE, adb, phone, verify_emulator
 from android_companion_replay import reverse
 
 RAW = make_book('epub')
 HASH = sha256(RAW).hexdigest()
-ORIGINAL = '/dav/legado/books/' + HASH + '.epub'
-LOCATOR = LIBRARY.replace('library_v1', 'book_file_' + HASH)
-MEMBERSHIP = LIBRARY.replace('library_v1', 'shelf_edits_v1')
+ORIGINAL = BASE + 'Books/' + NAMES['epub'] + '.epub'
+LOCATOR = RESOURCES
+MEMBERSHIP = BASE + 'Sync/changes.json'
 
 
 class Interrupted(Dav):
@@ -23,7 +24,7 @@ class Interrupted(Dav):
 
     def send_header(self, name, value):
         if (name.lower() == 'connection' and self.server.fault == 'reuse'
-                and self.command == 'PUT' and self.path == ORIGINAL):
+                and self.command == 'PUT' and unquote(self.path) == ORIGINAL):
             # Reproduce the old fixture's HTTP/1.0 response without signaling close.
             return
         super().send_header(name, value)
@@ -31,7 +32,7 @@ class Interrupted(Dav):
     def finish(self):
         try:
             if (self.server.fault in ('reuse', 'close') and getattr(self, 'command', '') == 'PUT'
-                    and self.path == ORIGINAL):
+                    and unquote(self.path) == ORIGINAL):
                 # Leave the complete 201 response untouched but delay the FIN as
                 # a proxy can. Only inspect the next request line, never headers.
                 time.sleep(.05)
@@ -40,7 +41,7 @@ class Interrupted(Dav):
                     line = self.rfile.readline(512).split()
                 except OSError:
                     line = []
-                self.server.reused = line[:2] == [b'PUT', LOCATOR.encode()]
+                self.server.reused = line[:2] == [b'GET', quote(ORIGINAL).encode()]
                 self.server.fault = None
         finally:
             super().finish()
@@ -65,7 +66,7 @@ class Interrupted(Dav):
     def reply(self, status, body=b'', **headers):
         http = self.server
         if self.command == 'PUT' and status == 201 and (
-            (self.path == ORIGINAL and http.fault in ('file', 'corrupt')) or
+            (unquote(self.path) == ORIGINAL and http.fault in ('file', 'corrupt')) or
             (self.path == LOCATOR and http.fault == 'locator-ack')
         ):
             assert self.headers.get('If-None-Match') == '*'
@@ -93,7 +94,7 @@ def run(case, baseline):
         if case == 'first':
             assert dav.fault is None
             assert dav.trace.count(('GET', MEMBERSHIP)) == (1 if baseline else 2), dav.trace
-            assert ('GET', LIBRARY.replace('library_v1', 'annotations_v1'), 404) in dav.calls
+            assert ('GET', ANNOTATIONS, 404) in dav.calls
             print('PASS membership interruption, GET attempts:', dav.trace.count(('GET', MEMBERSHIP)))
             return
         adb('shell', '-T', 'run-as', PACKAGE, 'tee', 'files/sample.epub', data=RAW)
@@ -102,17 +103,17 @@ def run(case, baseline):
             until = time.monotonic() + 2
             while dav.fault and time.monotonic() < until:
                 time.sleep(.02)
-            print('locator PUT observed on original HTTP/1.0 socket:', dav.reused)
+            print('verification GET observed on original HTTP/1.0 socket:', dav.reused)
             assert dav.reused == (case == 'reuse')
         assert dav.fault is None
         assert dav.trace.count(('PUT', ORIGINAL)) == 1, dav.trace
         if expect:
             assert dav.files[ORIGINAL] == RAW
-            assert json.loads(dav.files[LOCATOR]) == HASH + '.epub'
+            assert json.loads(dav.files[LOCATOR])['books'][HASH] == NAMES['epub'] + '.epub'
             assert dav.trace.count(('PUT', LOCATOR)) == (2 if case == 'locator' else 1), dav.trace
         else:
             assert LOCATOR not in dav.files
-        assert dav.trace.count(('GET', ORIGINAL)) == int(not baseline and case in ('file', 'corrupt'))
+        assert dav.trace.count(('GET', ORIGINAL)) == int(not baseline and case != 'busy')
         print('PASS', case, 'original PUTs: 1, original GETs:', dav.trace.count(('GET', ORIGINAL)),
               'locator PUTs:', dav.trace.count(('PUT', LOCATOR)), 'published:', LOCATOR in dav.files)
 

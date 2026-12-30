@@ -4,6 +4,7 @@ import re
 from urllib.parse import urlsplit
 
 import android_switch_replay as editions
+from android_webdav_guest import catalog_with_positions
 from android_online_replay import HTML, PHONE_NOTE, QUOTES, Edition, Sites
 from android_sources_replay import initialize, phone, reverse, server, source, sources
 from android_webdav_guest import Dav, LIBRARY
@@ -127,7 +128,7 @@ def exercise(dav):
     assert duplicate["source"] == file and duplicate["bookUrl"] == url + query, duplicate
     shelf(dav, mobile)
     phone(dav, "sync")
-    records = json.loads(dav.files[LIBRARY])["books"]
+    records = catalog_with_positions(dav)
     assert set(records) == {key} and records[key]["binding"] == expected and not records[key]["positions"], records
     print("PASS fallback, relative TOC, query preservation, explicit confirmation and saved source priority", flush=True)
 
@@ -138,7 +139,7 @@ def exercise(dav):
     assert hits == [(SECOND, "/book/retry" + query), (SECOND, "/toc/retry?v=1")], hits
     shelf(dav, mobile)
     phone(dav, "sync")
-    assert json.loads(dav.files[LIBRARY])["books"] == records
+    assert catalog_with_positions(dav) == records
     dav.broken = None
     print("PASS empty saved-source catalogue did not fall back to another binding", flush=True)
 
@@ -151,7 +152,7 @@ def exercise(dav):
     assert stale == [(FIRST, "/book/account"), (FIRST, "/toc/account?v=1")], stale
     phone(dav, "connect", auto=False, groups=True, sources=True)
     shelf(dav, mobile)
-    assert json.loads(dav.files[LIBRARY])["books"] == records
+    assert catalog_with_positions(dav) == records
     assert not dav.leaks and all(path.startswith(("/book/", "/toc/")) for _, path in dav.hits), dav.hits
     print("PASS stale previews after source disable and account removal could not add a book or change progress")
 

@@ -1,10 +1,10 @@
 """Real Android manager and sync code, synthetic rules, isolated lab package only."""
 import json
 from android_companion_replay import reverse
-from android_groups_large import LargeShelfDav, MIB, LIMIT, install
-from android_sources_faults import restart, scopes
+from android_groups_large import LargeShelfDav, MIB, LIMIT, rules, install, LEGACY
+from android_sources_faults import restart, scopes, replace
 from android_sources_replay import SHELF, initialize, phone, source, sources
-from android_webdav_guest import server
+from android_webdav_guest import server, GROUPS
 
 
 def limits(dav):
@@ -16,9 +16,16 @@ def limits(dav):
     # readable on disk. Only return metadata for these requests to avoid testing
     # the lab JSON bridge's capacity instead of the production code.
     for size in (5*MIB, LIMIT):
-        raw = install(dav, org, size)
+        raw = install(dav, org, size, sources_first=size==LIMIT)
+        before = dav.files[LEGACY]
+        with dav.lock:
+            dav.files.pop(SHELF, None)
+            dav.etags.pop(SHELF, None)
         start = len(dav.calls)
         phone(dav, "sync")
+        assert [p for m,p,_ in dav.calls[start:] if m=="PUT"] == [SHELF]
+        assert GROUPS not in dav.files and before == dav.files[LEGACY]
+        start = len(dav.calls)
         restart()
         phone(dav, "sync")
         assert all(method == "GET" for method, _, _ in dav.calls[start:])
@@ -30,18 +37,18 @@ def limits(dav):
     source(dav, "enable", urls=[url], enabled=False, brief=True)
     now = json.loads(dav.files[SHELF])
     before[url]["enabled"] = False
-    assert now["sources"] == before and now["organization"] == org
+    assert now == before and GROUPS not in dav.files
     assert [p for m, p, _ in dav.calls[start:] if m == "PUT"] == [SHELF]
     print("PASS single toggle in a full document kept all script strings and large numbers")
     saved = dav.files[SHELF]
-    install(dav, org, LIMIT+1)
+    with dav.lock:
+        replace(dav, SHELF, rules(LIMIT+1))
     start = len(dav.calls)
     assert "上限" in phone(dav, "sync", expect=False)["status"]
     restart()
     assert all(m == "GET" for m, _, _ in dav.calls[start:])
-    from android_groups_faults import replace
     with dav.lock:
-        replace(dav, saved)
+        replace(dav, SHELF, saved)
     phone(dav, "sync")
     assert saved == dav.files[SHELF] and all(m == "GET" for m, _, _ in dav.calls[start:])
     print("PASS oversized file did not displace the on-device copy")

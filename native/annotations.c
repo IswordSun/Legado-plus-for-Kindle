@@ -4,7 +4,7 @@
 #include "reader_match.h"
 #include "reader_chrome.h"
 #include "text_projection.h"
-#include "display.h"
+#include "menu_controls.h"
 #include "ui/clipboard.h"
 #include "ui/text_keyboard.h"
 
@@ -653,12 +653,13 @@ static marks_layout arrange(const kl_annotations *marks, const kl_core_reader *r
     if (rows < 1) rows = 1;
     int row_height = available / rows;
     int pager = list ? footer : footer - button - gap;
+    int secondary = (marks->choosing_format ? 3 : 2) * button;
     marks_layout layout = {
         .panel = {0, top, w, h - top},
-        .title = {margin, top, inner - 2 * button, button},
-        .close = {w - margin - 2 * button, top + gap / 2, 2 * button, button - gap},
-        .export = {w - margin - 4*button - gap, top + gap/2, 2*button, button - gap},
-        .markdown = {w - margin - 7*button - 2*gap, top + gap/2, 3*button, button - gap},
+        .title = {margin, top, inner, button},
+        .close = kl_menu_back_box(unit, top, button + gap),
+        .export = {w - margin - 2*button, top + gap, 2*button, button - gap},
+        .markdown = {w - margin - 2*button - gap - secondary, top + gap, secondary, button - gap},
         .unit = unit, .row_count = (size_t)rows,
         .field = {margin, top + 2 * button + 3 * gap, inner - gap - 2 * button, button},
         .clear = {w - margin - 2 * button, top + 2 * button + 3 * gap, 2 * button, button},
@@ -889,21 +890,20 @@ static int draw_list(kl_annotations *marks, painter *p, const marks_layout *g, c
     int choosing = marks->choosing_format;
     int recover = marks->damaged_original && !searching && !choosing;
     char caption[64];
-    snprintf(caption, sizeof(caption), "导出 %zu 条", count);
-    kl_core_ui_box title = g->title;
     if (recover) {
-        if (marks->incomplete) snprintf(caption, sizeof(caption), "文件不完整 · 只读预览");
-        else snprintf(caption, sizeof(caption), "异常 %zu 条 · 只读预览", marks->invalid_entries);
+        if (marks->incomplete) snprintf(caption, sizeof(caption), "只读 · 文件不完整");
+        else snprintf(caption, sizeof(caption), "只读 · 异常 %zu 条", marks->invalid_entries);
     }
-    title.w = (choosing || recover ? g->markdown.x : g->export.x) - title.x - 8;
-    const char *heading = choosing ? caption : marks->export_notice ? marks->export_notice : recover ? caption : "阅读笔记";
-    if (kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, choosing || recover || marks->export_notice ? 30 : 40)) ||
-        kl_ellipsized_label(p, title, heading, 0, 22) ||
+    int side = choosing || recover ? p->w - g->markdown.x + kl_core_ui_unit(g->unit, 10) : 0;
+    kl_core_ui_box title = kl_menu_title_box(p->w, g->close, side);
+    const char *heading = choosing ? "导出格式" : marks->export_notice ? marks->export_notice : recover ? caption : "阅读笔记";
+    if (kl_menu_heading(p, g->unit, g->close, NULL, searching || choosing ? "取消" : KL_MENU_BACK) ||
+        kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, choosing || recover || marks->export_notice ? 30 : 39)) ||
+        kl_ellipsized_label(p, title, heading, 1, 0) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, 30)) ||
         (choosing && button(p, g->markdown, "Markdown")) ||
         (recover && button(p, g->markdown, "恢复")) ||
-        (!searching && count && button(p, g->export, choosing ? "TXT" : "导出")) ||
-        button(p, g->close, searching || choosing ? "取消" : "关闭")) return -1;
+        (!searching && count && button(p, g->export, choosing ? "TXT" : "导出"))) return -1;
     for (int i = 0; i < KL_MARK_KINDS; ++i) {
         char caption[48];
         snprintf(caption, sizeof(caption), "%s %zu", kind_names[i], marks->totals[i]);
@@ -971,8 +971,7 @@ static int draw_item(kl_annotations *marks, painter *p, const marks_layout *g, c
     snprintf(title, sizeof(title), "%s%s%s", kind, *name ? " · " : "", name);
     if (entry->note[0]) snprintf(text, sizeof(text), "%s\n\n原文摘录\n%s", entry->note, entry->quote);
     else snprintf(text, sizeof(text), "%s", entry->quote[0] ? entry->quote : "书签所在位置暂无文字");
-    if (kl_ellipsized_label(p, g->title, marks->notice ? marks->notice : title, 0, 22) ||
-        button(p, g->close, marks->from_list ? "返回" : "关闭") ||
+    if (kl_menu_heading(p, g->unit, g->close, marks->notice ? marks->notice : title, KL_MENU_BACK) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, 34)) ||
         kl_reader_draw_text_page(p, g->detail, text, &marks->detail_page, &marks->detail_pages) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, 30))) return -1;
@@ -1000,7 +999,7 @@ static int draw_recovery(const kl_annotations *marks, painter *p, const marks_la
     snprintf(summary, sizeof(summary), "将恢复本书全部 %zu 条可读标注。", marks->count);
     kl_core_ui_box line = g->quote;
     if (kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, 38)) ||
-        label(p, g->title, "恢复阅读笔记", 0, 22) ||
+        label(p, g->title, "恢复阅读笔记", 1, 0) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g->unit, 30)) ||
         label(p, line, summary, 0, 22)) return -1;
     line.y += line.h;
@@ -1043,8 +1042,7 @@ int kl_annotations_draw(kl_annotations *marks, kl_core_reader *reader, kl_core_e
         kl_core_ui_box note = layout.note;
         int inset = kl_core_ui_unit(p.w, 15);
         note.x += inset; note.w -= 2*inset;
-        result = label(&p, layout.title, marks->notice ? marks->notice : "笔记", 0, 22) ||
-                 button(&p, layout.close, "取消") ||
+        result = kl_menu_heading(&p, layout.unit, layout.close, marks->notice ? marks->notice : "笔记", "取消") ||
                  preview_label(&p, layout.quote, preview, NULL, 83) ||
                  kl_input_label(&p, note, kl_core_text_input_query(&marks->input)) ||
                  (marks->keyboard ?

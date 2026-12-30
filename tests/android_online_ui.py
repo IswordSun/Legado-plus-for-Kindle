@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from android_webdav_guest import PROGRESS
 from android_groups_ui import PACKAGE, adb, cards, control, tap
 from android_online_replay import Edition, HTML, Sites
 from android_sources_replay import initialize, phone, reverse, server, source, sources
@@ -52,11 +53,12 @@ def wait_cloud(dav, edition, *, read=False):
     while time.monotonic() < until:
         with dav.lock:
             books = json.loads(dav.files[LIBRARY])["books"] if LIBRARY in dav.files else {}
+            anchors = json.loads(dav.files[PROGRESS])["books"] if PROGRESS in dav.files else {}
             marks = json.loads(dav.files[ANNOTATIONS])["books"] if ANNOTATIONS in dav.files else {}
         if edition.key in books:
             row = books[edition.key]
             assert row["binding"] == edition.binding and row["name"] == BOOK, row
-            positions = row.get("positions", {})
+            positions = anchors.get(edition.key, {})
             if not read:
                 assert not positions, "adding a book should not set its position"
                 return

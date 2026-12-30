@@ -1,9 +1,9 @@
 """Verify shelf filters against two editions on LegadoLab and four loopback Kindles."""
-import json
 import re
 
+from android_webdav_guest import catalog_with_positions
 from android_online_replay import (
-    HTML, JSON, LIBRARY, PHONE_NOTE, PW6_NOTE, QUOTES, Edition, phone, source, sources,
+    HTML, JSON, PHONE_NOTE, PW6_NOTE, QUOTES, Edition, phone, source, sources,
 )
 from android_online_ui import INTRO
 from android_shelf_detail_ui import DetailsSite, OTHER_INTRO
@@ -44,7 +44,7 @@ def roundtrip(dav, guests):
     phone(dav, "sync", id=first.mobile)
     assert check(first, "在线", "未读")["intro"] == INTRO
     phone(dav, "online", action="participate", id=first.mobile, enabled=False)
-    assert not json.loads(dav.files[LIBRARY])["books"][first.key]["positions"]
+    assert not catalog_with_positions(dav)[first.key]["positions"]
     first.read_phone(dav, 1)
     phone(dav, "edit", id=first.mobile, index=1, quote=QUOTES[1], note=PHONE_NOTE)
     first.check_phone(check(first, "在线", "在读", False), 1, {1: PHONE_NOTE})

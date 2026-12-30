@@ -15,7 +15,7 @@ from xml.sax.saxutils import escape
 
 from large_epub_replay import make_book
 from source_replay import request
-from webdav_replay import Dav, binding_id
+from webdav_replay import CLOUD_FILES, LOCATIONS, Dav, binding_id
 
 
 ROOT = "/dav/阅读/books/"
@@ -76,6 +76,8 @@ class AndroidDav(Dav):
             self.respond(201)
 
     def do_GET(self):
+        if self.path == LOCATIONS:
+            return super().do_GET()
         if not self.authorize():
             return
         path = unquote(self.path)
@@ -97,6 +99,8 @@ class AndroidDav(Dav):
         self.respond(200, body, **{"Content-Length": len(data), "Content-Type": "application/octet-stream"})
 
     def do_PUT(self):
+        if self.path == LOCATIONS:
+            return super().do_PUT()
         if not self.authorize():
             return
         path = unquote(self.path)
@@ -190,12 +194,15 @@ def verify(worker, temp, server):
     fields = {"id": book["id"], "binding": book["bindingId"]}
     uploaded = remote("upload_android_book", **fields)
     assert uploaded["status"] == "uploaded"
-    path = ROOT + uploaded["file"]
+    path = CLOUD_FILES + uploaded["file"]
     assert server.files[path] == ORIGINAL
     assert server.puts[-1] == (path, "*")
     assert remote("upload_android_book", **fields)["status"] == "already_uploaded"
     server.files[path] = b"different original"
-    assert remote("upload_android_book", **fields)["status"] == "name_conflict"
+    conflict = remote("upload_android_book", **fields)
+    assert conflict["status"] == "uploaded" and conflict["file"] != uploaded["file"]
+    assert server.files[CLOUD_FILES + conflict["file"]] == ORIGINAL
+    assert json.loads(server.locations[LOCATIONS][1])["books"][sha256(ORIGINAL).hexdigest()] == conflict["file"]
     assert server.files[path] == b"different original"
     assert not any("bookProgress" in path or "kindle-legado" in path for path in server.gets)
 
@@ -209,7 +216,7 @@ def verify(worker, temp, server):
     assert require("content", source="local-book", url=toc[-1]["url"])["body"] == "第二章 大书\n末尾"
     del server.files[ROOT + "大书.txt"]
     uploaded = remote("upload_android_book", id=novel["id"], binding=novel["bindingId"])
-    assert uploaded["status"] == "uploaded" and server.files[ROOT + uploaded["file"]] == large
+    assert uploaded["status"] == "uploaded" and server.files[CLOUD_FILES + uploaded["file"]] == large
 
     # Splitting long chapters is local to the reader. A WebDAV round trip
     # must keep the book identity and the publisher's original archive.
@@ -222,16 +229,17 @@ def verify(worker, temp, server):
     [entry] = [b for b in require("shelf") if b["bookUrl"] == url]
     del server.files[ROOT + epub.name]
     uploaded = remote("upload_android_book", id=entry["id"], binding=entry["bindingId"])
-    assert uploaded["status"] == "uploaded" and server.files[ROOT + uploaded["file"]] == original
+    assert uploaded["status"] == "uploaded" and server.files[CLOUD_FILES + uploaded["file"]] == original
     print("EPUB round trip preserved original bytes after local chapter splitting")
 
     server.collections.update({"/dav/legado/", "/dav/legado/books/", "/dav/books/"})
     server.files["/dav/legado/books/默认书库.txt"] = ORIGINAL
     server.files["/dav/books/直接使用服务器地址.txt"] = ORIGINAL
     config.write_text(json.dumps({key: value for key, value in settings.items() if key != "androidProgress"}))
-    assert remote("list_android_books", folder=[], offset=0)["rows"] == [{"name": "默认书库.txt", "directory": False}]
+    new = {name[len(CLOUD_FILES):] for name in server.files if name.startswith(CLOUD_FILES)}
+    assert {b["name"] for b in remote("list_android_books", folder=[], offset=0)["rows"]} == new | {"默认书库.txt"}
     config.write_text(json.dumps({**settings, "androidProgress": {"directory": ""}}))
-    assert remote("list_android_books", folder=[], offset=0)["rows"] == [{"name": "直接使用服务器地址.txt", "directory": False}]
+    assert {b["name"] for b in remote("list_android_books", folder=[], offset=0)["rows"]} == new | {"直接使用服务器地址.txt"}
 
     config.write_text(json.dumps({**settings, "password": "incorrect"}))
     assert response("list_android_books", config=str(config), folder=[], offset=0)["errorCode"] == "WEBDAV_AUTH_FAILED"
@@ -259,7 +267,8 @@ def verify_download_all(worker, temp, server):
     command = [str(worker), str(state)]
     response = request(command, "download_all_cloud_books", config=str(config), folder=[])
     assert response == {"ok": True, "result": {"status": "complete", "downloaded": 17, "alreadyLocal": 0, "failed": 1}}, response
-    assert set(server.gets) == set(expected) | {ROOT + "破损.txt"}
+    legacy = set(expected) | {ROOT + "破损.txt"}
+    assert set(server.gets) == legacy | {CLOUD_FILES + p[len(ROOT):] for p in legacy}, server.gets
     shelf = request(command, "shelf")["result"]
     assert len(shelf) == 17 and not any(row.get("cloudOnly") for row in shelf)
     [installed] = [row for row in shelf if row["id"] == book["id"]]

@@ -9,7 +9,7 @@ import time
 from urllib.parse import unquote
 
 from android_webdav_replay import (
-    LIBRARY,
+    PROGRESS,
     NAME,
     PACKAGE,
     QUOTES,
@@ -69,8 +69,8 @@ def encoded(obj):
 
 def positions(dav):
     with dav.lock:
-        (record,) = json.loads(dav.files[LIBRARY])["books"].values()
-        return record["positions"]
+        (record,) = json.loads(dav.files[PROGRESS])["books"].values()
+        return record
 
 
 def candidate(index, quote):
@@ -86,12 +86,12 @@ def candidate(index, quote):
 
 
 def install(dav, versions):
-    library = json.loads(dav.files[LIBRARY])
-    (record,) = library["books"].values()
-    record["positions"] = versions
+    library = json.loads(dav.files[PROGRESS])
+    (key,) = library["books"]
+    library["books"][key] = versions
     raw = encoded(library)
-    dav.files[LIBRARY] = raw
-    dav.etags[LIBRARY] = "revision-" + sha256(raw).hexdigest()
+    dav.files[PROGRESS] = raw
+    dav.etags[PROGRESS] = "revision-" + sha256(raw).hexdigest()
 
 
 class Concurrent(Dav):
@@ -100,7 +100,7 @@ class Concurrent(Dav):
         # GET and PUT so the client has to reconsider its decision on retry.
         if (
             self.command == "PUT"
-            and path == LIBRARY
+            and path == PROGRESS
             and self.server.advance is not None
         ):
             install(self.server, self.server.advance)
@@ -153,10 +153,10 @@ def cloud(dav, guests):
     scroll_to(NAME)
     displayed("选择阅读进度", QUOTES[1], QUOTES[2])
     select(QUOTES[2])
-    dav.stale_once(LIBRARY)
+    dav.stale_once(PROGRESS)
     tap("保留进度")
     displayed("已保存阅读进度")
-    assert ("PUT", LIBRARY, 412) in dav.calls[start:]
+    assert ("PUT", PROGRESS, 412) in dav.calls[start:]
     assert not any(
         method == "GET" and unquote(p) == path for method, p, _ in dav.calls[start:]
     )
@@ -211,7 +211,7 @@ def local(dav):
     assert [
         code
         for method, path, code in dav.calls[start:]
-        if method == "PUT" and path == LIBRARY
+        if method == "PUT" and path == PROGRESS
     ] == [412]
     check_position(phone(dav, "snapshot"), 1)
     press(NAME)

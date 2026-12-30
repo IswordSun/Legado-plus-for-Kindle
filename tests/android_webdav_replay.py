@@ -14,11 +14,10 @@ import time
 
 os.environ["KL_PLUS_LAB"] = "1"
 from android_companion_replay import adb, verify_emulator, PACKAGE, ENTRY, control
-from android_webdav_guest import NAME, NOTE, URL, QUOTES, OFFSETS, LIBRARY, device, server
+from android_webdav_guest import NAME, NOTE, URL, QUOTES, OFFSETS, BASE, LIBRARY, PROGRESS, ANNOTATIONS, device, server
 from webdav_edits_replay import png
 
-ANNOTATIONS = LIBRARY.replace("library_v1", "annotations_v1")
-EVIDENCE = Path(".build/lifecycle-evidence/webdav-phase2")
+EVIDENCE = Path(".build/lifecycle-evidence/webdav-v2")
 PHONE_NOTE = "手机记下的地址"
 OTHER = "第一章 晨雾\n\n从星港出发的邮船驶向远方。\n第二章 归来\n\n收到了灯塔的来信。\n"
 OTHER_URL = "local://" + hashlib.sha256(OTHER.encode()).hexdigest()
@@ -28,6 +27,14 @@ def snap(name):
     time.sleep(.5)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     (EVIDENCE / (name + ".png")).write_bytes(adb("exec-out", "screencap", "-p"))
+
+
+def menu():
+    # The paged reader hides both bars by default, including after closing Notes.
+    from android_groups_ui import nodes
+    if not any(n.get("content-desc") == "书签与笔记" for n, _ in nodes()):
+        adb("shell", "input", "tap", "420", "815")
+    control("书签与笔记")
 
 
 def phone(http, op, id=URL, expect=True, **params):
@@ -61,15 +68,15 @@ def cover_and_removal(kindle, dav):
     result = kindle.require("set_shelf_cover", inbox=path, edit=dict(action="choose", name="lab.png"), **ref)
     assert result["status"] == "saved", result
     kindle.sync()
-    cover_id = json.loads(dav.files[LIBRARY.replace("library_v1", "cover_edits_v1")])[ref["binding"]]["value"]
+    cover_id = json.loads(dav.files[BASE + "Covers/changes.json"])[ref["binding"]]["value"]
     before = len(dav.calls)
     phone(dav, "sync")
-    thumbnail = ("GET", LIBRARY.replace("library_v1", "cover_thumbnail_"+cover_id), 200)
+    thumbnail = ("GET", BASE + "Covers/" + cover_id + ".png", 200)
     until = time.monotonic()+8
     while thumbnail not in dav.calls[before:] and time.monotonic()<until:
         time.sleep(.1)
     assert thumbnail in dav.calls[before:], dav.calls[before:]
-    assert all("/books/" not in p for m,p,_ in dav.calls[before:] if m=="GET")
+    assert all("/books/" not in p.lower() for m,p,_ in dav.calls[before:] if m=="GET")
     kindle.require("remove_book", **ref)
     kindle.sync()
     assert "name" not in phone(dav, "sync", id=OTHER_URL)
@@ -108,22 +115,25 @@ def run(args):
         print("PW2 -> Android: cloud shelf, UTF-8 position, bookmark and note", flush=True)
         if args.ui:
             control(NAME, tap=True)
+            control("第一章 夜航")
+            menu()
             control("下载到本机")
             snap("android-online")
             control("书签与笔记", tap=True)
             snap("android-note")
             control("关闭", tap=True)
+            menu()
             control("下载到本机", tap=True)
             control("已下载")
-            adb("shell", "input", "keyevent", "BACK")
+            control("书架", tap=True)
             time.sleep(1)
         assert not phone(dav, "state" if args.ui else "keep")["temporary"]
-        dav.stale_once(LIBRARY)
+        dav.stale_once(PROGRESS)
         dav.stale_once(ANNOTATIONS)
         second = phone(dav, "edit", index=1, quote=QUOTES[1], note=PHONE_NOTE)
         check_position(second, 1)
         assert len(second["marks"]) == 4
-        for path in (LIBRARY, ANNOTATIONS):
+        for path in (PROGRESS, ANNOTATIONS):
             assert ("PUT", path, 412) in dav.calls
         for kindle in (pw3, kv):
             kindle.receive()
@@ -202,22 +212,26 @@ def run(args):
             control("书架", tap=True)
             snap("android-shelf")
             control(NAME, tap=True)
+            menu()
             snap("android-reader")
             control("书签与笔记", tap=True)
             snap("android-marks")
             control("关闭", tap=True)
-            control("下一章", tap=True)
-            control("第二章 钟楼")
-            control("下一章", tap=True)
-            control("第三章 归帆")
+            # The closing dialog can still consume taps. Wait for the reading
+            # surface before sending exactly one edge tap per single-page chapter.
+            control("第一章 夜航")
+            before = len(dav.calls)
+            for chapter in ("第二章 钟楼", "第三章 归帆"):
+                adb("shell", "input", "tap", "732", "805")
+                control(chapter)
+            menu()
             control("添加书签", tap=True)
             control("移除书签")
-            before = len(dav.calls)
-            adb("shell", "input", "keyevent", "BACK")
+            control("书架", tap=True)
             until = time.monotonic()+12
             while time.monotonic()<until:
                 if all(any(m=="PUT" and p==path and s<300 for m,p,s in dav.calls[before:])
-                       for path in (LIBRARY, ANNOTATIONS)):
+                       for path in (PROGRESS, ANNOTATIONS)):
                     break
                 time.sleep(.2)
             else:

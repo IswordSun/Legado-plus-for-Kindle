@@ -294,18 +294,14 @@ pub(super) async fn exchange(state: &Path, progress: &Path, dav: &WebDavClient, 
     let Some(snapshot) = capture(state, progress, account)? else { return Ok(Some(json!({"status":"deferred"}))); };
     let remote = timeout(Duration::from_secs(25), async {
         for _ in 0..4 {
-            let (mut remote, tag) = match dav.get_versioned_domain(DOMAIN, MAX_SOURCE_IMPORT_BYTES).await
-                .map_err(|error| sync::dav_error(error, "WebDAV annotations read failed"))? {
-                Some((value, tag)) => (serde_json::from_value::<Collection>(value)?, Some(tag)),
-                None => (Collection::empty(), None),
-            };
+            let (old, version) = sync::v2::read::<Collection>(dav, DOMAIN, MAX_SOURCE_IMPORT_BYTES).await?;
+            let mut remote = old.unwrap_or_else(Collection::empty);
             remote.validate()?;
-            if !merge(&mut remote, &snapshot)? { return Ok(remote); }
+            if !merge(&mut remote, &snapshot)? && !version.legacy { return Ok(remote); }
             remote.validate()?;
             let bytes = serde_json::to_vec(&remote)?;
             if bytes.len() > MAX_SOURCE_IMPORT_BYTES { return Err("WebDAV annotation collection exceeds size limit".into()); }
-            if dav.put_versioned_domain(DOMAIN, bytes, tag.as_ref()).await
-                .map_err(|error| sync::dav_error(error, "WebDAV annotations write failed"))? { return Ok(remote); }
+            if sync::v2::write(dav, DOMAIN, bytes, &version).await? { return Ok(remote); }
         }
         Err::<Collection, Box<dyn Error>>("WebDAV annotations changed repeatedly".into())
     }).await??;

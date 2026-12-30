@@ -34,7 +34,7 @@ static menu_layout arrange_menu(const kl_core_reader *reader, int directory, kl_
     int minimum = h * KL_CORE_READER_HEADER_BOTTOM / 1872;
     if (top < minimum) top = minimum;
     if (bar > top) bar = top;
-    int nav = kl_core_ui_unit(w, 157), inside = w - 2 * inset;
+    int inside = w - 2 * inset;
     int tool = kl_core_ui_unit(w, 105), tool_x = w - inset - (offline ? 5 : 4) * tool;
     int button_height = kl_core_ui_unit(w, 117);
     int y = h - button_height - 2 * gap;
@@ -46,7 +46,7 @@ static menu_layout arrange_menu(const kl_core_reader *reader, int directory, kl_
         .script = {tool_x + 2 * tool, 0, tool, bar},
         .reviews = {tool_x + 3 * tool, 0, tool, bar},
         .download = {tool_x + 4 * tool, 0, offline ? tool : 0, bar},
-        .leave = {inset, 0, nav, bar},
+        .leave = kl_menu_back_box(w, 0, bar),
         .panel = {0, y, w, h - y},
         .dock = {inset, entry, inside, button_height},
         .directory = {inset, entry, directory ? action : 0, button_height},
@@ -102,15 +102,14 @@ static note_layout arrange_note(const kl_core_reader *reader, kl_note_kind kind)
     int gap = kl_core_ui_unit(compact ? unit : w, compact ? 12 : 20);
     int button = kl_core_ui_unit(compact ? unit : w, compact ? 58 : 66);
     int inner = w - 2 * inset, footer = h - gap - button;
-    int label_top = compact ? y : y + 2 * gap;
-    int body_top = label_top + button + gap;
-    int save_width = kind >= KL_NOTE_ADD_WORD ? kl_core_ui_unit(w, 218) : 0;
+    int header = kl_core_ui_unit(unit, 94);
+    int body_top = y + header + gap;
+    int save_width = kind >= KL_NOTE_ADD_WORD ? kl_core_ui_unit(unit, 204) : 0;
     return (note_layout){
         .panel = {0, y, w, h - y},
-        .title = {inset, label_top, compact ? inner - button : inner - save_width, button},
-        .save = {w - inset - save_width, label_top, save_width, button},
-        .close = compact ? (kl_core_ui_box){w - inset - button, y, button, button} :
-                          (kl_core_ui_box){w / 2 - button, y, 2 * button, 2 * gap},
+        .title = {inset, y, inner, header},
+        .save = {w - inset - save_width, y + (header - button) / 2, save_width, button},
+        .close = kl_menu_back_box(unit, y, header),
         .body = {inset, body_top, inner, footer - gap - body_top},
         .previous = {inset, footer, inner / 3, button},
         .count = {inset + inner / 3, footer, inner / 3, button},
@@ -176,13 +175,12 @@ int kl_reader_note_draw(kl_core_reader *reader, uint8_t *pixels, int stride, con
     int result;
     fill(&p, (kl_core_ui_box){0, top, p.w, p.h - top}, 255);
     fill(&p, (kl_core_ui_box){0, note.panel.y, p.w, 2}, INK);
-    int rule_y = kind == KL_NOTE_FOOTNOTE ? note.title.y + note.title.h : note.body.y - kl_core_ui_unit(p.w, 10);
-    fill(&p, (kl_core_ui_box){0, rule_y, p.w, 1}, LINE);
-    int x = note.close.x + note.close.w / 2, y = note.close.y + note.close.h / 2;
-    int arm = kl_core_ui_unit(p.w, kind == KL_NOTE_FOOTNOTE ? 15 : 26), drop = kl_core_ui_unit(p.w, 6);
-    stroke(&p, x - arm, y, x, y + drop, INK, 3);
-    stroke(&p, x, y + drop, x + arm, y, INK, 3);
-    result = label(&p, note.title, title, 0, INK) || kl_reader_draw_text_page(&p, note.body, text, page, pages);
+    fill(&p, (kl_core_ui_box){0, note.title.y + note.title.h, p.w, 1}, LINE);
+    int scale = p.w < p.h ? p.w : p.h;
+    kl_core_ui_box heading = kl_menu_title_box(p.w, note.close, note.save.w ? p.w - note.save.x + 8 : 0);
+    result = kl_menu_heading(&p, scale, note.close, NULL, KL_MENU_BACK) ||
+             kl_ellipsized_label(&p, heading, title, 1, INK) ||
+             kl_reader_draw_text_page(&p, note.body, text, page, pages);
     if (!result && note.save.w) {
         int saved = kind == KL_NOTE_SAVED_WORD;
         const char *caption = saved ? "已入生词本" : kind == KL_NOTE_RETRY_WORD ? "重试保存" : "加入生词本";

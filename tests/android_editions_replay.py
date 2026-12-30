@@ -166,7 +166,7 @@ def roundtrip(dav, guests):
     editions(dav, a, winner, 7, a, b, c)
     assert set(json.loads(dav.files[LIBRARY])["books"]) == {a.key, b.key, c.key}
     assert {a.key, b.key} <= set(json.loads(dav.files[ANNOTATIONS])["books"])
-    assert not dav.leaks and not any("/books/" in path for _, path, _ in dav.calls)
+    assert not dav.leaks and not any("/books/" in path.lower() for _, path, _ in dav.calls)
     print("PASS same revision converged by selection ID, unioned three members and kept both annotation pairs")
 
 

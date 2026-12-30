@@ -10,6 +10,7 @@ from zipfile import ZipFile
 from PIL import Image
 
 from android_covers_replay import COVERS, sample, server, thumbnail
+from android_webdav_guest import V1
 from webdav_edits_replay import Local, sync
 
 
@@ -63,11 +64,13 @@ def check(kind, worker, legacy):
         previous = cache.read_bytes()
         device.worker[0] = str(legacy)
         assert sync(device)["covers"]["published"] == 1
-        gray = json.loads(dav.files[COVERS])[key]
-        assert thumbnail(dav, gray)[25] == 0
+        backup = dav.files[V1 + "shelf_covers_v1.json"]
+        gray = json.loads(backup)[key]
         device.worker[0] = str(worker)
         result = sync(device)
         assert result["covers"]["published"] == 1, result
+        assert thumbnail(dav, gray)[25] == 0
+        assert dav.files[V1 + "shelf_covers_v1.json"] == backup
         check_color(thumbnail(dav, json.loads(dav.files[COVERS])[key]))
         assert cache.read_bytes() == previous
         assert sync(device)["covers"]["published"] == 0
