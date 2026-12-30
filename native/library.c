@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -9147,6 +9148,16 @@ int kl_library_run(kl_core_eink *display, kl_core_input *input, const char *font
                        thumb_disk_hits, thumb_disk_misses);
                 fflush(stdout);
                 logged_startup = 1;
+                const char *iso = getenv("KL_LIGHT_ISOLATE_READY");
+                if (iso && iso[0]) {
+                    FILE *rf = fopen(iso, "wb");
+                    if (rf) fclose(rf);
+                }
+                (void)setpriority(PRIO_PROCESS, 0, 0);
+                if (power->system.opened && !power->system.awake_only && !power->system.activity_ms) {
+                    long long now_ms = mono_ms();
+                    if (now_ms > 0) (void)kl_core_power_activity(&power->system, (uint64_t)now_ms);
+                }
             }
             kl_shelf_controls_visible(&ui.controls, ui.controls_visible);
             if (confirm_upgrade && ui.shelf_loaded) {

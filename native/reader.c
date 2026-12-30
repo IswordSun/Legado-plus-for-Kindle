@@ -4156,6 +4156,15 @@ static long long reader_mono_ms(void) {
     return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
 }
 
+static void release_isolate_ready(void) {
+    const char *iso = getenv("KL_LIGHT_ISOLATE_READY");
+    if (iso && iso[0]) {
+        FILE *rf = fopen(iso, "wb");
+        if (rf) fclose(rf);
+    }
+    (void)setpriority(PRIO_PROCESS, 0, 0);
+}
+
 static int run_library(reading *app, kl_core_eink *display, kl_core_input *input, int cover, kl_auto_sync *sync, kl_power *power,
                        kl_shelf_cache *cache) {
     int own_cache = (cache == NULL);
@@ -4228,6 +4237,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     const char *model = getenv("KL_CORE_DEVICE_MODEL");
     if (!model || !getenv("KL_CORE_EINK_DRIVER")) {
         fputs("the Kindle session must provide its preflight model and display driver\n", stderr);
+        release_isolate_ready();
         return -1;
     }
     app->ppi = kl_core_device_model_ppi(model);
@@ -4239,12 +4249,16 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     }
     struct sigaction action = {.sa_handler = terminate};
     sigemptyset(&action.sa_mask);
-    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return -1;
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) {
+        release_isolate_ready();
+        return -1;
+    }
     kl_shelf_cache *cache = app->inbox ? kl_shelf_cache_create() : NULL;
     if (cache) kl_shelf_cache_prewarm(cache, app->program, app->worker_state);
     kl_core_eink display;
     if (kl_core_eink_open(&display)) {
         kl_shelf_cache_close(cache);
+        release_isolate_ready();
         return -1;
     }
     long long t_eink = reader_mono_ms();
@@ -4260,6 +4274,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
         fputs("32-bit display requires grayscale render buffers\n", stderr);
         kl_core_eink_close(&display);
         kl_shelf_cache_close(cache);
+        release_isolate_ready();
         return -1;
     }
     display.defer_text = buffered && display.driver == KL_CORE_DRIVER_CLASSIC && !strcmp(model, "Paperwhite3");
@@ -4267,6 +4282,7 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
     if (kl_core_input_open(&input, display.xres, display.yres)) {
         kl_core_eink_close(&display);
         kl_shelf_cache_close(cache);
+        release_isolate_ready();
         return -1;
     }
     long long t_in = reader_mono_ms();
@@ -4286,9 +4302,11 @@ static int run_reader(reading *app, const char *text, size_t length, const char 
         kl_worker_close(&sync.worker);
         kl_worker_close(&sync.originals_worker);
     } else if (result >= 0) {
+        release_isolate_ready();
         result = open_reading(app, text, length, display.xres, display.yres);
         if (!result) result = read_pages(app, &display, &input, cover, 0, &power);
     }
+    release_isolate_ready();
     kl_shelf_cache_close(cache);
     kl_core_power_close(&power.system);
     if (cover >= 0) close(cover);

@@ -9,6 +9,7 @@ PRIVATE=/var/local/kindle-legado
 GUARD=/var/run/kindle-legado-session
 
 fail() {
+    [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || :
     printf 'Kindle-Legado: %s\n' "$1" >&2
     exit 1
 }
@@ -32,6 +33,33 @@ koreader_active() {
     return 1
 }
 
+light_mode_requested() {
+    case "${1:-}" in ''|--smoke-test) ;; *) return 1 ;; esac
+    [ "${KL_ISOLATION_MODE:-light}" != strict ] || return 1
+    [ ! -f "$ROOT/.strict-isolation" ] || return 1
+    [ ! -e /var/local/system/userpasswdenabled ] && [ ! -L /var/local/system/userpasswdenabled ] || return 1
+    [ ! -f "$GUARD/pending" ] && [ ! -d "$PRIVATE/runs/active" ] || return 1
+    pidof awesome >/dev/null 2>&1 || return 1
+    return 0
+}
+
+wait_document_launcher() {
+    remaining=50
+    while pidof sh_integration_launcher >/dev/null 2>&1; do
+        if [ "$remaining" -le 0 ]; then
+            echo "Kindle-Legado: document launcher is still active"
+            return 1
+        fi
+        if usleep 100000 2>/dev/null; then
+            remaining=$((remaining - 1))
+        else
+            sleep 1
+            remaining=$((remaining - 10))
+        fi
+    done
+    echo "Kindle-Legado: document launcher released the screen"
+}
+
 case "${1:-}" in
     '') limit=0 ;;
     --smoke-test) limit=45 ;;
@@ -45,8 +73,12 @@ case "${1:-}" in
 esac
 [ "$#" -le 1 ] || fail 'too many arguments'
 [ "$(id -u)" = 0 ] || fail 'KUAL root execution is required'
-[ ! -L "$PRIVATE" ] && mkdir -p "$PRIVATE" && [ "$(stat -c %u "$PRIVATE")" = 0 ] && chmod 700 "$PRIVATE" ||
-    fail 'cannot prepare private state'
+if [ -d "$PRIVATE" ] && [ ! -L "$PRIVATE" ] && [ "$(stat -c %u "$PRIVATE")" = 0 ]; then
+    :
+else
+    [ ! -L "$PRIVATE" ] && mkdir -p "$PRIVATE" && [ "$(stat -c %u "$PRIVATE")" = 0 ] && chmod 700 "$PRIVATE" ||
+        fail 'cannot prepare private state'
+fi
 
 type setsid >/dev/null 2>&1 && type flock >/dev/null 2>&1 ||
     fail 'missing session tools'
@@ -62,6 +94,57 @@ fi
 flock -n 9 || fail 'another Kindle-Legado session is active'
 
 if [ "${KL_DOCUMENT_LAUNCH:-}" = 1 ]; then
+    # Light isolation can isolate awesome immediately without waiting for
+    # Scriptlets to tear down and return to Home. Strict mode waits first.
+    if light_mode_requested "${1:-}"; then
+        isolate_dir=
+        isolate_ready=
+        if [ "${KL_LIGHT_HOLD_SCRIPTLET:-1}" = 1 ]; then
+            isolate_dir="/var/run/kindle-legado-isolate.$$"
+            rm -rf "$isolate_dir" 2>/dev/null || :
+            if mkdir -m 700 "$isolate_dir" 2>/dev/null; then
+                isolate_ready="$isolate_dir/ready"
+            else
+                isolate_dir=
+            fi
+        fi
+        nice_prefix=
+        nice_boost=0
+        cpu_count=1
+        if [ -r /proc/cpuinfo ]; then
+            cpu_count=$(awk '/^processor[[:space:]]*:/ { n++ } END { print n + 0 }' /proc/cpuinfo 2>/dev/null || echo 1)
+        fi
+        if [ "${cpu_count:-1}" -ge 2 ] && nice -n -8 true 2>/dev/null; then
+            nice_prefix='nice -n -8'
+            nice_boost=1
+        fi
+        setsid $nice_prefix sh -c '
+            trap "" HUP
+            ready=$1
+            boost=$2
+            shift 2
+            if [ -n "$ready" ]; then
+                export KL_LIGHT_ISOLATE_READY="$ready"
+                export KL_LIGHT_RELEASE_ON_FRAME=1
+            fi
+            export KL_LIGHT_NICE_BOOST="$boost"
+            export KL_LIGHT_AWESOME_SEEN=1
+            read -r up _ </proc/uptime 2>/dev/null || up=?
+            echo "Kindle-Legado: light isolation detached without waiting for document launcher uptime=$up"
+            export KL_DOCUMENT_LAUNCH=resume
+            export KL_LIGHT_FAST_DETACH=1
+            exec /bin/sh "$@"
+        ' sh "$isolate_ready" "$nice_boost" "$ROOT/start.sh" "$@" >> "$PRIVATE/launch.log" 2>&1 </dev/null &
+        if [ -n "$isolate_ready" ]; then
+            wait_i=0
+            while [ "$wait_i" -lt 175 ] && [ ! -f "$isolate_ready" ]; do
+                usleep 20000 2>/dev/null || sleep 1
+                wait_i=$((wait_i + 1))
+            done
+            rm -rf "$isolate_dir" 2>/dev/null || :
+        fi
+        exit 0
+    fi
     # Scriptlets stops its host and refreshes stock after the document exits.
     setsid sh -c '
         trap "" HUP
@@ -85,6 +168,8 @@ if [ "${KL_DOCUMENT_LAUNCH:-}" = 1 ]; then
     exit 0
 fi
 unset KL_DOCUMENT_LAUNCH
+read -r _kl_up_enter _ </proc/uptime 2>/dev/null || _kl_up_enter=?
+trap '[ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || :' EXIT
 
 target=kindlepw2
 if [ -e /lib/ld-linux-armhf.so.3 ]; then target=kindlehf; fi
@@ -124,7 +209,12 @@ if [ -e /var/run/weread-session/pending ]; then
     fail 'another reading session requires recovery'
 fi
 # Avoid simultaneous display and input ownership on devices with another reader.
-if koreader_active || pidof weread_ui > /dev/null 2>&1 ||
+if [ ! -f /mnt/us/koreader/koreader.sh ] && [ ! -f /var/tmp/koreader.sh ]; then
+    if pidof reader.lua weread_ui >/dev/null 2>&1 ||
+       [ -e /mnt/us/weread/runs/active ] || [ -e /mnt/us/wrdev/runs/active ]; then
+        fail 'another reading application is active'
+    fi
+elif koreader_active || pidof weread_ui > /dev/null 2>&1 ||
     [ -e /mnt/us/weread/runs/active ] || [ -e /mnt/us/wrdev/runs/active ]; then
     fail 'another reading application is active'
 fi
@@ -220,7 +310,13 @@ stage_worker_background() {
     need_kib=$(( (bytes + 4095) / 4096 * 4 + 1024 ))
     free_kib=$(df -Pk "$RUNTIME" 2>/dev/null | awk 'NR == 2 { print $4 }')
     cp_cmd=cp
-    command -v nice >/dev/null 2>&1 && cp_cmd='nice -n 10 cp'
+    if command -v nice >/dev/null 2>&1; then
+        if [ "${KL_LIGHT_NICE_BOOST:-0}" = 1 ]; then
+            cp_cmd='nice -n 18 cp'
+        else
+            cp_cmd='nice -n 10 cp'
+        fi
+    fi
     if [ -n "$free_kib" ] && [ "$free_kib" -ge "$need_kib" ] &&
         $cp_cmd "$src" "$tmp" 2>/dev/null && chmod 700 "$tmp" && mv "$tmp" "$final"; then
         return 0
@@ -516,12 +612,152 @@ if [ -z "${1:-}" ] && [ "$recovering" = 0 ] && [ ! -L "$update" ] && [ -d "$upda
 fi
 # End application update transaction.
 
-if [ "$recovering" = 0 ] || [ ! -x "$bin/framework-session" ]; then
-    # USB user storage can be mounted noexec. Stage only the selected ABI and
-    # its helpers on executable storage. Fonts and inbox files stay on USB.
-    stage_runtime || fail 'cannot prepare native runtime'
+stage_cached_runtime() {
+    KL_RUNTIME_CACHED=0
+    [ "$RUNTIME" != "$ROOT" ] && [ -z "${KL_CORE_RELEASE_TEST_FS:-}" ] || return 1
+    CACHE_RT="$PRIVATE/cached-runtime"
+    [ ! -L "$CACHE_RT" ] || return 1
+    set -- "$ROOT/start.sh" "$ROOT/preflight.sh"
+    for name in $scripts $power_scripts; do
+        [ -r "$ROOT/bin/$name" ] || return 1
+        set -- "$@" "$ROOT/bin/$name"
+    done
+    for name in $executables kindle-worker; do
+        [ -r "$ROOT/bin/$target/$name" ] || return 1
+        set -- "$@" "$ROOT/bin/$target/$name"
+    done
+    for name in kindle-mobi kindle-pages; do
+        [ -f "$ROOT/bin/$target/$name" ] && set -- "$@" "$ROOT/bin/$target/$name"
+    done
+    manifest_sig=$(stat -Lc %s:%Y "$@" 2>/dev/null) || return 1
+    manifest_sig="v2|$target|$manifest_sig"
+    if [ -d "$CACHE_RT" ] && [ ! -L "$CACHE_RT" ] &&
+       [ "$(stat -c %u "$CACHE_RT" 2>/dev/null || echo 1)" = 0 ] &&
+       [ -f "$CACHE_RT/.manifest" ] && [ ! -L "$CACHE_RT/.manifest" ] &&
+       [ "$(cat "$CACHE_RT/.manifest" 2>/dev/null || :)" = "$manifest_sig" ] &&
+       [ -x "$CACHE_RT/bin/$target/kindle-legado" ] &&
+       [ -x "$CACHE_RT/bin/$target/kindle-worker" ] &&
+       [ -r "$CACHE_RT/bin/kindle-session.sh" ]; then
+        RUNTIME="$CACHE_RT"
+        bin="$RUNTIME/bin/$target"
+        KL_RUNTIME_CACHED=1
+        return 0
+    fi
+    free_kib=$(df -Pk "$PRIVATE" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [ -n "$free_kib" ] && [ "$free_kib" -ge 65536 ] || return 1
+    stage_dir="${CACHE_RT}.stage"
+    rm -rf "$stage_dir" || return 1
+    if (
+        set -e
+        staged_bin="$stage_dir/bin/$target"
+        mkdir -p "$staged_bin"
+        probe="$stage_dir/.exec-probe"
+        printf '#!/bin/sh\nexit 0\n' > "$probe"
+        chmod 700 "$probe"
+        "$probe" >/dev/null 2>&1
+        rm -f "$probe"
+        set --
+        for name in $scripts $power_scripts; do set -- "$@" "$ROOT/bin/$name"; done
+        cp "$@" "$stage_dir/bin/" && chmod 700 "$stage_dir/bin/"*
+        cp "$ROOT/preflight.sh" "$ROOT/start.sh" "$stage_dir/"
+        set --
+        for name in $executables kindle-worker; do set -- "$@" "$ROOT/bin/$target/$name"; done
+        if [ -f "$ROOT/bin/$target/kindle-mobi" ]; then set -- "$@" "$ROOT/bin/$target/kindle-mobi"; fi
+        cp "$@" "$staged_bin/" && chmod 700 "$staged_bin/"*
+        if [ -f "$ROOT/bin/$target/kindle-pages" ]; then
+            RUNTIME="$CACHE_RT"
+            write_pages_wrapper "$staged_bin"
+        fi
+        (umask 077; printf '%s\n' "$manifest_sig" > "$stage_dir/.manifest")
+        chmod 600 "$stage_dir/.manifest"
+    ); then
+        rm -rf "$CACHE_RT" && mv "$stage_dir" "$CACHE_RT" || { rm -rf "$stage_dir"; return 1; }
+        RUNTIME="$CACHE_RT"
+        bin="$RUNTIME/bin/$target"
+        KL_RUNTIME_CACHED=1
+        return 0
+    fi
+    rm -rf "$stage_dir"
+    return 1
+}
+
+light_preflight() {
+    mkdir -p "$KL_RUNTIME_TMP" && chmod 700 "$KL_RUNTIME_TMP" || return 1
+    pf_dir="$KL_RUNTIME_TMP/pf.$$"
+    rm -rf "$pf_dir" && mkdir -p "$pf_dir" || return 1
+    ( lipc-get-prop -s com.lab126.powerd state > "$pf_dir/power" 2>/dev/null; printf '%s\n' "$?" > "$pf_dir/power.rc" ) 9>&- &
+    ( lipc-get-prop -i com.lab126.powerd preventScreenSaver > "$pf_dir/prevss" 2>/dev/null; printf '%s\n' "$?" > "$pf_dir/prevss.rc" ) 9>&- &
+    ( initctl status lab126_gui > "$pf_dir/gui" 2>/dev/null; printf '%s\n' "$?" > "$pf_dir/gui.rc" ) 9>&- &
+    ( sh "$RUNTIME/bin/usb-state.sh" --storage-safe > "$pf_dir/storage" 2>/dev/null; printf '%s\n' "$?" > "$pf_dir/storage.rc" ) 9>&- &
+    ( initctl status framework_setup > "$pf_dir/setup" 2>&1 || : ) 9>&- &
+    volumd_ok=1
+    pidof volumd >/dev/null 2>&1 || volumd_ok=0
+    wait
+    power_rc=$(cat "$pf_dir/power.rc" 2>/dev/null || echo 1)
+    power=$(cat "$pf_dir/power" 2>/dev/null || :)
+    prevss_rc=$(cat "$pf_dir/prevss.rc" 2>/dev/null || echo 1)
+    prevss=$(cat "$pf_dir/prevss" 2>/dev/null || :)
+    gui_rc=$(cat "$pf_dir/gui.rc" 2>/dev/null || echo 1)
+    gui=$(cat "$pf_dir/gui" 2>/dev/null || :)
+    storage_rc=$(cat "$pf_dir/storage.rc" 2>/dev/null || echo 1)
+    storage=$(cat "$pf_dir/storage" 2>/dev/null || :)
+    setup_status=$(cat "$pf_dir/setup" 2>/dev/null || :)
+    rm -rf "$pf_dir"
+    [ "$power_rc" = 0 ] || return 1
+    [ "$power" = active ] || { printf 'kindle-legado light preflight: Kindle is not awake (%s)\n' "$power" >> "$PRIVATE/launch.log"; return 1; }
+    [ "$gui_rc" = 0 ] || return 1
+    case "$gui" in 'lab126_gui start/running'*) ;; *) printf 'kindle-legado light preflight: stock GUI not ready (%s)\n' "$gui" >> "$PRIVATE/launch.log"; return 1 ;; esac
+    [ "$volumd_ok" = 1 ] || { printf 'kindle-legado light preflight: volumd not running\n' >> "$PRIVATE/launch.log"; return 1; }
+    [ "$storage_rc" = 0 ] || return 1
+    [ "$storage" = 0 ] || { printf 'kindle-legado light preflight: storage exported or unavailable\n' >> "$PRIVATE/launch.log"; return 1; }
+    KL_LIGHT_PREV_SS=
+    if [ "$prevss_rc" = 0 ]; then
+        case "$prevss" in 0|1) KL_LIGHT_PREV_SS=$prevss ;; esac
+    fi
+    export KL_LIGHT_PREV_SS
+    case "$setup_status" in
+        'framework_setup stop/waiting'|*'Unknown job: framework_setup')
+            read -r up _ </proc/uptime 2>/dev/null || up=?
+            printf 'light_preflight=pass model=%s cached=%s prevss=%s t_enter=%s t_pf0=%s uptime=%s\n' "$KL_CORE_DEVICE_MODEL" "$KL_RUNTIME_CACHED" "${KL_LIGHT_PREV_SS:-?}" "${_kl_up_enter:-?}" "${_kl_up_pf0:-?}" "$up" >> "$PRIVATE/launch.log"
+            KL_LIGHT_PREFLIGHT_OK=1
+            export KL_LIGHT_PREFLIGHT_OK
+            return 0
+            ;;
+        *)
+            KL_PREFLIGHT_PROFILE_VERIFIED="$PROFILE_VERIFIED" sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || return 1
+            KL_LIGHT_PREFLIGHT_OK=1
+            export KL_LIGHT_PREFLIGHT_OK
+            return 0
+            ;;
+    esac
+}
+
+LIGHT_REQ=0
+if [ "$recovering" = 0 ]; then
+    if [ "${KL_LIGHT_FAST_DETACH:-0}" = 1 ] && [ "${KL_LIGHT_AWESOME_SEEN:-0}" = 1 ]; then
+        LIGHT_REQ=1
+    elif light_mode_requested "${1:-}"; then
+        LIGHT_REQ=1
+    fi
 fi
+unset KL_LIGHT_AWESOME_SEEN
+if [ "$recovering" = 0 ] || [ ! -x "$bin/framework-session" ]; then
+    # USB user storage can be mounted noexec. Light mode reuses a signed ext4
+    # cache under /var/local so subsequent launches copy zero bytes.
+    if [ "$LIGHT_REQ" = 1 ] && stage_cached_runtime; then
+        :
+    else
+        KL_RUNTIME_CACHED=0
+        # Stage only the selected ABI and its helpers on executable storage.
+        # Fonts and inbox files stay on USB.
+        stage_runtime || fail 'cannot prepare native runtime'
+    fi
+fi
+KL_RUNTIME_CACHED=${KL_RUNTIME_CACHED:-0}
+KL_RUNTIME_TMP=/var/run/kindle-legado-runtime-tmp
+export KL_RUNTIME_CACHED KL_RUNTIME_TMP
 runtime_cleanup='
+    [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && [ ! -d "$KL_CORE_RUN_ROOT/active" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || :
     [ ! -d "$KL_CORE_RUN_ROOT/active" ] || exit 0
     pending="$KL_CORE_GUARD_DIR/pending"
     if [ -e "$pending" ] || [ -L "$pending" ]; then
@@ -556,9 +792,12 @@ runtime_cleanup='
     if [ -r "$RUNTIME/bin/wifi-upload-firewall.sh" ]; then
         sh "$RUNTIME/bin/wifi-upload-firewall.sh" close || true
     fi
-    if [ "$RUNTIME" != "$ROOT" ]; then
+    rm -rf "$KL_RUNTIME_TMP"
+    if [ "${KL_RUNTIME_CACHED:-0}" != 1 ] && [ "$RUNTIME" != "$ROOT" ]; then
         rm -rf "$RUNTIME" "${RUNTIME}.stage" "$KL_STAGED_BINARIES" "$KL_RUNTIME_OVERFLOW"
         rm -f "$KL_STAGED_PAGE_DECODER"
+    elif [ "${KL_RUNTIME_CACHED:-0}" = 1 ] && [ -e /var/run/kindle-legado-runtime ]; then
+        rm -rf /var/run/kindle-legado-runtime
     fi
 '
 trap 'sh -c "$runtime_cleanup"' EXIT
@@ -664,25 +903,69 @@ if [ "$recovering" = 1 ]; then
     fi
     stage_runtime || fail 'cannot prepare the current native runtime'
 fi
-KL_PREFLIGHT_PROFILE_VERIFIED="$PROFILE_VERIFIED" sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || fail 'launch preflight failed'
-start_worker_staging "${1:-}"
-if [ -e /var/local/system/userpasswdenabled ] || [ -L /var/local/system/userpasswdenabled ]; then
-    : # Stock handles authentication after taking the display back.
-elif [ "$KL_CORE_DEVICE_MODEL" = Voyage ]; then
-    if ( . "$RUNTIME/bin/power-guard.sh"; check_firmware ) &&
-        initctl status framework | grep -q '^framework start/running'; then
-        KL_CORE_FRAMEWORK_MODE=pause
+KL_LIGHT_MODE=0
+if [ "$LIGHT_REQ" = 1 ] && [ "$recovering" = 0 ] &&
+   [ "$KL_CORE_DEVICE_MODEL" != Voyage ] && [ "$KL_CORE_DEVICE_MODEL" != Touch2011 ]; then
+    KL_LIGHT_MODE=1
+fi
+export KL_LIGHT_MODE
+if [ "$KL_LIGHT_MODE" = 1 ]; then
+    if [ "${KL_RUNTIME_CACHED:-0}" != 1 ]; then
+        start_worker_staging "${1:-}"
+    fi
+    read -r _kl_up_pf0 _ </proc/uptime 2>/dev/null || _kl_up_pf0=?
+    light_preflight || fail 'launch preflight failed'
+    KL_CORE_FRAMEWORK_MODE=light
+    KL_CORE_NATIVE_SLEEP=1
+    KL_CORE_POWER_ROUTE=0
+    KL_CORE_USB_GUARD=0
+    KL_COVER_STATE=''
+    if [ -d /dev/shm ] && [ ! -L /dev/shm ] && [ -z "${KL_CORE_RELEASE_TEST_FS:-}" ]; then
+        export KL_CORE_LIGHT_SNAPSHOT_ROOT=/dev/shm/kindle-legado-stock-frames
+    fi
+else
+    [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || :
+    if [ "${KL_RUNTIME_CACHED:-0}" = 1 ]; then
+        KL_RUNTIME_CACHED=0
+        RUNTIME=/var/run/kindle-legado-runtime
+        bin="$RUNTIME/bin/$target"
+        stage_runtime || fail 'cannot prepare native runtime'
+        export KL_CORE_FRAMEWORK_TOOL="$bin/framework-session"
+        export KL_CORE_FB_TOOL="$bin/fb-session"
+        export KL_CORE_SCREEN_REFRESH="$bin/screen-refresh"
+        export KL_CORE_PORTABLE_TOOL="$RUNTIME/bin/portable-session.sh"
+        export KL_CORE_POWER_PUBLISHER="$RUNTIME/bin/power-ready.lua"
+        export KL_CORE_POWER_TOOL="$RUNTIME/bin/power-session.sh"
+        export KL_CORE_PORTABLE_POWER_TOOL="$RUNTIME/bin/portable-power-session.sh"
+        export KL_CORE_USB_STATE_TOOL="$RUNTIME/bin/usb-state.sh"
+        export KL_KOREADER_CHECK="$RUNTIME/start.sh"
+    fi
+    if [ "${KL_LIGHT_FAST_DETACH:-0}" = 1 ]; then
+        wait_document_launcher >> "$PRIVATE/launch.log" 2>&1 || fail 'document launcher is still active'
+    fi
+    KL_PREFLIGHT_PROFILE_VERIFIED="$PROFILE_VERIFIED" sh "$RUNTIME/preflight.sh" >> "$PRIVATE/launch.log" 2>&1 || fail 'launch preflight failed'
+    start_worker_staging "${1:-}"
+    if [ -e /var/local/system/userpasswdenabled ] || [ -L /var/local/system/userpasswdenabled ]; then
+        : # Stock handles authentication after taking the display back.
+    elif [ "$KL_CORE_DEVICE_MODEL" = Voyage ]; then
+        if ( . "$RUNTIME/bin/power-guard.sh"; check_firmware ) &&
+            initctl status framework | grep -q '^framework start/running'; then
+            KL_CORE_FRAMEWORK_MODE=pause
+            KL_CORE_NATIVE_SLEEP=1 KL_CORE_POWER_ROUTE=1
+        fi
+    elif sh "$KL_CORE_PORTABLE_POWER_TOOL" --check >> "$PRIVATE/launch.log" 2>&1; then
         KL_CORE_NATIVE_SLEEP=1 KL_CORE_POWER_ROUTE=1
     fi
-elif sh "$KL_CORE_PORTABLE_POWER_TOOL" --check >> "$PRIVATE/launch.log" 2>&1; then
-    KL_CORE_NATIVE_SLEEP=1 KL_CORE_POWER_ROUTE=1
+    # Whitney reports its power button outside evdev, so the reader needs powerd.
+    if [ "$KL_CORE_DEVICE_MODEL" = Touch2011 ] && [ "$KL_CORE_NATIVE_SLEEP" != 1 ]; then
+        fail 'Kindle Touch requires a verified native power route'
+    fi
+    if [ "$KL_CORE_NATIVE_SLEEP" = 1 ]; then KL_COVER_STATE=''; fi
 fi
-# Whitney reports its power button outside evdev, so the reader needs powerd.
-if [ "$KL_CORE_DEVICE_MODEL" = Touch2011 ] && [ "$KL_CORE_NATIVE_SLEEP" != 1 ]; then
-    fail 'Kindle Touch requires a verified native power route'
+unset KL_LIGHT_FAST_DETACH
+if [ ! -d "$ROOT/data" ] || [ -L "$ROOT/data" ] || [ -f "$ROOT/data/.legacy-imported" ] || [ -f "$ROOT/backups/.restore-pending" ]; then
+    prepare_data >> "$PRIVATE/launch.log" 2>&1 || fail 'cannot prepare USB reading data'
 fi
-if [ "$KL_CORE_NATIVE_SLEEP" = 1 ]; then KL_COVER_STATE=''; fi
-prepare_data >> "$PRIVATE/launch.log" 2>&1 || fail 'cannot prepare USB reading data'
 if [ "$recovering" != 0 ] || [ ! -f "$PRIVATE/clean-exit" ] || [ -L "$PRIVATE/clean-exit" ]; then
     discard_interrupted_writes >> "$PRIVATE/launch.log" 2>&1 || printf '%s\n' 'Kindle-Legado: interrupted writes could not be discarded' >&2
 fi
@@ -702,10 +985,16 @@ export KL_BOOK="$ROOT/inbox/book.json"
 export KL_WORKER="$bin/kindle-worker"
 if [ "$RUNTIME" != "$ROOT" ]; then
     export KL_SOURCE_AUTH="$PRIVATE/source-auth"
-    export KL_SOURCE_SESSION="$RUNTIME/source-cookies"
     export KL_SOURCE_CACHE="$PRIVATE/script-cache"
-    export KL_SOURCE_MEMORY="$RUNTIME/script-cache"
     export KL_COVER_THUMB_CACHE="$PRIVATE/cover-thumbs"
+    if [ "${KL_RUNTIME_CACHED:-0}" = 1 ]; then
+        mkdir -p "$KL_RUNTIME_TMP" && chmod 700 "$KL_RUNTIME_TMP" || fail 'cannot prepare runtime temp dir'
+        export KL_SOURCE_SESSION="$KL_RUNTIME_TMP/source-cookies"
+        export KL_SOURCE_MEMORY="$KL_RUNTIME_TMP/script-cache"
+    else
+        export KL_SOURCE_SESSION="$RUNTIME/source-cookies"
+        export KL_SOURCE_MEMORY="$RUNTIME/script-cache"
+    fi
 else
     unset KL_SOURCE_AUTH KL_SOURCE_SESSION KL_SOURCE_CACHE KL_SOURCE_MEMORY KL_COVER_THUMB_CACHE
 fi
@@ -741,13 +1030,17 @@ elif [ -e "$KL_CHAPTER" ]; then
     [ -s "$KL_CHAPTER" ] && [ -r "$KL_CHAPTER" ] || fail 'invalid inbox/chapter.txt'
 else
     worker_available || fail 'source engine unavailable'
-    mkdir -p "$KL_PROGRESS" "$KL_INBOX/books" || fail 'reading data directory unavailable'
-    mkdir -p "$KL_INBOX/wallpapers" 2>/dev/null || :
-    mkdir -p "$KL_INBOX/dictionaries" 2>/dev/null || :
-    mkdir -p "$KL_INBOX/covers" 2>/dev/null || :
+    if [ ! -d "$KL_PROGRESS" ] || [ ! -d "$KL_INBOX/books" ]; then
+        mkdir -p "$KL_PROGRESS" "$KL_INBOX/books" || fail 'reading data directory unavailable'
+    fi
+    [ -d "$KL_INBOX/wallpapers" ] || mkdir -p "$KL_INBOX/wallpapers" 2>/dev/null || :
+    [ -d "$KL_INBOX/dictionaries" ] || mkdir -p "$KL_INBOX/dictionaries" 2>/dev/null || :
+    [ -d "$KL_INBOX/covers" ] || mkdir -p "$KL_INBOX/covers" 2>/dev/null || :
 fi
 [ -x "$RUNTIME/bin/open-reader.sh" ] || fail 'missing reader entry'
-koreader_active && fail 'another reading application is active'
+if [ "$KL_LIGHT_MODE" != 1 ]; then
+    koreader_active && fail 'another reading application is active'
+fi
 # Clear the clean-exit marker before handing off; only a clean recovery restores it.
 rm -f "$PRIVATE/clean-exit"
 # The watchdog can outlive the runner and must release the staged runtime itself.
@@ -758,6 +1051,7 @@ setsid sh -c '
     trap "" HUP
     setsid sh "$RUNTIME/bin/kindle-session.sh" "$RUNTIME/bin/open-reader.sh" "$1"
     result=$?
+    [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || :
     sh -c "$2"
     if [ "$result" = 0 ] && [ ! -f "$KL_CORE_GUARD_DIR/pending" ] && [ ! -d "$KL_CORE_RUN_ROOT/active" ]; then
         touch "$KL_CORE_PRIVATE_DIR/clean-exit" 2>/dev/null || :

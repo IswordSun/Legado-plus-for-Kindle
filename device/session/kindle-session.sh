@@ -9,6 +9,10 @@ INITCTL=${KL_CORE_INITCTL:-/sbin/initctl}
 LIPC_GET=${KL_CORE_LIPC_GET:-lipc-get-prop}
 LIPC_SET=${KL_CORE_LIPC_SET:-lipc-set-prop}
 SETSID=${KL_CORE_SETSID:-setsid}
+PROC_ROOT=${KL_CORE_PROC_ROOT:-/proc}
+BOOT_ID_FILE=${KL_CORE_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+PIDOF=${KL_CORE_PIDOF:-pidof}
+KILL_CMD=${KL_CORE_KILL:-kill}
 APP_PATH=${1:-/mnt/us/kindle-legado/bin/kindlepw2/kindle-legado}
 BIN_DIR=${APP_PATH%/*}
 FSR_TOOL=${KL_CORE_FSR_TOOL-$BIN_DIR/fsr-session}
@@ -30,6 +34,7 @@ SCREEN_REFRESH=${KL_CORE_SCREEN_REFRESH:-}
 LAUNCH_WINDOW_TOOL=${KL_CORE_LAUNCH_WINDOW_TOOL:-/mnt/us/kindle-legado/bin/launch-window.sh}
 unset KL_CORE_ENTRY_SURFACE_READY
 SNAPSHOT_ROOT=${KL_CORE_WARM_SNAPSHOT_ROOT:-/var/local/kindle-legado/stock-frames}
+LIGHT_SNAPSHOT_ROOT=${KL_CORE_LIGHT_SNAPSHOT_ROOT:-$SNAPSHOT_ROOT}
 RUN_ROOT=${KL_CORE_RUN_ROOT:-/var/local/kindle-legado/runs}
 LOCK="$RUN_ROOT/active"
 mark() {
@@ -211,7 +216,260 @@ warm_prepare() {
     fw verify "$STATE/warm.before" 8>&- || return 1
     return 0
 }
+light_proc_stat() {
+    [ -r "$PROC_ROOT/$1/stat" ] || return 1
+    awk '{
+        i = 0
+        for (p = length($0); p > 0; p--) if (substr($0, p, 1) == ")") { i = p; break }
+        if (i == 0) exit 1
+        tail = substr($0, i + 2)
+        n = split(tail, a, " ")
+        if (n >= 20 && a[1] != "" && a[20] ~ /^[0-9]+$/) print a[1], a[20]
+        else exit 1
+    }' "$PROC_ROOT/$1/stat" 2>/dev/null
+}
+light_find_awesome() {
+    for p in $("$PIDOF" awesome 2>/dev/null || :); do
+        case "$p" in ''|*[!0-9]*) continue ;; esac
+        if [ -r "$PROC_ROOT/$p/comm" ] && [ "$(cat "$PROC_ROOT/$p/comm" 2>/dev/null)" = awesome ]; then
+            if STAT_LINE=$(light_proc_stat "$p"); then
+                printf '%s %s\n' "$p" "${STAT_LINE#* }"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+light_screensaver_detach() {
+    exec 6>"$STATE/light-screensaver.lock"
+    flock -x 6 || return 0
+    [ ! -f "$STATE/recover.request" ] && [ ! -f "$STATE/done" ] || return 0
+    PASSCODE="${KL_CORE_RELEASE_TEST_FS:-}/var/local/system/userpasswdenabled"
+    [ ! -e "$PASSCODE" ] && [ ! -L "$PASSCODE" ] || return 0
+    MODULES=$("$LIPC_GET" -s com.lab126.blanket load 2>/dev/null || :)
+    case " $MODULES " in
+        *[[:space:]]ad_screensaver[[:space:]]*) return 0 ;;
+        *[[:space:]]screensaver[[:space:]]*) ;;
+        *) return 0 ;;
+    esac
+    [ ! -f "$STATE/recover.request" ] && [ ! -f "$STATE/done" ] || return 0
+    touch "$STATE/light-screensaver.restore" || return 0
+    "$LIPC_SET" -s com.lab126.blanket unload screensaver >/dev/null 2>&1 || true
+}
+light_screensaver_restore() {
+    exec 6>"$STATE/light-screensaver.lock"
+    flock -x 6 || return 0
+    [ -f "$STATE/light-screensaver.restore" ] || return 0
+    MODULES=$("$LIPC_GET" -s com.lab126.blanket load 2>/dev/null || :)
+    case " $MODULES " in
+        *[[:space:]]screensaver[[:space:]]*) ;;
+        *) "$LIPC_SET" -s com.lab126.blanket load screensaver >/dev/null 2>&1 || true ;;
+    esac
+    rm -f "$STATE/light-screensaver.restore"
+}
+light_prepare() {
+    if [ -n "${LIGHT_PRE_AWESOME_INFO:-}" ]; then
+        AWESOME_INFO=$LIGHT_PRE_AWESOME_INFO
+    else
+        AWESOME_INFO=$(light_find_awesome) || return 1
+    fi
+    AWESOME_PID=${AWESOME_INFO% *}
+    AWESOME_START=${AWESOME_INFO#* }
+    if [ -n "${LIGHT_PRE_BOOT_ID:-}" ]; then
+        BOOT_ID=$LIGHT_PRE_BOOT_ID
+    else
+        BOOT_ID=$(cat "$BOOT_ID_FILE" 2>/dev/null || :)
+    fi
+    [ -n "$BOOT_ID" ] || return 1
+    printf 'LIGHTWM1 %s %s %s\n' "$BOOT_ID" "$AWESOME_PID" "$AWESOME_START" > "$STATE/light.awesome" || return 1
+    touch "$STATE/light.request" "$STATE/light.pillow" || return 1
+    (
+        exec 5>"$STATE/light-pillow.lock"
+        flock -x 5 || exit 0
+        [ ! -f "$STATE/recover.request" ] && [ ! -f "$STATE/done" ] || exit 0
+        "$LIPC_SET" -s com.lab126.pillow disableEnablePillow disable >/dev/null 2>&1 || true
+    ) </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    "$KILL_CMD" -STOP "$AWESOME_PID" || return 1
+    TRIES=0
+    while [ "$TRIES" -lt 20 ]; do
+        if STAT_LINE=$(light_proc_stat "$AWESOME_PID"); then
+            case "${STAT_LINE%% *}" in T|t) break ;; esac
+        else
+            return 1
+        fi
+        TRIES=$((TRIES + 1))
+        usleep 5000 8>&- 9>&- 2>/dev/null || sleep 1 8>&- 9>&-
+    done
+    SNAP_DIR=${LIGHT_SNAPSHOT_ROOT:-$SNAPSHOT_ROOT}
+    [ ! -L "$SNAP_DIR" ] || return 1
+    mkdir -p "$SNAP_DIR" && chmod 700 "$SNAP_DIR" || return 1
+    WARM_SCREEN="$SNAP_DIR/${STATE##*/}.fb"
+    if [ -n "${FB_TOOL:-}" ] && [ -x "$FB_TOOL" ] && touch "$STATE/light.fbsnap" && "$FB_TOOL" snap "$WARM_SCREEN"; then
+        :
+    else
+        rm -f "$STATE/light.fbsnap" "$WARM_SCREEN" "$WARM_SCREEN.new"
+        (dd if="$FRAMEBUFFER" of="$WARM_SCREEN.new" bs=262144 2>/dev/null || (set -C; cat "$FRAMEBUFFER" > "$WARM_SCREEN.new")) &&
+            mv "$WARM_SCREEN.new" "$WARM_SCREEN" || return 1
+    fi
+    printf '%s\n' "$WARM_SCREEN" > "$STATE/light.fbpath" || return 1
+    ( light_screensaver_detach ) </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    mark light_ui_isolated
+    if [ "${KL_LIGHT_RELEASE_ON_FRAME:-0}" != 1 ] && [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] &&
+       [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ]; then
+        touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || true
+    fi
+    return 0
+}
+light_resume_awesome() {
+    RESUMED_ORIG=0
+    if [ -f "$STATE/light.awesome" ]; then
+        read -r MAGIC SAVED_BOOT SAVED_PID SAVED_START < "$STATE/light.awesome" || MAGIC=''
+        CUR_BOOT=$(cat "$BOOT_ID_FILE" 2>/dev/null || :)
+        if [ "$MAGIC" = LIGHTWM1 ] && [ -n "$CUR_BOOT" ] && [ "$SAVED_BOOT" = "$CUR_BOOT" ]; then
+            if [ -r "$PROC_ROOT/$SAVED_PID/comm" ] && [ "$(cat "$PROC_ROOT/$SAVED_PID/comm" 2>/dev/null)" = awesome ]; then
+                if STAT_LINE=$(light_proc_stat "$SAVED_PID") && [ "${STAT_LINE#* }" = "$SAVED_START" ]; then
+                    "$KILL_CMD" -CONT "$SAVED_PID" 2>/dev/null || true
+                    TRIES=0
+                    while [ "$TRIES" -lt 20 ]; do
+                        if STAT_LINE=$(light_proc_stat "$SAVED_PID"); then
+                            case "${STAT_LINE%% *}" in T|t) ;; *) RESUMED_ORIG=1; break ;; esac
+                        else
+                            break
+                        fi
+                        TRIES=$((TRIES + 1))
+                        usleep 10000 8>&- 9>&- 2>/dev/null || sleep 1 8>&- 9>&-
+                    done
+                fi
+            fi
+        fi
+    fi
+    for p in $("$PIDOF" awesome 2>/dev/null || :); do
+        case "$p" in ''|*[!0-9]*) continue ;; esac
+        if STAT_LINE=$(light_proc_stat "$p"); then
+            case "${STAT_LINE%% *}" in T|t) "$KILL_CMD" -CONT "$p" 2>/dev/null || true ;; esac
+        fi
+    done
+    if [ "$RESUMED_ORIG" = 0 ] && [ -f "$STATE/app.launch" ]; then
+        touch "$STATE/restore.screen.live" || true
+    fi
+}
+light_restore_body() {
+    ERRORS=0
+    native_quiet || { echo 'native ownership not released; awesome remains paused'; return 1; }
+    mark native_quiet
+    if [ -f "$STATE/power.managed" ]; then
+        POWER_STATE=$("$LIPC_GET" -s com.lab126.powerd state 2>/dev/null) || POWER_STATE=unknown
+        if [ "$POWER_STATE" != active ]; then
+            if ! "$LIPC_SET" -i com.lab126.powerd wakeUp 1 &&
+               [ "$("$LIPC_GET" -s com.lab126.powerd state 2>/dev/null)" != active ]; then ERRORS=1; fi
+            mark native_sleep_wakeup
+        fi
+    fi
+    if [ -f "$STATE/fsr.before" ]; then phase fsr "$FSR_TOOL" restore "$STATE/fsr.before" || ERRORS=1; fi
+    if [ -f "$STATE/fb.before" ]; then phase fb "$FB_TOOL" restore "$STATE/fb.before" || return 1; fi
+    WARM_SCREEN="$SNAPSHOT_ROOT/${STATE##*/}.fb"
+    if [ -f "$STATE/light.fbpath" ] && [ ! -L "$STATE/light.fbpath" ]; then
+        SAVED_FB=$(cat "$STATE/light.fbpath" 2>/dev/null || :)
+        case "$SAVED_FB" in
+            "$SNAPSHOT_ROOT/${STATE##*/}.fb"|"${LIGHT_SNAPSHOT_ROOT:-$SNAPSHOT_ROOT}/${STATE##*/}.fb"|"/dev/shm/kindle-legado-stock-frames/${STATE##*/}.fb")
+                WARM_SCREEN=$SAVED_FB
+                ;;
+        esac
+    fi
+    if [ ! -f "$STATE/restore.screen.started" ]; then
+        touch "$STATE/restore.screen.started" || return 1
+        if [ -f "$WARM_SCREEN" ]; then
+            FRAME_RESTORED=0
+            if [ -f "$STATE/light.fbsnap" ]; then
+                if [ -n "${FB_TOOL:-}" ] && [ -x "$FB_TOOL" ] && "$FB_TOOL" restore-frame "$WARM_SCREEN"; then
+                    FRAME_RESTORED=1
+                fi
+            elif dd if="$WARM_SCREEN" of="$FRAMEBUFFER" bs=262144 2>/dev/null || cat "$WARM_SCREEN" > "$FRAMEBUFFER"; then
+                FRAME_RESTORED=1
+            fi
+            if [ "$FRAME_RESTORED" = 1 ]; then
+                if refresh_stock && touch "$STATE/restore.screen.done"; then
+                    mark stock_frame_restored
+                else
+                    mark stock_frame_restore_failed
+                    ERRORS=1
+                fi
+            else
+                touch "$STATE/restore.screen.unrecoverable"
+                ERRORS=1
+            fi
+        elif [ ! -f "$STATE/app.launch" ]; then
+            touch "$STATE/restore.screen.done" || ERRORS=1
+        fi
+    fi
+    if [ ! -f "$STATE/restore.ui.done" ]; then
+        light_resume_awesome
+        touch "$STATE/restore.ui.done" || ERRORS=1
+        mark light_ui_resumed
+    fi
+    P_PID=
+    S_PID=
+    if [ -f "$STATE/light.pillow" ]; then
+        (
+            exec 5>"$STATE/light-pillow.lock"
+            flock -x 5 || exit 0
+            "$LIPC_SET" -s com.lab126.pillow disableEnablePillow enable >/dev/null 2>&1 || true
+        ) 8>&- 9>&- &
+        P_PID=$!
+    fi
+    ( light_screensaver_restore ) 8>&- 9>&- &
+    S_PID=$!
+    if [ -f "$STATE/screensaver.before" ]; then
+        PREVIOUS=$(cat "$STATE/screensaver.before")
+        case "$PREVIOUS" in
+            0|1) "$LIPC_SET" com.lab126.powerd preventScreenSaver "$PREVIOUS" >/dev/null 2>&1 || ERRORS=1 ;;
+            *) ERRORS=1 ;;
+        esac
+    fi
+    if [ ! -f "$STATE/restore.entry.done" ]; then
+        ENTRY_TARGET=$RETURN_APP
+        if [ "$ENTRY_TARGET" = com.lab126.booklet.home ] && [ -f "$STATE/restore.screen.done" ] &&
+           [ ! -f "$STATE/restore.screen.live" ]; then
+            ENTRY_NOW=$("$LIPC_GET" -s com.lab126.appmgrd activeApp 2>/dev/null || :)
+            case "$ENTRY_NOW" in
+                com.lab126.booklet.home|com.lab126.KPPMainApp)
+                    mark light_home_retained
+                    ;;
+                *)
+                    mark light_home_requested
+                    "$LIPC_SET" com.lab126.appmgrd startdefault 1 >/dev/null 2>&1 || true
+                    ;;
+            esac
+        elif [ "$ENTRY_TARGET" = com.lab126.store ]; then
+            "$LIPC_SET" com.lab126.appmgrd start app://com.lab126.store >/dev/null 2>&1 || true
+        else
+            mark light_home_requested
+            "$LIPC_SET" com.lab126.appmgrd startdefault 1 >/dev/null 2>&1 || true
+        fi
+        touch "$STATE/restore.entry.done" || ERRORS=1
+    fi
+    [ -z "$P_PID" ] || wait "$P_PID" 2>/dev/null || true
+    [ -z "$S_PID" ] || wait "$S_PID" 2>/dev/null || true
+    PRIVATE_DIR=${KL_CORE_PRIVATE_DIR:-/var/local/kindle-legado}
+    if [ -L "$PRIVATE_DIR" ]; then ERRORS=1
+    elif [ -d "$PRIVATE_DIR" ]; then
+        if [ "$(stat -c %u "$PRIVATE_DIR")" != 0 ] || ! chmod 700 "$PRIVATE_DIR"; then ERRORS=1
+        elif [ -f "$PRIVATE_DIR/session.json" ]; then
+            if [ -L "$PRIVATE_DIR/session.json" ] || [ "$(stat -c %u "$PRIVATE_DIR/session.json")" != 0 ] ||
+               ! chmod 600 "$PRIVATE_DIR/session.json"; then ERRORS=1; fi
+        fi
+    fi
+    [ "$ERRORS" = 0 ] || return 1
+    rm -f "$WARM_SCREEN" "$WARM_SCREEN.new" || true
+    drop_warm_snapshot "$SNAPSHOT_ROOT/${STATE##*/}" || true
+    mark restore_done
+    touch "$STATE/done"
+}
 restore_body() {
+    if [ -f "$STATE/light.request" ]; then
+        light_restore_body
+        return $?
+    fi
     ERRORS=0
     native_quiet || { echo 'native ownership not released; stock UI remains isolated'; return 1; }
     mark native_quiet
@@ -493,6 +751,48 @@ recover_pending() {
     case "$RETURN_APP" in com.lab126.booklet.home|com.lab126.store) ;; *) return 1;; esac
     (recover_attempts && finish_usb) >> "$STATE/session.log" 2>&1
 }
+if [ "${1:-}" = --light-watchdog ]; then
+    STATE=$2; OWNER=$3; LIMIT=$4
+    exec >> "$STATE/session.log" 2>&1
+    fw owner-record "$STATE/watchdog.owner" || exit 1
+    touch "$STATE/watchdog.ready" || exit 1
+    ELAPSED=0
+    while :; do
+        [ ! -f "$STATE/done" ] || exit 0
+        POWER_LOST=0
+        if [ "${KL_USB_STORAGE:-0}" = 1 ] && [ -f "$USB_STATE_TOOL" ]; then
+            if ! "$USB_STATE_TOOL" --local-storage; then
+                echo 'watchdog restore reason=usb-storage-unavailable'; POWER_LOST=1
+            fi
+        fi
+        if [ "$POWER_LOST" != 1 ]; then
+            if fw owner-watch "$STATE/runner.owner" "$OWNER"; then
+                if [ "$LIMIT" -gt 0 ] && [ "$ELAPSED" -ge "$LIMIT" ]; then
+                    echo 'watchdog restore reason=session-deadline'; POWER_LOST=1
+                fi
+            else
+                OWNER_STATUS=$?
+                echo "watchdog restore reason=runner-owner-unavailable status=$OWNER_STATUS"; POWER_LOST=1
+            fi
+        fi
+        if [ "$POWER_LOST" = 1 ]; then
+            exec 7>"$STATE/restore.lock"
+            flock -x 7
+            if [ ! -f "$STATE/done" ]; then
+                fw owner-pause "$STATE/runner.owner" "$OWNER" || true
+                if ! recover_attempts; then fw owner-kill "$STATE/runner.owner" "$OWNER" || true; exit 1; fi
+                fw owner-kill "$STATE/runner.owner" "$OWNER" || true
+                finish_usb && sh -c "${KL_RUNTIME_CLEANUP:-:}"
+                RC=$?
+                exec 7>&-
+                exit "$RC"
+            fi
+            exec 7>&-
+            exit 0
+        fi
+        sleep 1 8>&-; ELAPSED=$((ELAPSED + 1))
+    done
+fi
 if [ "${1:-}" = --watchdog ]; then
     STATE=$2; OWNER=$3; LIMIT=$4
     exec >> "$STATE/session.log" 2>&1
@@ -564,7 +864,10 @@ if [ -n "${KL_CORE_LAUNCH_TOKEN:-}" ]; then
     case "$FRAMEWORK_MODE:$POWER_ROUTE" in pause:*|portable:1) ;; *) exit 2;; esac
 fi
 case "$RESET_PILLOW" in 0|1) ;; *) exit 2;; esac
-case "$FRAMEWORK_MODE" in stop) ;; portable) [ -f "$PORTABLE_TOOL" ] && [ -f "$USB_STATE_TOOL" ] && [ "$LIMIT" -ge 0 ] && { [ "$LIMIT" -eq 0 ] || [ "$LIMIT" -le 90 ]; } || exit 2
+case "$FRAMEWORK_MODE" in
+    stop) ;;
+    light) [ -f "$USB_STATE_TOOL" ] && { [ -x "$SCREEN_REFRESH" ] || [ -x "$FBINK" ]; } && [ "$LIMIT" -ge 0 ] && [ "$LIMIT" -le 3600 ] || exit 2 ;;
+    portable) [ -f "$PORTABLE_TOOL" ] && [ -f "$USB_STATE_TOOL" ] && [ "$LIMIT" -ge 0 ] && { [ "$LIMIT" -eq 0 ] || [ "$LIMIT" -le 90 ]; } || exit 2
     case "${KL_CORE_NATIVE_SLEEP:-1}" in
       0) ;;
       1) [ "$POWER_ROUTE" = 1 ] && [ "${KL_CORE_PORTABLE_WARM:-0}" = 1 ] && [ -f "$PORTABLE_POWER_TOOL" ] || exit 2;;
@@ -583,7 +886,11 @@ type "$SETSID" >/dev/null 2>&1 || exit 2
 if [ "$FRAMEWORK_MODE:$POWER_ROUTE" = portable:1 ]; then
     sh "$PORTABLE_POWER_TOOL" --check || exit 1
 fi
-acquire_guard && check_koreader || exit 1
+if [ "$FRAMEWORK_MODE" = light ] && [ "${KL_LIGHT_PREFLIGHT_OK:-0}" = 1 ]; then
+    acquire_guard || exit 1
+else
+    acquire_guard && check_koreader || exit 1
+fi
 mkdir -p "$RUN_ROOT" || exit 1
 ENTRY_RETURN=$RETURN_APP
 recover_pending || exit 1
@@ -612,9 +919,11 @@ mkdir "$STATE/lock.ready" && printf '%s\n' "$STATE" > "$STATE/lock.ready/session
 sync -f "$STATE" 2>/dev/null || sync || exit 1
 # KOReader can start while the initial journal is being synced.
 # Check again while our journal is private and the framework is untouched.
-if ! check_koreader; then
-    rm -rf "$STATE"
-    exit 1
+if ! [ "$FRAMEWORK_MODE" = light -a "${KL_LIGHT_PREFLIGHT_OK:-0}" = 1 ]; then
+    if ! check_koreader; then
+        rm -rf "$STATE"
+        exit 1
+    fi
 fi
 mv "$STATE/lock.ready" "$LOCK" || exit 1
 printf '%s\n' "$STATE" > "$GUARD_DIR/pending.new" && mv "$GUARD_DIR/pending.new" "$GUARD_DIR/pending" || exit 1
@@ -624,19 +933,59 @@ mark session_begin
 if [ -n "${KL_CORE_LAUNCH_TOKEN:-}" ]; then
     printf '%s\n' "$KL_CORE_LAUNCH_TOKEN" > "$STATE/launch.token" || exit 1
 fi
+
+LIGHT_PRE_AWESOME_INFO=''
+LIGHT_PRE_BOOT_ID=''
+WATCHDOG=''
+WD_SPAWNED=0
+if [ "$FRAMEWORK_MODE" = light ]; then
+    if [ "${KL_LIGHT_NICE_BOOST:-0}" = 1 ] && command -v nice >/dev/null 2>&1; then
+        "$SETSID" nice -n 8 sh "$0" --light-watchdog "$STATE" "$$" "$LIMIT" </dev/null 8>&- 9>&- &
+    else
+        "$SETSID" sh "$0" --light-watchdog "$STATE" "$$" "$LIMIT" </dev/null 8>&- 9>&- &
+    fi
+    WATCHDOG=$!
+    WD_SPAWNED=1
+fi
 # Read before setting; never guess the user's prior powerd state.
-PREVIOUS=$("$LIPC_GET" com.lab126.powerd preventScreenSaver) || { mv "$LOCK" "$STATE/lock.unused"; rm -f "$GUARD_DIR/pending"; exit 1; }
-case "$PREVIOUS" in 0|1) ;; *) mv "$LOCK" "$STATE/lock.unused"; rm -f "$GUARD_DIR/pending"; exit 1;; esac
+if [ "$FRAMEWORK_MODE" = light ] && [ "${KL_LIGHT_PREFLIGHT_OK:-0}" = 1 ] &&
+   { [ "${KL_LIGHT_PREV_SS:-}" = 0 ] || [ "${KL_LIGHT_PREV_SS:-}" = 1 ]; }; then
+    PREVIOUS=$KL_LIGHT_PREV_SS
+elif ! PREVIOUS=$("$LIPC_GET" -i com.lab126.powerd preventScreenSaver 2>/dev/null || "$LIPC_GET" com.lab126.powerd preventScreenSaver); then
+    [ -z "$WATCHDOG" ] || "$KILL_CMD" -TERM "$WATCHDOG" 2>/dev/null || true
+    mv "$LOCK" "$STATE/lock.unused"; rm -f "$GUARD_DIR/pending"; exit 1
+fi
+case "$PREVIOUS" in 0|1) ;; *)
+    [ -z "$WATCHDOG" ] || "$KILL_CMD" -TERM "$WATCHDOG" 2>/dev/null || true
+    mv "$LOCK" "$STATE/lock.unused"; rm -f "$GUARD_DIR/pending"; exit 1
+;; esac
 printf '%s\n' "$PREVIOUS" > "$STATE/screensaver.before"
+if [ "$FRAMEWORK_MODE" = light ]; then
+    LIGHT_PRE_AWESOME_INFO=$(light_find_awesome) || LIGHT_PRE_AWESOME_INFO=''
+    LIGHT_PRE_BOOT_ID=$(cat "$BOOT_ID_FILE" 2>/dev/null || :)
+fi
 if [ "$RESET_PILLOW" = 1 ]; then touch "$STATE/pillow.reset"; fi
 
 # Finish starting the independent watchdog before changing stock services.
 # Retry only if the starter exited unsuccessfully before recording an owner.
 start_watchdog() {
+    WD_FLAG=--watchdog
+    WAIT_LIMIT=80
+    if [ "$FRAMEWORK_MODE" = light ]; then
+        WD_FLAG=--light-watchdog
+        WAIT_LIMIT=800
+    fi
     ATTEMPTS=0
     for START_ATTEMPT in 1 2; do
-        "$SETSID" sh "$0" --watchdog "$STATE" "$$" "$LIMIT" </dev/null &
-        WATCHDOG=$!
+        if [ "$WD_SPAWNED" = 1 ]; then
+            WD_SPAWNED=0
+        elif [ "$FRAMEWORK_MODE" = light ] && [ "${KL_LIGHT_NICE_BOOST:-0}" = 1 ] && command -v nice >/dev/null 2>&1; then
+            "$SETSID" nice -n 8 sh "$0" "$WD_FLAG" "$STATE" "$$" "$LIMIT" </dev/null 8>&- 9>&- &
+            WATCHDOG=$!
+        else
+            "$SETSID" sh "$0" "$WD_FLAG" "$STATE" "$$" "$LIMIT" </dev/null 8>&- 9>&- &
+            WATCHDOG=$!
+        fi
         while [ ! -f "$STATE/watchdog.ready" ]; do
             if ! kill -0 "$WATCHDOG" 2>/dev/null; then
                 wait "$WATCHDOG"
@@ -648,11 +997,13 @@ start_watchdog() {
                 fi
                 return 1
             fi
-            if [ "$ATTEMPTS" -ge 80 ]; then
+            if [ "$ATTEMPTS" -ge "$WAIT_LIMIT" ]; then
                 echo 'watchdog startup timed out'
                 return 1
             fi
-            if usleep 100000 8>&- 2>/dev/null; then
+            if [ "$FRAMEWORK_MODE" = light ] && usleep 10000 8>&- 2>/dev/null; then
+                ATTEMPTS=$((ATTEMPTS + 1))
+            elif usleep 100000 8>&- 2>/dev/null; then
                 ATTEMPTS=$((ATTEMPTS + 1))
             else
                 sleep 1 8>&-
@@ -669,17 +1020,41 @@ if ! start_watchdog; then
     rm -f "$GUARD_DIR/pending"
     exit 1
 fi
+if [ "$FRAMEWORK_MODE" = light ]; then mark light_wd_ready; fi
 cleanup() {
     trap '' HUP INT TERM
     touch "$STATE/recover.request"
     wait "$WATCHDOG" 2>/dev/null || true
     [ -f "$STATE/done" ] && [ ! -f "$GUARD_DIR/pending" ] || exit 1
 }
-trap 'cleanup' EXIT
+light_cleanup() {
+    trap '' HUP INT TERM
+    touch "$STATE/recover.request"
+    [ -n "${KL_LIGHT_ISOLATE_READY:-}" ] && [ -d "${KL_LIGHT_ISOLATE_READY%/*}" ] && touch "$KL_LIGHT_ISOLATE_READY" 2>/dev/null || true
+    exec 7>"$STATE/restore.lock"
+    flock -x 7
+    if [ ! -f "$STATE/done" ]; then
+        recover_attempts && finish_usb || { exec 7>&-; exit 1; }
+        cover_sleep
+    fi
+    exec 7>&-
+    if [ -n "${WATCHDOG:-}" ]; then
+        "$KILL_CMD" -TERM "$WATCHDOG" 2>/dev/null || true
+        wait "$WATCHDOG" 2>/dev/null || true
+    fi
+    [ -f "$STATE/done" ] && [ ! -f "$GUARD_DIR/pending" ] || exit 1
+}
+if [ "$FRAMEWORK_MODE" = light ]; then
+    trap 'light_cleanup' EXIT
+else
+    trap 'cleanup' EXIT
+fi
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap '' HUP
-"$LIPC_SET" com.lab126.powerd preventScreenSaver 1 || exit 1
+if [ "$FRAMEWORK_MODE" != light ]; then
+    "$LIPC_SET" com.lab126.powerd preventScreenSaver 1 || exit 1
+fi
 # USBMS must not export our executable, caches or recovery journal while we
 # own input/display. Journal before STOP; watchdog also restores partial setup.
 if [ "$USB_GUARD" = 1 ]; then
@@ -695,7 +1070,9 @@ if [ "$RESET_PILLOW" = 1 ]; then
     sleep 2 8>&-
     echo "pillow reset before native UI"
 fi
-if [ "$FRAMEWORK_MODE" = portable ]; then
+if [ "$FRAMEWORK_MODE" = light ]; then
+    light_prepare || exit 1
+elif [ "$FRAMEWORK_MODE" = portable ]; then
     if [ "$USB_GUARD" = 1 ]; then
         # Recheck after volumd is paused and all its threads verified. This
         # closes the export race between the launch preflight and UI takeover.

@@ -206,7 +206,10 @@ static int listener_open(kl_core_power *p) {
     return 0;
 }
 int kl_core_power_open(kl_core_power *p) {
-    if(!p||p->opened)return -1;int sleeping;if(current_state(&sleeping))return -1;
+    if(!p||p->opened)return -1;
+    int sleeping=0;
+    const char *light_ok=getenv("KL_LIGHT_PREFLIGHT_OK");
+    if(!(light_ok&&!strcmp(light_ok,"1"))&&current_state(&sleeping))return -1;
     *p=(kl_core_power){.fd=-1,.state_fd=-1};if(listener_open(p))return -1;p->opened=1;
     const char *session=getenv("KL_CORE_SESSION_STATE");
 #ifdef KL_DEVICE
@@ -218,7 +221,13 @@ int kl_core_power_open(kl_core_power *p) {
         if(marker<0){kl_core_power_close(p);return -1;}close(marker);
     }
     const char *native_sleep=getenv("KL_CORE_NATIVE_SLEEP");p->awake_only=native_sleep&&!strcmp(native_sleep,"0");
-    if(kl_core_lipc_set_int("preventScreenSaver",p->awake_only?1:0)||(!p->awake_only&&kl_core_lipc_set_int("touchScreenSaverTimeout",1))){kl_core_power_close(p);return -1;}
+    const char *prev_ss=getenv("KL_LIGHT_PREV_SS");
+    int is_light_ok=light_ok&&!strcmp(light_ok,"1");
+    if(is_light_ok&&!p->awake_only) {
+        if(!(prev_ss&&!strcmp(prev_ss,"0"))&&kl_core_lipc_set_int("preventScreenSaver",0)){kl_core_power_close(p);return -1;}
+    } else {
+        if(kl_core_lipc_set_int("preventScreenSaver",p->awake_only?1:0)||(!p->awake_only&&kl_core_lipc_set_int("touchScreenSaverTimeout",1))){kl_core_power_close(p);return -1;}
+    }
     if(current_state(&sleeping)){kl_core_power_close(p);return -1;}
     p->sleeping=sleeping;p->state_check_ms=state_time();return 0;
 }
