@@ -31,7 +31,8 @@ pub(super) const MAX_CHAPTERS: usize = 4096;
 const MAX_EPUB_ENTRIES: usize = 16384;
 pub(super) const FIXED_INDEX: &str = "epub-fixed.json";
 const MAX_NAVIGATION_SCAN: usize = 8 * 1024 * 1024;
-const NAVIGATION_VERSION: u8 = 7;
+const MAX_HEADING_PREFIX: usize = 8 * 1024;
+const NAVIGATION_VERSION: u8 = 8;
 const MAX_OPENING_MARKUP: usize = 32 * 1024;
 const MAX_NOTE_REFERENCES: usize = 512;
 const MAX_NOTE_MEMBERS: usize = 8;
@@ -428,9 +429,129 @@ fn from_ncx(text: &str, base: &str, find: &mut impl FnMut(&str) -> Option<usize>
     Ok(entries)
 }
 
+fn is_section_heading(title: &str) -> bool {
+    ["附录", "附錄", "序", "前言", "楔子", "尾声", "尾聲", "后记", "後記", "番外"]
+        .iter()
+        .any(|prefix| title.starts_with(prefix))
+}
+
+struct PartialHeading {
+    index: usize,
+    level: u8,
+    title: String,
+    numbered: bool,
+}
+
+fn read_heading_prefix<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str, size: u64) -> Option<String> {
+    let text = if size <= MAX_HEADING_PREFIX as u64 {
+        text_member(zip, path, MAX_HEADING_PREFIX).ok()?
+    } else {
+        let file = zip.by_name(path).ok()?;
+        if !file.is_file() || file.encrypted() ||
+            !matches!(file.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+            return None;
+        }
+        let mut prefix = Vec::with_capacity(MAX_HEADING_PREFIX);
+        file.take(MAX_HEADING_PREFIX as u64).read_to_end(&mut prefix).ok()?;
+        let decoded = if let Some((codec, bom)) = encoding_rs::Encoding::for_bom(&prefix) {
+            codec.decode_without_bom_handling(&prefix[bom..]).0.into_owned()
+        } else {
+            String::from_utf8_lossy(&prefix).into_owned()
+        };
+        if decoded.contains('\0') { return None; }
+        decoded
+    };
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+fn complete_partial_navigation<R: Read + Seek>(book: &mut Publication, zip: &mut ZipArchive<R>) {
+    let covered: HashSet<usize> = book.navigation.iter()
+        .filter(|point| point.index < book.chapters.len())
+        .map(|point| point.index)
+        .collect();
+    if book.chapters.len().saturating_sub(covered.len()) < 2 ||
+        !book.navigation.windows(2).all(|w| w[0].index <= w[1].index) {
+        return;
+    }
+
+    let body = Selector::parse("body").expect("constant selector");
+    let blocks = Selector::parse("h1, h2, h3, h4, h5, h6, p").expect("constant selector");
+    let mut remaining = MAX_NAVIGATION_SCAN;
+    let mut candidates = Vec::new();
+    for (index, chapter) in book.chapters.iter().enumerate() {
+        if covered.contains(&index) { continue; }
+        let Ok(file) = zip.by_name(&chapter.path) else { continue; };
+        let size = file.size();
+        drop(file);
+        if size == 0 { continue; }
+        let read_len = size.min(MAX_HEADING_PREFIX as u64) as usize;
+        if read_len > remaining { break; }
+        remaining -= read_len;
+        let Some(text) = read_heading_prefix(zip, &chapter.path, size) else { continue; };
+        let document = Html::parse_document(&text);
+        let Some(container) = document.select(&body).next() else { continue; };
+        let Some(first) = container.select(&blocks).find(|el| el.text().any(|t| !t.trim().is_empty()))
+            else { continue; };
+        let level = match first.value().name() {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => continue,
+        };
+        let title = caption(&first.text().collect::<String>(), 180);
+        if title.is_empty() || title.chars().any(char::is_control) { continue; }
+        let numbered = local_books::chapter_heading(&title).is_some_and(|h| h.starts_with('第'));
+        candidates.push(PartialHeading { index, level, title, numbered });
+    }
+
+    let mut counts = [0usize; 7];
+    for candidate in &candidates {
+        if candidate.numbered {
+            counts[candidate.level as usize] += 1;
+        }
+    }
+    // Prefer the outer heading when chapter and subsection counts tie.
+    let Some(target_level) = (1usize..=6).rev().max_by_key(|&lvl| counts[lvl])
+        .filter(|&lvl| counts[lvl] >= 2)
+        .map(|lvl| lvl as u8) else { return; };
+
+    // A numbered heading at another depth must not extend the chapter range.
+    let mut numbered = candidates.iter().filter(|c| c.level == target_level && c.numbered);
+    let (Some(first), Some(last)) = (numbered.next(), numbered.next_back()) else { return; };
+    let range = first.index..=last.index;
+    let accepted: Vec<PartialHeading> = candidates.into_iter().filter(|c| {
+        c.level == target_level && (range.contains(&c.index) || is_section_heading(&c.title))
+    }).collect();
+    if accepted.is_empty() || book.navigation.len() + accepted.len() > MAX_EPUB_ENTRIES {
+        return;
+    }
+
+    let authored_depths: Vec<(usize, usize)> = book.navigation.iter()
+        .map(|point| (point.index, point.depth))
+        .collect();
+    for candidate in accepted {
+        let before = authored_depths.partition_point(|(idx, _)| *idx < candidate.index);
+        let depth = if before == 0 { 0 } else { authored_depths[before - 1].1 };
+        book.chapters[candidate.index].title.clone_from(&candidate.title);
+        book.navigation.push(Navigation {
+            index: candidate.index,
+            title: candidate.title,
+            fragment: String::new(),
+            depth,
+            numbered_heading: false,
+            headings: Vec::new(),
+        });
+    }
+    book.navigation.sort_by_key(|point| point.index);
+}
+
 fn complete_navigation<R: Read + Seek>(book: &mut Publication, zip: &mut ZipArchive<R>) {
     // Some exports include only a title page or license in the authored directory.
     if book.navigation.len() > 1 && book.navigation.iter().any(|point| point.index < book.chapters.len()) {
+        complete_partial_navigation(book, zip);
         return;
     }
     let authored_entry = !book.navigation.is_empty();
@@ -856,6 +977,9 @@ pub(super) fn refresh_navigation(book: &mut Publication, directory: &Path, url: 
             updated.chapters.iter().map(|chapter| &chapter.path).eq(book.chapters.iter().map(|chapter| &chapter.path))
         }) {
             let original = std::mem::replace(&mut book.navigation, updated.navigation);
+            let original_titles: Vec<String> = book.chapters.iter_mut().zip(&updated.chapters)
+                .map(|(cur, next)| std::mem::replace(&mut cur.title, next.title.clone()))
+                .collect();
             let original_openings = std::mem::replace(&mut book.reflow_openings, updated.reflow_openings);
             let original_supplemental = std::mem::replace(&mut book.supplemental, updated.supplemental);
             let original_rtl = std::mem::replace(&mut book.rtl, updated.rtl);
@@ -866,6 +990,9 @@ pub(super) fn refresh_navigation(book: &mut Publication, directory: &Path, url: 
                     eprintln!("could not save recovered EPUB navigation: {error}");
                 }
                 return Ok(());
+            }
+            for (cur, title) in book.chapters.iter_mut().zip(original_titles) {
+                cur.title = title;
             }
             book.navigation = original;
             book.reflow_openings = original_openings;
