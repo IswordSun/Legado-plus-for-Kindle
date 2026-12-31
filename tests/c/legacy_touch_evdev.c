@@ -84,6 +84,35 @@ int main(void) {
     assert(event.type == KL_CORE_EV_TOUCH_DOWN && event.x == 230 && event.y == 340);
     assert(!kl_core_input_ready(&in));
 
+    /* Optional PagePress hangup detaches cleanly without aborting touch input. */
+    int keys_pipe[2];
+    assert(pipe(keys_pipe) == 0);
+    assert(fcntl(keys_pipe[0], F_SETFL, O_NONBLOCK) == 0);
+    in.fd_keys = keys_pipe[0];
+    in.clock_monotonic = 3u;
+    close(keys_pipe[1]);
+    assert(kl_core_input_poll(&in, &event, 0) == 0);
+    assert(in.fd_keys == -1 && (in.clock_monotonic & 2u) == 0 && !in.sync_lost);
+    const struct input_event release[] = {
+        {.type=EV_ABS, .code=ABS_MT_TRACKING_ID, .value=-1},
+        {.type=EV_SYN, .code=SYN_REPORT},
+    };
+    assert(write(pipefd[1], release, sizeof(release)) == sizeof(release));
+    assert(kl_core_input_poll(&in, &event, 0) == 1);
+    assert(event.type == KL_CORE_EV_TOUCH_UP && event.x == 230 && event.y == 340);
+    assert(!kl_core_input_ready(&in));
+
+    /* Discard also detaches an already-disconnected optional PagePress node. */
+    int keys_pipe2[2];
+    assert(pipe(keys_pipe2) == 0);
+    assert(fcntl(keys_pipe2[0], F_SETFL, O_NONBLOCK) == 0);
+    in.fd_keys = keys_pipe2[0];
+    in.clock_monotonic = 3u;
+    close(keys_pipe2[1]);
+    kl_core_input_discard(&in);
+    assert(in.fd_keys == -1 && (in.clock_monotonic & 2u) == 0 && !in.sync_lost);
+    assert(!kl_core_input_ready(&in));
+
     const struct input_event lost = {.type=EV_SYN, .code=SYN_DROPPED};
     assert(write(pipefd[1], &lost, sizeof(lost)) == sizeof(lost));
     kl_core_input_discard(&in);
@@ -91,6 +120,16 @@ int main(void) {
     assert(kl_core_input_poll(&in, &event, 0) == -1 && in.sync_lost);
     kl_core_input_close(&in);
     close(pipefd[1]);
+
+    /* Touch device hangup remains fatal. */
+    int touch_hup[2];
+    assert(pipe(touch_hup) == 0);
+    assert(fcntl(touch_hup[0], F_SETFL, O_NONBLOCK) == 0);
+    kl_core_input_init(&in, 758, 1024);
+    in.fd_touch = touch_hup[0];
+    close(touch_hup[1]);
+    assert(kl_core_input_poll(&in, &event, 0) == -1 && !in.sync_lost);
+    kl_core_input_close(&in);
     puts("result evdev replay OK");
     return 0;
 }
