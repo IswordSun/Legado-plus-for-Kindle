@@ -1,6 +1,6 @@
 /* Drive the real native queue. Separate invocations simulate closing and reopening the app. */
 #define _POSIX_C_SOURCE 200809L
-#include "downloads.h"
+#include "shelf/downloads.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>

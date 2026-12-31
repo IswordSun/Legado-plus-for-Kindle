@@ -12,7 +12,7 @@ static int test_space(const char *path, struct statvfs *fs) {
 }
 
 #define statvfs(path, fs) test_space(path, fs)
-#include "cover_thumbnails.h"
+#include "shelf/cover_thumbnails.h"
 
 static size_t check_limit(void) {
     DIR *d = opendir("cache");

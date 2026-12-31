@@ -640,7 +640,7 @@ PW2 5.12.2.2、KPW3 5.16.2.1.1 和 Voyage 5.13.6 均完成以下本机测试。�
 
 ```sh
 zig cc -target arm-linux-musleabi -std=c11 -O2 -D_GNU_SOURCE -mcpu=cortex_a9 -static \
-    -DKL_BROWSER_TEST_CAP_MIB=320 native/browser_launch.c -o .build/browser-lab/bin/launch-320
+    -DKL_BROWSER_TEST_CAP_MIB=320 native/login/browser_launch.c -o .build/browser-lab/bin/launch-320
 ```
 
 在全新临时盘上向上面的 `browser_simulator.py` 命令附加 `--launch .build/browser-lab/bin/launch-320`。为 `browser_ui_replay.py` 传入 `--expect-profile compact`。将编译参数改为 319 或 384 时，分别指定 `low-memory`（需带书山聚合样本）或 `normal`。每组回放前重置浏览器专用控制组的峰值和失败计数，完成后验证无残留进程。不要将测试启动器用于常规构建。

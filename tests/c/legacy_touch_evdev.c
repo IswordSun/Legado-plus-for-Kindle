@@ -1,5 +1,5 @@
 /* Linux replay using a nonblocking pipe in place of the touchscreen.
-   cc -std=gnu11 -Inative/core tests/legacy_touch_evdev.c native/core/input/input_events.c -o touch-test */
+   cc -std=gnu11 -Inative/core tests/c/legacy_touch_evdev.c native/core/input/input_events.c -o touch-test */
 #undef NDEBUG
 #include <assert.h>
 #include <stdint.h>

@@ -90,9 +90,9 @@ def prepare():
         shutil.copytree(ROOT/folder, FIXTURE/folder, dirs_exist_ok=True)
     if not (FIXTURE/'native').exists():
         (FIXTURE/'native').symlink_to(ROOT/'native', target_is_directory=True)
-    web = FIXTURE/'engine'/'source_web.rs'
+    web = FIXTURE/'engine'/'sources'/'source_web.rs'
     web.write_text(fixture_addresses(web.read_text()))
-    client = FIXTURE/'engine'/'site_cookie.rs'
+    client = FIXTURE/'engine'/'sources'/'site_cookie.rs'
     template = client.read_text()
     assert template.count('.no_proxy()') == 1
     client.write_text(template.replace('.no_proxy()', '''.no_proxy()
@@ -101,7 +101,7 @@ def prepare():
                 .resolve("login.example.invalid", "127.0.0.1:0".parse().unwrap())'''))
     worker = FIXTURE/'scripts'/'build-worker.sh'
     script = worker.read_text()
-    copy = 'cp "$root/engine/site_cookie.rs"'
+    copy = 'cp "$root/engine/sources/site_cookie.rs"'
     assert script.count(copy) == 1
     # Exercise authenticated search and chapter scripts after the browser
     # closes. Only this throwaway checkout trusts the fixture certificate.

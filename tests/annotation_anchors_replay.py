@@ -18,7 +18,7 @@ def main():
             os.environ.get("CC", "cc"), "-O2", "-ffunction-sections", "-fdata-sections", linker,
             "-I", root / "native", "-I", core, "-I", core / "ui",
             "-I", core / "vendor/liblinebreak",
-            root / "tests/fixtures/annotation-anchors.c", root / "native/annotations.c",
+            root / "tests/fixtures/annotation-anchors.c", root / "native/reading/annotations.c",
             root / "native/book.c", root / "native/text_projection.c",
             core / "reader/layout.c", core / "protocol/json_util.c",
             "-o", output,

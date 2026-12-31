@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "app_settings.h"
+#include "settings/app_settings.h"
 #include "ui/text_input.h"
 
 #include <assert.h>

@@ -1,6 +1,6 @@
 #include "power.h"
-#include "cover.h"
-#include "wallpaper.h"
+#include "shelf/cover.h"
+#include "settings/wallpaper.h"
 #include "ui/painter.h"
 #include "vendor/stb_image.h"
 

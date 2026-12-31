@@ -1,4 +1,4 @@
-#include "dictionary.h"
+#include "reading/dictionary.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

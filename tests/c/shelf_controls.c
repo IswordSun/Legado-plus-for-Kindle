@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
-#include "shelf_controls.h"
-#include "wifi_picker.h"
+#include "shelf/shelf_controls.h"
+#include "settings/wifi_picker.h"
 #include "device/network.h"
 #include <assert.h>
 #include <stdio.h>

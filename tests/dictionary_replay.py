@@ -55,12 +55,12 @@ def exercise(worker, root, maximum=False):
     builtin.write_text('海风\tsea breeze\n长句的\tlong sentence\n')
     probe = root / 'read'
     native = Path(__file__).resolve().parents[1] / 'native'
-    units = ['dictionary.c', 'book.c', 'reader_script.c', 'core/reader/reader.c',
+    units = ['reading/dictionary.c', 'book.c', 'reader_script.c', 'core/reader/reader.c',
              'core/reader/layout.c', 'core/protocol/json_util.c']
     subprocess.run([os.getenv('CC', 'cc'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
                     '-O1', '-ffunction-sections', '-fdata-sections',
                     '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections',
-                    '-I', native, '-I', native/'core', Path(__file__).with_name('dictionary.c'),
+                    '-I', native, '-I', native/'core', Path(__file__).parent / 'c/dictionary.c',
                     *[native/name for name in units], '-o', probe], check=True)
 
     def call(action, key=None, good=True):

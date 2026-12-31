@@ -50,6 +50,6 @@
 
 ## 文档与许可
 
-[历史版本](https://github.com/IswordSun/Legado-plus-for-Kindle/releases) · [常用设置](release/INSTALL.md#常用设置) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [源码构建](release/SOURCE.md)
+[历史版本](https://github.com/IswordSun/Legado-plus-for-Kindle/releases) · [常用设置](release/INSTALL.md#常用设置) · [书源兼容性](release/SOURCE-COMPATIBILITY.md) · [评论解析规则](docs/评论解析规则.md) · [项目结构](docs/README.md) · [源码构建](release/SOURCE.md) · [测试指南](tests/README.md)
 
 Copyright © 2026 IswordSun · [AGPL-3.0-only](LICENSE) · [第三方组件与许可](release/COMPONENTS.md)

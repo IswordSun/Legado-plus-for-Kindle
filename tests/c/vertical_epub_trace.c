@@ -3,7 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <time.h>
-#include "../native/core/reader/reader.c"
+#include "../../native/core/reader/reader.c"
 #include "epub.h"
 
 #ifdef NDEBUG

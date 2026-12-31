@@ -2,8 +2,8 @@
 #define KINDLE_LEGADO_LIBRARY_H
 
 #include "book.h"
-#include "cover.h"
-#include "downloads.h"
+#include "shelf/cover.h"
+#include "shelf/downloads.h"
 #include "eink/eink.h"
 #include "input/input.h"
 #include "power.h"

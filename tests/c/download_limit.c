@@ -1,6 +1,6 @@
 /* Exercise the native scheduler with two books from one source and a third from another. */
 #define _POSIX_C_SOURCE 200809L
-#include "downloads.h"
+#include "shelf/downloads.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>

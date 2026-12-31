@@ -117,7 +117,7 @@ read -r -a ft <<< "${FT_FLAGS:-$(pkg-config --cflags --libs freetype2)}"
   "-DKL_CORE_WIFI_GET=\"$work/get\"" "-DKL_CORE_WIFI_SET=\"$work/set\"" "-DKL_CORE_WIFI_INITCTL=\"$work/initctl\"" \
   '-DKL_CORE_WIFI_SOCKET="wlan"' '-DKL_CORE_WIFI_ADDRESS="address"' '-DKL_CORE_WIFI_OPERSTATE="operstate"' \
   -DKL_CORE_WIFI_TOTAL_MS=3600 -DKL_CORE_WIFI_OFF_MIN_MS=120 -DKL_CORE_WIFI_STABLE_MS=30 \
-  native/reader_chrome.c native/shelf_controls.c native/wifi_picker.c native/wifi_networks.c tests/shelf_controls.c \
+  native/reader_chrome.c native/shelf/shelf_controls.c native/settings/wifi_picker.c native/settings/wifi_networks.c tests/c/shelf_controls.c \
   native/core/ui/{status_view,text_keyboard,text_input,clipboard}.c \
   native/core/vendor/liblinebreak/{linebreak,linebreakdata,linebreakdef}.c native/core/reader/epub_hyphen.c \
   native/core/device/{frontlight,lipc,network,status}.c native/core/reader/{font,layout}.c \

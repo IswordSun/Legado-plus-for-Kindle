@@ -75,7 +75,7 @@ class Launchers(unittest.TestCase):
         svg = ElementTree.parse(ROOT / "docs/brand/legado-plus.svg")
         shape = svg.find("{http://www.w3.org/2000/svg}path").get("d")
         for site in ("authorize.html", "upload.html"):
-            page = (ROOT / "engine" / site).read_text(encoding="utf-8")
+            page = (ROOT / "engine" / "transfer" / site).read_text(encoding="utf-8")
             self.assertIn(TITLE, page)
             self.assertIn('d="' + shape + '"', page)
         android = Path(os.environ.get("KL_ANDROID_PROJECT", ROOT.parent / "Legado-plus-for-Android"))

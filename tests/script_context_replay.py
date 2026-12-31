@@ -192,8 +192,8 @@ def verify_queue(worker):
         program = Path(tmp) / 'queue'
         link = '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections'
         subprocess.run([os.environ.get('CC', 'cc'), '-O1', '-Inative', '-Inative/core',
-                        '-ffunction-sections', '-fdata-sections', link, 'tests/script_context_download.c',
-                        'native/book.c', 'native/worker.c', 'native/downloads.c',
+                        '-ffunction-sections', '-fdata-sections', link, 'tests/c/script_context_download.c',
+                        'native/book.c', 'native/worker.c', 'native/shelf/downloads.c',
                         'native/core/protocol/json_util.c', 'native/core/reader/reader.c', '-o', program],
                        cwd=repo, check=True)
         verify_native(worker, program)

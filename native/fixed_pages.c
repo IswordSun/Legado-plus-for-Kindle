@@ -236,10 +236,10 @@ int kl_fixed_preview(kl_fixed_book book, const char *output, int width, int heig
 }
 
 #ifdef KL_DEVICE
-#include "cover.h"
+#include "shelf/cover.h"
 #include "display.h"
-#include "reader_controls.h"
-#include "reader_find.h"
+#include "reading/reader_controls.h"
+#include "reading/reader_find.h"
 #include "ui/scale.h"
 #include <linux/input.h>
 

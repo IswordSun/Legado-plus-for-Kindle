@@ -4,7 +4,7 @@
 #include "device/frontlight.h"
 #include "ui/painter.h"
 #include <time.h>
-#include "wifi_networks.h"
+#include "settings/wifi_networks.h"
 
 typedef struct {
     kl_core_device_status status;

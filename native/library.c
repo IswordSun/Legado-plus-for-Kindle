@@ -1,19 +1,19 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
-#include "cover.h"
-#include "cover_thumbnails.h"
-#include "app_settings.h"
+#include "shelf/cover.h"
+#include "shelf/cover_thumbnails.h"
+#include "settings/app_settings.h"
 #include "display.h"
 #include "epub.h"
 #include "library.h"
-#include "source_login.h"
-#include "shelf_controls.h"
-#include "dictionary.h"
+#include "login/source_login.h"
+#include "shelf/shelf_controls.h"
+#include "reading/dictionary.h"
 #include "reader_chrome.h"
-#include "reviews.h"
-#include "reader_controls.h"
+#include "reading/reviews.h"
+#include "reading/reader_controls.h"
 #include "text_projection.h"
-#include "wallpaper.h"
+#include "settings/wallpaper.h"
 #include "protocol/json_util.h"
 #include "reader/settings.h"
 #include "ui/painter.h"
@@ -23,7 +23,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include "wifi_address.h"
+#include "settings/wifi_address.h"
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/input.h>
@@ -7363,7 +7363,7 @@ static kl_core_ui_box cancel_cloud_open_box(geometry g) {
     return (kl_core_ui_box){(g.width - width) / 2, (g.height + kl_shelf_bar_height(g.width)) / 2 + height, width, height};
 }
 
-#include "library_tools.h"
+#include "shelf/library_tools.h"
 
 void kl_fast_start_ready(void) {
     static int released;

@@ -1,4 +1,4 @@
-#include "annotations.h"
+#include "reading/annotations.h"
 #include "text_projection.h"
 
 #include <assert.h>

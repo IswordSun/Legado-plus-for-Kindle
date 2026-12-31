@@ -9,7 +9,7 @@ mkdir -p "$output"
 
 sources=("$root/native/reader.c" "$root/native/reader_chrome.c" "$root/native/book.c" "$root/native/worker.c"
          "$root/native/fixed_pages.c" "$root/native/epub.c" "$root/native/epub_document.c" "$root/native/image.c"
-         "$root/native/chapter_images.c"
+         "$root/native/reading/chapter_images.c"
          "$root/native/text_projection.c" "$root/native/reader_script.c"
          "$core/chapter/document.c" "$core/protocol/json_util.c")
 for source in reader/{reader,font,fontcatalog,settings,footnotes,layout,epub_hyphen}.c \
@@ -43,9 +43,9 @@ case "$target" in
                       ui/{text_input,text_keyboard,status_view,clipboard}.c reader/selection.c vendor/qrcodegen.c; do
             sources+=("$core/$source")
         done
-        sources+=("$root/native/browser_assist.c" "$root/native/source_login.c" "$root/native/library.c" "$root/native/shelf_controls.c" "$root/native/wifi_networks.c" "$root/native/wifi_picker.c" "$root/native/downloads.c" "$root/native/reader_settings.c"
-                  "$root/native/app_settings.c" "$root/native/power.c" "$root/native/wallpaper.c" "$root/native/reviews.c"
-                  "$root/native/reader_find.c" "$root/native/annotations.c" "$root/native/dictionary.c")
+        sources+=("$root/native/login/browser_assist.c" "$root/native/login/source_login.c" "$root/native/library.c" "$root/native/shelf/shelf_controls.c" "$root/native/settings/wifi_networks.c" "$root/native/settings/wifi_picker.c" "$root/native/shelf/downloads.c" "$root/native/reading/reader_settings.c"
+                  "$root/native/settings/app_settings.c" "$root/native/power.c" "$root/native/settings/wallpaper.c" "$root/native/reading/reviews.c"
+                  "$root/native/reading/reader_find.c" "$root/native/reading/annotations.c" "$root/native/reading/dictionary.c")
         output_name=kindle-legado
         ;;
     *) echo "Usage: $0 [host|kindlepw2|kindlehf]" >&2; exit 2 ;;
@@ -53,10 +53,10 @@ esac
 
 if [ "$target" != host ] && [ "${KL_TEST_SOURCE_LOGIN:-0}" = 1 ]; then
     # The scripted reader includes both units to exercise the actual event loop.
-    ui_sources=("$root/tests/source_login_ui.c" "$root/tests/source_login_library.c")
+    ui_sources=("$root/tests/c/source_login_ui.c" "$root/tests/c/source_login_library.c")
     for source in "${sources[@]}"; do
         case "$source" in
-            "$root/native/reader.c"|"$root/native/source_login.c"|"$root/native/library.c") continue ;;
+            "$root/native/reader.c"|"$root/native/login/source_login.c"|"$root/native/library.c") continue ;;
         esac
         ui_sources+=("$source")
     done
@@ -79,7 +79,7 @@ if [ "$target" != host ] && [ "${KL_CODE_OBFUSCATION:-0}" = 1 ]; then
     for index in "${!sources[@]}"; do
         source=${sources[$index]}
         case "$source" in
-            "$root/native/library.c"|"$root/native/app_settings.c") ;;
+            "$root/native/library.c"|"$root/native/settings/app_settings.c") ;;
             *) continue ;;
         esac
         object="$source_staging/$(basename "$source" .c)"

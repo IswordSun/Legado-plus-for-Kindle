@@ -174,7 +174,7 @@
 
 长目录会分批检查，找到够显示一页的章节和下一页第一章后暂停。右上角显示「已检查」时，左侧是目前找到的章数，翻到后面会继续检查。这里只核对正文，插图可能仍需在图书详情里补齐。如果点开时缓存已失效，可以联网后点提示重试。
 
-见[离线目录回放](../tests/offline_directory_replay.py)和[原生阅读事件测试](../tests/offline_resume_ui.c)。
+见[离线目录回放](../tests/offline_directory_replay.py)和[原生阅读事件测试](../tests/c/offline_resume_ui.c)。
 
 ### 恢复整本下载
 
@@ -184,7 +184,7 @@
 
 用 WebDAV 同步书架和进度后，每台设备分别检查自己的离线正文。换到另一台 Kindle 时，要离线阅读仍需在这台设备上下载。
 
-见[书架与目录更新回放](../tests/catalog_updates_replay.py)、[新章下载回放](../tests/download_updates_replay.py)、[整本恢复和跨设备回放](../tests/download_batches_replay.py)、[缓存损坏与写入失败回放](../tests/cache_integrity_replay.py)和[原生目录筛选测试](../tests/catalog_updates_ui.c)。
+见[书架与目录更新回放](../tests/catalog_updates_replay.py)、[新章下载回放](../tests/download_updates_replay.py)、[整本恢复和跨设备回放](../tests/download_batches_replay.py)、[缓存损坏与写入失败回放](../tests/cache_integrity_replay.py)和[原生目录筛选测试](../tests/c/catalog_updates_ui.c)。
 
 ## 目录更新脚本
 
@@ -488,7 +488,7 @@ Canvas 可以载入一至两张面板同源的 PNG 或 JPEG，支持裁剪、缩
 
 「已登录」表示本机有该书源的会话，平台仍可能要求重新验证。点「已登录」后选右上角「退出登录」可清除本机的会话，无需更改 WebDAV 设置。删除书源或替换登录规则后需要重新登录。应用不会把登录表单作为账号档案保存，成功登录的请求头、令牌和 Cookie 存在设备私有目录，独立于书源导出、备份和 WebDAV 同步。
 
-[站点会话回放](../tests/site_cookie_replay.py)用本地 HTTPS 验证绑定、替换、跨站隔离和退出。[手机授权回放](../tests/source_phone_replay.py)用本地站点检查扫码、授权码、会话回传、过期和取消，可用 `--sample` 指定书山聚合 v6.20261202.1 文件。[登录回放](../tests/source_login_replay.py)使用本地服务和虚构账号验证失效、验证码、退出与规则变更。[分步表单回放](../tests/source_login_flow.py)检查重试、取消、进程中断与中间状态隔离。[账号切换回放](../tests/source_login_expiry.py)检查迟到的 401 响应只影响发出请求时的账号。[界面测试](../tests/source_login_ui.c)用两套 ARM 构建回放登录和续读。
+[站点会话回放](../tests/site_cookie_replay.py)用本地 HTTPS 验证绑定、替换、跨站隔离和退出。[手机授权回放](../tests/source_phone_replay.py)用本地站点检查扫码、授权码、会话回传、过期和取消，可用 `--sample` 指定书山聚合 v6.20261202.1 文件。[登录回放](../tests/source_login_replay.py)使用本地服务和虚构账号验证失效、验证码、退出与规则变更。[分步表单回放](../tests/source_login_flow.py)检查重试、取消、进程中断与中间状态隔离。[账号切换回放](../tests/source_login_expiry.py)检查迟到的 401 响应只影响发出请求时的账号。[界面测试](../tests/c/source_login_ui.c)用两套 ARM 构建回放登录和续读。
 
 ### 书源登录请求头
 
@@ -523,7 +523,7 @@ Canvas 可以载入一至两张面板同源的 PNG 或 JPEG，支持裁剪、缩
 | 书源需要 WebView | 脚本调用了需要浏览器的接口。 |
 | 书源登录检查失败 | 页面有响应，但检查脚本报错或没有交回可解析的响应。 |
 
-这四类结果不会被批量清理自动选中。刷新章节时，只要其中一页登录检查失败，就保留上次成功保存的完整正文。此保护依赖书源脚本识别登录页。没有检查规则时，应用无法通用识别所有站点返回的登录提示。[搜读回放](../tests/login_response_replay.py) · [提示与清理判断](../tests/login_check_ui.c)
+这四类结果不会被批量清理自动选中。刷新章节时，只要其中一页登录检查失败，就保留上次成功保存的完整正文。此保护依赖书源脚本识别登录页。没有检查规则时，应用无法通用识别所有站点返回的登录提示。[搜读回放](../tests/login_response_replay.py) · [提示与清理判断](../tests/c/login_check_ui.c)
 
 ### 书源规则变量
 
@@ -597,7 +597,7 @@ JSON 详情页可以把 `init` 写成 `@put:{"tag":"$.kind"}$`，再用 `@get:{t
 
 开发版会先显示已返回的书，慢书源的结果随后追加。搜索中断后，在当前结果页点「继续搜索」即可补齐未完成的书源。还有书源没查完时，点「搜索剩余书源」。全部查过后，可以单独「重试失败书源」。需要登录或遇到限流时，先按提示处理。
 
-已完整返回的书源会跳过，包括没有匹配结果的书源。如果预览只显示了某个书源的部分结果，续搜会重新请求该源并去重。换关键词、切换搜索页或修改启用的书源后会重新查询。单次返回最多 1,024 条、4 MiB，多源结果可以分批查看，单个书源单页超出限制时仍可能截断。[多源续搜回放](../tests/search_resume_replay.py) · [操作回放](../tests/search_preview_ui.c)
+已完整返回的书源会跳过，包括没有匹配结果的书源。如果预览只显示了某个书源的部分结果，续搜会重新请求该源并去重。换关键词、切换搜索页或修改启用的书源后会重新查询。单次返回最多 1,024 条、4 MiB，多源结果可以分批查看，单个书源单页超出限制时仍可能截断。[多源续搜回放](../tests/search_resume_replay.py) · [操作回放](../tests/c/search_preview_ui.c)
 
 ## 翻页规则回归
 

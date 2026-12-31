@@ -1,6 +1,6 @@
 /* Exercise the same page boundaries used for drawing and touch navigation. */
 #include <assert.h>
-#include "reviews.c"
+#include "reading/reviews.c"
 
 /* The worker rejects extra fields. Exercise the actual native serializer. */
 static char sent[1024];

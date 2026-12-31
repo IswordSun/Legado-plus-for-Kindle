@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "../native/worker.h"
+#include "../../native/worker.h"
 
 #include <assert.h>
 #include <errno.h>

@@ -69,7 +69,7 @@ def check_pixels(root):
     probe = root / "chapter-images"
     linker = "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections"
     subprocess.run([os.environ.get("CC", "cc"), "-O2", "-ffunction-sections", "-fdata-sections",
-                    linker, "-Inative", "-Inative/core", "tests/chapter_images.c", "native/chapter_images.c",
+                    linker, "-Inative", "-Inative/core", "tests/c/chapter_images.c", "native/reading/chapter_images.c",
                     "native/image.c", "native/text_projection.c", "native/book.c", "native/core/reader/layout.c",
                     "native/core/reader/epub_hyphen.c", "native/core/vendor/liblinebreak/linebreak.c",
                     "native/core/vendor/liblinebreak/linebreakdata.c", "native/core/vendor/liblinebreak/linebreakdef.c",

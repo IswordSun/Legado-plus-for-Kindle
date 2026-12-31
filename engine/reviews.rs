@@ -13,8 +13,8 @@ use std::time::Duration;
 
 const ORIGIN: &str = "https://www.jjwxc.net";
 pub(super) const MAX_BODY: usize = 2 * 1024 * 1024;
-const PER_PAGE: u32 = 20; // Matches KL_COMMENT_BATCH_SIZE in native/reviews.c.
-const REPLIES_PER_PAGE: u32 = 10; // Matches KL_REPLY_BATCH_SIZE in native/reviews.c.
+const PER_PAGE: u32 = 20; // Matches KL_COMMENT_BATCH_SIZE in native/reading/reviews.c.
+const REPLIES_PER_PAGE: u32 = 10; // Matches KL_REPLY_BATCH_SIZE in native/reading/reviews.c.
 const EMOJI_FILE_LIMIT: usize = 64 * 1024;
 const EMOJI_EDGE_LIMIT: u32 = 128;
 

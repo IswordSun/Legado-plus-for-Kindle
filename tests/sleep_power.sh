@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf '%s\n' '#!/bin/sh' '[ "$*" = "-s com.lab126.powerd state" ] || exit 1' 'echo "$MOCK_POWER"' > "$work/get"
 chmod +x "$work/get"
-"${CC:-cc}" -std=c11 -Inative/core/device "-DKL_CORE_LIPC_GET=\"$work/get\"" tests/sleep_power.c -o "$work/power"
+"${CC:-cc}" -std=c11 -Inative/core/device "-DKL_CORE_LIPC_GET=\"$work/get\"" tests/c/sleep_power.c -o "$work/power"
 # Model the device FD limit. Some hosts otherwise issue a million close()
 # calls per probe before exec, which can consume the entire probe deadline.
 (
@@ -14,7 +14,7 @@ chmod +x "$work/get"
     "$work/power"
 )
 "${CC:-cc}" -std=c11 native/core/input/framework_session.c -o "$work/fw"
-"${CC:-cc}" -std=c11 -Inative/core/input tests/framework_session_handover.c -o "$work/handover"
+"${CC:-cc}" -std=c11 -Inative/core/input tests/c/framework_session_handover.c -o "$work/handover"
 for profile in cvm java; do
     mkdir "$work/$profile"
     (cd "$work/$profile" && ../handover "$profile")

@@ -15,7 +15,7 @@ const FORMAT: UploadError = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "文件格式�
 const LARGE: UploadError = (StatusCode::PAYLOAD_TOO_LARGE, "文件超过格式大小限制");
 const BUNDLE: UploadError = (StatusCode::BAD_REQUEST, "请一起选择同名的 IFO、IDX 和 DICT 文件，可附加 SYN");
 const DUPLICATE: UploadError = (StatusCode::CONFLICT, "已有同名文件，请改名后再传");
-const WALLPAPER_LIMIT: usize = 8 * 1024 * 1024; // native/wallpaper.c: IMAGE_BYTES and IMAGE_PIXELS
+const WALLPAPER_LIMIT: usize = 8 * 1024 * 1024; // native/settings/wallpaper.c: IMAGE_BYTES and IMAGE_PIXELS
 
 #[derive(Deserialize)]
 pub(super) struct Upload {

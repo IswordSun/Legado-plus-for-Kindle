@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "shelf_controls.h"
-#include "reader_controls.h"
+#include "reading/reader_controls.h"
 #include "display.h"
-#include "wifi_picker.h"
+#include "settings/wifi_picker.h"
 #include "device/lipc.h"
 #include "device/network.h"
 #include <math.h>

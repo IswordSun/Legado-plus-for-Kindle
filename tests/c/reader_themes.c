@@ -1,5 +1,5 @@
 // Exercise the theme UI without linking Kindle hardware controls on the host.
-#include "reader_settings.c"
+#include "reading/reader_settings.c"
 #include <assert.h>
 
 // Opening the font picker must never query device controls.

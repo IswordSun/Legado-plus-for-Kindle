@@ -1,6 +1,6 @@
 /* Exercise the production native queue. Each invocation is a fresh process. */
 #define _POSIX_C_SOURCE 200809L
-#include "downloads.h"
+#include "shelf/downloads.h"
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>

@@ -1,7 +1,7 @@
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "book.h"
-#include "chapter_images.h"
+#include "reading/chapter_images.h"
 #include "epub.h"
 #include "fixed_pages.h"
 #include "reader_chrome.h"
@@ -16,24 +16,24 @@
 #include <time.h>
 
 #ifdef KL_DEVICE
-#include "annotations.h"
-#include "browser_assist.h"
-#include "dictionary.h"
+#include "reading/annotations.h"
+#include "login/browser_assist.h"
+#include "reading/dictionary.h"
 #include "ui/text_keyboard.h"
-#include "app_settings.h"
-#include "cover.h"
+#include "settings/app_settings.h"
+#include "shelf/cover.h"
 #include "device/profile.h"
 #include "display.h"
 #include "eink/eink.h"
 #include "input/input.h"
 #include "library.h"
-#include "source_login.h"
-#include "reader_settings.h"
+#include "login/source_login.h"
+#include "reading/reader_settings.h"
 #include "reader/fontcatalog.h"
 #include "reader_script.h"
-#include "reader_controls.h"
-#include "reader_find.h"
-#include "reviews.h"
+#include "reading/reader_controls.h"
+#include "reading/reader_find.h"
+#include "reading/reviews.h"
 #include "runtime.h"
 #include "ui/painter.h"
 #include <fcntl.h>

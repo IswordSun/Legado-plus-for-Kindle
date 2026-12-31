@@ -1,4 +1,4 @@
-"""Exercise tests/offline_resume_ui.c with separate caches and one saved place.
+"""Exercise tests/c/offline_resume_ui.c with separate caches and one saved place.
 
 Run against partial_response_replay.site(). The callbacks invoke a worker for
 each data directory, run the native test in that directory and copy just the

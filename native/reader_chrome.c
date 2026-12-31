@@ -1,6 +1,6 @@
 #include "reader_chrome.h"
 #include "reader_bands.h"
-#include "reader_controls.h"
+#include "reading/reader_controls.h"
 
 #include <math.h>
 #include <stdio.h>

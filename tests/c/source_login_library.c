@@ -17,7 +17,7 @@ static int library_start(kl_worker *worker,const char *program,const char *state
     return 0;
 }
 
-#include "wifi_address.h"
+#include "settings/wifi_address.h"
 static int test_wifi_ip(char *ip,char *mask) {
     strcpy(ip,"127.0.0.1");
     strcpy(mask,"255.0.0.0");

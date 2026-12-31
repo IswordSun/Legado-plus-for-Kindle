@@ -1,6 +1,6 @@
 /* Read an illustrated worker reply on stdin. Inspect the real image planes
    independently of clipping and pagination on the first page. */
-#include "chapter_images.h"
+#include "reading/chapter_images.h"
 #include "protocol/json_util.h"
 #include "vendor/stb_image.h"
 

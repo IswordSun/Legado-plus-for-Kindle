@@ -37,7 +37,7 @@ static int loopback_wifi(char *ip,char *mask) {
     return 0;
 }
 #define portal_wifi loopback_wifi
-#include "source_login.c"
+#include "login/source_login.c"
 #include "ui/clipboard.h"
 #undef main
 #undef NDEBUG

@@ -45,8 +45,8 @@ def verify(command, run, remove, server, origin):
 def build_queue(name, queue):
     link = '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections'
     subprocess.run([os.environ.get('CC', 'cc'), '-O1', '-Inative', '-Inative/core',
-                    '-ffunction-sections', '-fdata-sections', link, f'tests/{name}.c',
-                    'native/book.c', 'native/worker.c', 'native/downloads.c',
+                    '-ffunction-sections', '-fdata-sections', link, f'tests/c/{name}.c',
+                    'native/book.c', 'native/worker.c', 'native/shelf/downloads.c',
                     'native/core/protocol/json_util.c', 'native/core/reader/reader.c', '-o', queue],
                    cwd=Path(__file__).resolve().parents[1], check=True)
 

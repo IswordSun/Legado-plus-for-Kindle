@@ -29,7 +29,7 @@ MODELS = ("pw2", "kpw3", "kv", "pw6")
 def reader_probe(folder, hard):
     # Run the same assertions as the desktop replay, with the device's ABI.
     native = ROOT / "native"
-    units = ("dictionary.c", "book.c", "reader_script.c", "core/reader/reader.c",
+    units = ("reading/dictionary.c", "book.c", "reader_script.c", "core/reader/reader.c",
              "core/reader/layout.c", "core/protocol/json_util.c")
     target = "arm-linux-musleabihf" if hard else "arm-linux-musleabi"
     probe = folder / target
@@ -40,13 +40,13 @@ def reader_probe(folder, hard):
     subprocess.run(["zig", "cc", "-target", target, "-mcpu=cortex_a9", "-static", "-s",
                     "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-O1", "-UNDEBUG", "-ffunction-sections",
                     "-fdata-sections", "-Wl,--gc-sections", "-I", native, "-I", native / "core",
-                    ROOT / "tests/dictionary.c", *[native / unit for unit in units], "-o", probe],
+                    ROOT / "tests/c/dictionary.c", *[native / unit for unit in units], "-o", probe],
                    env=env, check=True)
     return probe.read_bytes()
 
 
 def fixtures():
-    # Inputs for tests/dictionary.c's auto, manual and aliases modes.
+    # Inputs for tests/c/dictionary.c's auto, manual and aliases modes.
     definition = "phonetic\0<b>灯塔</b>".encode()
     files = {
         "words.tsv": "\ufeff海风\t第一义\r\nOne word\t词语\n海风\t第二义\n坏行\n".encode(),

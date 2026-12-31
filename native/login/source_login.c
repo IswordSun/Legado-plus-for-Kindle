@@ -8,7 +8,7 @@
 #include "vendor/stb_image.h"
 #include "vendor/qrcodegen.h"
 #include <arpa/inet.h>
-#include "wifi_address.h"
+#include "settings/wifi_address.h"
 #include <poll.h>
 #include <signal.h>
 #ifndef portal_wifi
