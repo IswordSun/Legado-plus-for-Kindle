@@ -34,6 +34,24 @@ static uint64_t event_time(const struct input_event *event,int monotonic) {
     return (uint64_t)seconds*1000u+(uint64_t)micros/1000u;
 }
 
+#ifndef KL_CORE_KOBO_SAGE
+static void detach_optional_keys(kl_core_input *in, const char *stage, int err) {
+    if (in->fd_keys >= 0) {
+        fprintf(stderr, "input: optional PagePress fd=%d detached (%s errno=%d)\n",
+                in->fd_keys, stage, err);
+        close(in->fd_keys);
+        in->fd_keys = -1;
+    }
+    in->clock_monotonic &= ~2u;
+}
+
+static int evdev_is_removable(int fd) {
+    struct input_id id = {0};
+    return ioctl(fd, EVIOCGID, &id) == 0 &&
+           (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_USB);
+}
+#endif
+
 #if defined(KL_DEVICE) && !defined(KL_CORE_KOBO_SAGE)
 /* Older Type B kernels suppress unchanged coordinates but provide no slot
    snapshot. Only on exclusive open, invalidate idle slots so the next real
@@ -213,12 +231,26 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
     in->touch_min_y = y.minimum; in->touch_max_y = y.maximum;
     // Own touch/PagePress while framework is stopped. close() releases the
     // grab even if the process is terminated by the independent watchdog.
+#ifdef KL_CORE_KOBO_SAGE
     if (ioctl(in->fd_touch, EVIOCGRAB, 1) < 0 ||
         (in->fd_keys >= 0 && ioctl(in->fd_keys, EVIOCGRAB, 1) < 0)) {
         perror("input exclusive grab");
         kl_core_input_close(in);
         return -1;
     }
+#else
+    if (ioctl(in->fd_touch, EVIOCGRAB, 1) < 0) {
+        perror("input exclusive grab");
+        kl_core_input_close(in);
+        return -1;
+    }
+    if (in->fd_keys >= 0 && !evdev_is_removable(in->fd_keys) &&
+        ioctl(in->fd_keys, EVIOCGRAB, 1) < 0) {
+        detach_optional_keys(in, "grab", errno);
+        idx[1] = -1;
+        evdev_cache_save(idx);
+    }
+#endif
     long long t_grab = input_mono_ms();
     if (in->touch_protocol == 0) {
         /* Older evdev drivers can drop unchanged axes and lack a slot snapshot. */
@@ -292,7 +324,16 @@ void kl_core_input_discard(kl_core_input *in) {
     for(unsigned i=0;i<3;i++)if(fds[i]>=0){
         unsigned batch=0;
         for(;batch<64;batch++){
-            ssize_t bytes=read(fds[i],raw,sizeof(raw));if(bytes<=0)break;
+            ssize_t bytes=read(fds[i],raw,sizeof(raw));
+            if(bytes<=0){
+#ifndef KL_CORE_KOBO_SAGE
+                if(fds[i]==in->fd_keys &&
+                   (bytes==0 || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR))){
+                    detach_optional_keys(in,"discard",bytes<0?errno:0);
+                }
+#endif
+                break;
+            }
             if (fds[i] == in->fd_touch) {
                 if (bytes % sizeof(raw[0])) { overflow = 1; break; }
                 for (size_t k = 0; k < (size_t)bytes / sizeof(raw[0]); k++) {
@@ -399,15 +440,37 @@ int kl_core_input_poll(kl_core_input *in, kl_core_event *ev, int timeout_ms) {
     if (rc < 0) return errno == EINTR ? 0 : -1;
     if (!rc) return 0;
     for (int i = 0; i < n; i++) {
-        if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+        if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+#ifndef KL_CORE_KOBO_SAGE
+            if (pfd[i].fd == in->fd_keys) {
+                detach_optional_keys(in, "poll", 0);
+                continue;
+            }
+#endif
+            return -1;
+        }
         if (!(pfd[i].revents & POLLIN)) continue;
         struct input_event raw[16];
         ssize_t bytes = read(pfd[i].fd, raw, sizeof(raw));
         if (bytes < 0) {
             if (errno == EAGAIN || errno == EINTR) continue;
+#ifndef KL_CORE_KOBO_SAGE
+            if (pfd[i].fd == in->fd_keys) {
+                detach_optional_keys(in, "read", errno);
+                continue;
+            }
+#endif
             return -1;
         }
-        if (!bytes || bytes % sizeof(raw[0])) return -1;
+        if (!bytes || bytes % sizeof(raw[0])) {
+#ifndef KL_CORE_KOBO_SAGE
+            if (pfd[i].fd == in->fd_keys && !bytes) {
+                detach_optional_keys(in, "eof", 0);
+                continue;
+            }
+#endif
+            return -1;
+        }
         in->pending_count = (int)(bytes / sizeof(raw[0]));
         in->pending_index = 0;
         in->pending_touch = pfd[i].fd == in->fd_touch;
