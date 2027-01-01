@@ -2,7 +2,7 @@
 
 **Legado plus for Kindle** · 在已越狱的 Kindle 上读书、追连载，换到[安卓手机](https://github.com/IswordSun/Legado-plus-for-Android)接着读。
 
-**[下载 v0.7.6 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.6/kindle-legado-0.7.6-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.6.md)
+**[下载 v0.7.7 安装包](https://github.com/IswordSun/Legado-plus-for-Kindle/releases/download/v0.7.7/kindle-legado-0.7.7-install.zip)** · [安装指南](release/INSTALL.md) · [更新说明](release/CHANGELOG-0.7.7.md)
 
 > **WebDAV 升级提醒**　先在旧版同步并备份，再升级所有设备。Kindle v0.7.6 和安卓 v0.1.5 起使用新目录。[迁移步骤](#跨设备续读)
 
@@ -28,21 +28,23 @@
 ## 安装与升级
 
 - **首次安装**　需要 KUAL 或 SH_Integration / Scriptlets 文档启动器。解压后把 `kindle-legado/` 和 `fonts/` 复制到 Kindle 根目录，合并同名目录并保留已有字体。按[安装指南](release/INSTALL.md#首次安装)复制启动文件，安全弹出并拔掉 USB 后打开「开源阅读plus」。
-- **已有旧版**　v0.7.4 起可在「设置 → [在线升级](release/ONLINE-UPDATE.md)」更新。v0.7.3 及更早版本请先备份，用 USB [手动升级一次](release/INSTALL.md#升级与回退)。
+- **已有旧版**　v0.7.4 起可在「我的 → [在线升级](release/ONLINE-UPDATE.md)」更新（旧版入口在「设置」）。v0.7.3 及更早版本请先备份，用 USB [手动升级一次](release/INSTALL.md#升级与回退)。
 
 ## 开始阅读
+
+底部导航为「书架、发现、我的」，右侧保留翻页键。旧版的「搜书」和「设置」分别对应「发现」和「我的」。
 
 - **导入本地书**　把文件放进 `kindle-legado/inbox/books/`，断开 USB 后点「书架 → 导入 → 本地书籍」。支持无 DRM 的 TXT、EPUB、MOBI、AZW3、PDF、CBZ 等文件。[格式与大小限制](release/INSTALL.md#本地书格式与大小)
 - **无线传书**　点「书架 → 导入 → Wi-Fi 传书」。用同一 Wi-Fi 下的手机或电脑打开屏幕上的地址，输入访问码，可[批量发送书籍、字体、词典、书源和休眠壁纸](release/INSTALL.md#用-wi-fi-传文件)。
 - **阅读与批注**　长按正文可划线、写笔记、查词或搜索全书。竖排 EPUB 支持小字夹注，在线书可在详情页补齐缺图。
-- **追连载**　应用不内置或提供书源。在「搜书 → 书源管理 → 导入 / 订阅」添加可信的 Legado 3.0 书源，按需[登录](release/SOURCE-COMPATIBILITY.md#在-kindle-上登录书源)。在目录点「只看新章 → [下载新章](release/SOURCE-COMPATIBILITY.md#只下载新章)」，可一次下载分散在各卷的更新。
-- **快速启动**　「设置 → 快速启动（实验性）」默认关闭。Voyage 通过设备检查后也可开启，退出应用再打开即可生效。[适用条件与恢复常规启动](release/INSTALL.md#升级与回退)
+- **追连载**　应用不内置或提供书源。在「发现 → 书源管理 → 导入 / 订阅」添加可信的 Legado 3.0 书源，按需[登录](release/SOURCE-COMPATIBILITY.md#在-kindle-上登录书源)。在目录点「只看新章 → [下载新章](release/SOURCE-COMPATIBILITY.md#只下载新章)」，可一次下载分散在各卷的更新。
+- **快速启动**　「我的 → 快速启动（实验性）」默认关闭。Voyage 通过设备检查后也可开启，退出应用再打开即可生效。[适用条件与恢复常规启动](release/INSTALL.md#升级与回退)
 
 ## 跨设备续读
 
 两端使用同一个 WebDAV 地址和账号，无需配对。[旧版迁移](docs/webdav-v2.md)时保留原地址和旧目录，应用会自动创建 `LegadoPlus/`，只迁移已开启的项目。迁移后请停用旧版，避免新记录留在旧目录。
 
-1. 在「设置 → 云端同步」填写账号信息，再进「同步内容」选择项目。安卓端在「我的 → WebDAV」选择对应项目。
+1. 在「我的 → 云端同步」填写账号信息，再进「同步内容」选择项目。安卓端在「我的 → WebDAV」选择对应项目。
 2. 如需同步分组和置顶，Kindle 开启「分组与书源」，手机开启「书架分组和置顶」。
 3. 先同步有阅读记录的设备，再到另一台同步并核对书架、进度、书签和笔记。Kindle 在「云端同步」页点「立即同步」。
 

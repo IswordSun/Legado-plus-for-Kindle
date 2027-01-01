@@ -1,0 +1,221 @@
+--- a/crates/reader-core/src/lib.rs
++++ b/crates/reader-core/src/lib.rs
+@@ -28,3 +28,5 @@
+ mod kindle_script_cache;
+ pub mod kindle_android_chinese;
+ pub mod kindle_review_rules;
++mod kindle_web_font_rules;
++mod kindle_page_state;
+--- a/crates/reader-core/src/error/mod.rs
++++ b/crates/reader-core/src/error/mod.rs
+@@ -27,6 +27,8 @@
+     pub fn code(&self) -> &'static str {
+         match self {
+             ReaderCoreError::App(AppError::NotFound(_)) => "SOURCE_NOT_FOUND",
++            ReaderCoreError::App(AppError::BadRequest(message)) if message == crate::kindle_page_state::PREVIEW =>
++                "SOURCE_CHAPTER_PREVIEW",
+             ReaderCoreError::App(AppError::BadRequest(_)) => "SOURCE_PARSE_FAILED",
+             ReaderCoreError::App(AppError::Db(_)) | ReaderCoreError::Sqlx(_) => "DB_ERROR",
+             ReaderCoreError::App(AppError::Http(_)) | ReaderCoreError::Http(_) => "NETWORK_FAILED",
+--- a/crates/reader-core/src/parser/rule_engine.rs
++++ b/crates/reader-core/src/parser/rule_engine.rs
+@@ -719 +719 @@
+-    let prepared = ctx.prepare(init, |rule, vars| eval_html_metadata(rule, &doc, base_url, vars, true));
++    let prepared = ctx.prepare(init, |rule, vars| eval_html_metadata(rule, &doc, base_url, vars, true, Some(body)));
+@@ -751,0 +752,3 @@
++    // An unscoped script must see the original page. DOM serialization
++    // can reorder attributes or add wrappers around embedded JSON.
++    let raw = rule.init.as_deref().unwrap_or("").trim().is_empty().then_some(body);
+@@ -756 +759 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw))
+@@ -761 +764 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw))
+@@ -766 +769 @@
+-        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true, raw));
+@@ -770 +773 @@
+-        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true, raw));
+@@ -774 +777 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw));
+@@ -778 +781 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw));
+@@ -782 +785 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw))
+@@ -783,0 +787,3 @@
++    let cover_url = cover_url.map(|selected| {
++        crate::kindle_page_state::cover(body, base_url, &name, &selected).unwrap_or(selected)
++    });
+@@ -787 +793 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw));
+@@ -791 +797 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx))
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw))
+@@ -796 +802 @@
+-        .and_then(|r| eval_field_html_doc_with_ctx(r, &doc, base_url, ctx));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, false, raw));
+@@ -800 +806 @@
+-        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true));
++        .and_then(|r| eval_html_metadata(r, &doc, base_url, ctx, true, raw));
+@@ -1563,9 +1568,0 @@
+-fn eval_field_html_doc_with_ctx(
+-    rule: &str,
+-    doc: &scraper::Html,
+-    base_url: &str,
+-    ctx: &mut Variables,
+-) -> Option<String> {
+-    eval_html_metadata(rule, doc, base_url, ctx, false)
+-}
+-
+@@ -1577,0 +1575 @@
++    raw: Option<&str>,
+@@ -1580 +1578 @@
+-        eval_html_metadata(selector, doc, base_url, vars, true)
++        eval_html_metadata(selector, doc, base_url, vars, true, raw)
+@@ -1595,0 +1594 @@
++    let markup = || raw.map_or_else(|| doc.html(), str::to_owned);
+@@ -1598 +1597 @@
+-        interpolate_common_templates(rule, document.get_or_insert_with(|| doc.html()), base_url, ctx)
++        interpolate_common_templates(rule, document.get_or_insert_with(markup), base_url, ctx)
+@@ -1606 +1605 @@
+-    }, || document.unwrap_or_else(|| doc.html()), None)
++    }, || document.unwrap_or_else(markup), None)
+--- a/crates/reader-core/src/storage/cache/file_cache.rs
++++ b/crates/reader-core/src/storage/cache/file_cache.rs
+@@ -312,13 +312,28 @@
+ 
+ // None means unreadable. Only book details inspect artwork. Title images
+ // have no marker in the plain text, so check the sidecar even without one.
+-pub(crate) async fn offline_body(root: &Path, path: &Path, inspect_art: bool) -> Option<usize> {
++// Old builds cached the two visible paragraphs of some previews. Recheck
++// matching legacy entries online once. A short chapter alone is not a gate.
++pub(crate) async fn needs_access_check(path: &Path, url: &str, text: &str) -> bool {
++    if text.len() > 768 || !text.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c))
++        || text.lines().filter(|s| !s.trim().is_empty()).count() != 2 {
++        return false;
++    }
++    let Ok(page) = url::Url::parse(url) else { return false };
++    if !page.path().strip_prefix("/reader/").is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())) {
++        return false;
++    }
++    read_chapter_metadata(path, text).await.is_some_and(|m| m.web_font_hash.is_some() && !m.access_checked)
++}
++
++pub(crate) async fn offline_body(root: &Path, path: &Path, url: &str, inspect_art: bool) -> Option<usize> {
+     let limit = Some(MAX_CHAPTER_BYTES);
+     let text = match read_pair(path, limit) {
+         Ok((Some(text), true)) => text,
+         Ok((_, false)) => retry_cache_read(root, path, limit).await.ok()??,
+         _ => return None,
+     };
++    if needs_access_check(path, url, &text).await { return None; }
+     if inspect_art {
+         if let Some(meta) = read_chapter_metadata(path, &text).await {
+             return Some(meta.missing_images(&text));
+@@ -341,6 +356,10 @@
+ 
+ #[derive(Clone, Default, Deserialize, Serialize)]
+ pub(crate) struct ChapterMetadata {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub web_font_hash: Option<String>,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub access_checked: bool,
+     pub notes: Footnotes,
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub images: Vec<crate::kindle_illustrations::Illustration>,
+@@ -482,7 +501,7 @@
+     path: &Path, fingerprint: &str, old_fingerprint: Option<&str>, metadata: &ChapterMetadata,
+ ) -> io::Result<()> {
+     let path = path.with_extension("notes");
+-    let has_metadata = metadata.title.is_some() || metadata.title_image.is_some() ||
++    let has_metadata = metadata.web_font_hash.is_some() || metadata.title.is_some() || metadata.title_image.is_some() ||
+         !metadata.images.is_empty() || !metadata.notes.is_empty();
+     if !has_metadata && !path.is_file() {
+         return Ok(());
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -233,6 +233,7 @@
+ }
+ 
+ pub struct KindleChapter {
++    pub web_font_hash: Option<String>,
+     pub body: String,
+     pub footnotes: Option<Value>,
+     pub title: Option<String>,
+@@ -2292,7 +2293,7 @@
+             .unwrap_or_default();
+         let image_edits = crate::kindle_illustrations::anchor_edits(&body, &metadata.images);
+         let images = crate::kindle_illustrations::chapter_images(&metadata.images);
+-        KindleChapter { body, footnotes, images, image_count, image_edits, title: metadata.title, title_image_base64, title_image_options, title_image_action }
++        KindleChapter { web_font_hash: metadata.web_font_hash, body, footnotes, images, image_count, image_edits, title: metadata.title, title_image_base64, title_image_options, title_image_action }
+     }
+ 
+     pub async fn kindle_chapter_title_photo(
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -1262,6 +1262,7 @@
+         let mut first_page = None;
+         let mut all_content = String::new();
+         let mut footnotes = Footnotes::default();
++        let mut web_font_hash = None;
+         let mut pages = PageQueue::new(chapter_url, 64);
+         let mut boundaries = Boundaries::default();
+         let mut explicit_chain = false;
+@@ -1307,6 +1308,10 @@
+                     continue;
+                 }
+             }
++            // A gated continuation invalidates the whole in-flight chapter.
++            if crate::kindle_page_state::locked(&response.body, &response.url) {
++                return Err(AppError::BadRequest(crate::kindle_page_state::PREVIEW.into()));
++            }
+             let (mut content, markup, images) = self.checked_page_output(source, || {
+                 self.parser.content_page(source, &response.body, &response.url, &url, crate::kindle_illustrations::MAX_PICTURES.saturating_sub(footnotes.images.len()))
+             }, |r| r.as_ref().is_ok_and(|(text, _, images)| {
+@@ -1358,6 +1363,12 @@
+                     return Ok((String::new(), ChapterMetadata::default()));
+                 }
+             } else {
++                if let Some(spec) = rule.and_then(|r| r.web_font.as_ref()) {
++                    use crate::kindle_web_font_rules::{detect, merge};
++                    detect(spec, &response.body, &response.url, &content)
++                        .and_then(|found| merge(&mut web_font_hash, found))
++                        .map_err(|message| AppError::BadRequest(message.into()))?;
++                }
+                 append_chapter_text(&mut all_content, &mut footnotes, &response.body, markup.as_deref(), &content, images)?;
+             }
+             if pages.fetched == 1 && (supplemental_rule.is_some() || title_rule.is_some()) {
+@@ -1397,7 +1408,7 @@
+         }
+         // A source can supply a separate reading title from the first page.
+         // As in Legado, an optional title rule may fail without losing the body.
+-        let mut metadata = ChapterMetadata { notes: footnotes, ..Default::default() };
++        let mut metadata = ChapterMetadata { notes: footnotes, access_checked: web_font_hash.is_some(), web_font_hash, ..Default::default() };
+         if let (Some(rule), Some(response)) = (title_rule, first_page) {
+             if let Ok(Ok((value, _, _))) = self.checked_js(source, || {
+                 self.parser.chapter_title_field(source, rule, &response.body, &response.url, chapter_url)
+@@ -1428,7 +1439,7 @@
+         &self, user_ns: &str, book_url: &str, chapter_url: &str, inspect_art: bool,
+     ) -> Option<usize> {
+         let path = self.cache.chapter_path(user_ns, &md5_hex(book_url), chapter_url);
+-        crate::storage::cache::file_cache::offline_body(&self.storage_dir, &path, inspect_art).await
++        crate::storage::cache::file_cache::offline_body(&self.storage_dir, &path, chapter_url, inspect_art).await
+     }
+ 
+     pub(crate) async fn read_cached_chapter(
+@@ -1437,6 +1448,9 @@
+         let path = self.cache.chapter_path(user_ns, &md5_hex(book_url), chapter_url);
+         let cached = read_verified_cache(&self.storage_dir, &path, Some(MAX_CHAPTER_BYTES))
+             .await.ok().flatten()?;
++        if crate::storage::cache::file_cache::needs_access_check(&path, chapter_url, &cached).await {
++            return None;
++        }
+         if !looks_like_utf8_latin1_mojibake(&cached) {
+             return Some(cached);
+         }

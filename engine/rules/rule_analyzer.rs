@@ -292,6 +292,77 @@ pub(super) fn strip_mode_prefix(rule: &str) -> &str {
     rule
 }
 
+/// Parse a Legado field binding list, retaining commas inside quoted
+/// selectors, JSON paths, attribute selectors and nested expressions.
+pub(super) fn field_assignments(input: &str, limit: usize) -> Option<Vec<(String, String)>> {
+    fn atom(raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        if raw.starts_with('"') {
+            if raw.contains(['\n', '\r', '\t']) {
+                let escaped = raw.replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+                return serde_json::from_str(&escaped).ok();
+            }
+            return serde_json::from_str(raw).ok();
+        }
+        if raw.starts_with('\'') {
+            return Some(raw.strip_prefix('\'')?.strip_suffix('\'')?.replace("\\'", "'"));
+        }
+        Some(raw.to_string())
+    }
+    let parts = split_top_level(input, &[","]);
+    if parts.parts.len() > limit { return None; }
+    parts.parts.iter().filter(|part| !part.is_empty()).map(|part| {
+        let (at, _) = find_next_delimiter(part, &[":"], 0)?;
+        Some((atom(&part[..at])?, atom(&part[at + 1..])?))
+    }).collect()
+}
+
+// Recognize only literal selector arguments and @get slots in quoted
+// strings. The replacement program depends on the *rule*, never on book
+// data. A quote, backslash or script marker in a field stays an ordinary
+// JS value, including when the field occurs inside a URL in a string.
+pub(super) fn script_fields(rule: &str) -> std::borrow::Cow<'_, str> {
+    use std::{borrow::Cow, sync::LazyLock};
+    if !rule.contains("{{$") && !rule.contains("@get:{") {
+        return Cow::Borrowed(rule);
+    }
+    static VALUE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r#"^(\{\{(\$[.\w\[\]-]+)\}\}|@get:\{([\w.-]+)\})"#
+    ).unwrap());
+    let mut out=String::new();
+    let mut offset=0;
+    let mut in_string=None;
+    let mut escaped=false;
+    for (i,ch) in rule.char_indices() {
+        if i<offset {continue;}
+        if escaped {escaped=false; continue;}
+        if ch=='\\' {escaped=true; continue;}
+        match in_string {
+            None if matches!(ch,'\''|'"') => in_string=Some(ch),
+            Some(q) if ch==q => in_string=None,
+            Some(q) if matches!(ch,'{'|'@') => {
+                let Some(m)=VALUE.captures(&rule[i..]) else {continue};
+                out.push_str(&rule[offset..i]);
+                out.push(q);
+                if let Some(key)=m.get(2) {
+                    out.push_str("+java.getString('");
+                    out.push_str(key.as_str());
+                } else {
+                    out.push_str("+book.getVariable('");
+                    out.push_str(&m[3]);
+                }
+                out.push_str("')+");
+                out.push(q);
+                offset=i+m[0].len();
+            }
+            _ => {}
+        }
+    }
+    if offset==0 { return Cow::Borrowed(rule) }
+    out.push_str(&rule[offset..]);
+    Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

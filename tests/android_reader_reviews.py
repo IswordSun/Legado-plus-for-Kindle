@@ -95,17 +95,18 @@ def exercise(dav, enabled):
     before = snap("before" if enabled else "ordinary")
     menu()
     if not enabled:
+        assert not dav.talk
         assert not any(n.get("content-desc") == "评论" for n, _ in nodes())
         return
     snap("menu")
-    assert not dav.talk
+    assert dav.talk == ["/talk/index"], dav.talk
     tap("评论")
     control("喜欢这座灯塔。")
     snap("chapter")
     tap("查看 1 条回复")
     control("第二遍才注意到。")
     tap("返回")
-    assert len(dav.talk) == 1
+    assert dav.talk == ["/talk/index", "/talk/chapter-1/1"], dav.talk
     points = [xy for n, xy in nodes() if n.get("text") == "查看 1 条回复"]
     assert len(points) == 2, points
     adb("shell", "input", "tap", *points[-1])
@@ -125,7 +126,8 @@ def exercise(dav, enabled):
     snap("paragraph")
     tap("返回")
     calls = len(dav.talk)
-    tap("在正文显示本章段评")
+    assert any(n.get("text") == "正文显示段评气泡" and n.get("checked") == "true" for n, _ in nodes())
+    tap("关闭")
     control(CHAPTERS[0][0])
     marked = snap("marked")
     assert len(dav.talk) == calls
@@ -137,7 +139,8 @@ def exercise(dav, enabled):
     assert marked == snap("marked-return")
     menu()
     tap("评论")
-    tap("隐藏本章段评标记")
+    tap("正文显示段评气泡")
+    tap("关闭")
     control(CHAPTERS[0][0])
     assert len(dav.talk) == calls+1
     assert before == snap("after"), "reading viewport moved"
@@ -147,6 +150,7 @@ def exercise(dav, enabled):
     tap("评论")
     control("暂无评论")
     tap("关闭")
+    assert dav.talk.count("/talk/index") == 2, dav.talk
     assert not dav.leaks, dav.leaks
     print("PASS", dav.talk)
 

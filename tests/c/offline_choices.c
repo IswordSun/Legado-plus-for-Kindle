@@ -92,21 +92,25 @@ static void check_screen(int w, int h) {
         assert(row.y >= bottom && row.h >= kl_core_ui_unit(w, 64));
         bottom = row.y + row.h;
     }
+    assert(menu.rows[DETAIL_DELETE].w && menu.rows[DETAIL_REMOVE].w);
+    assert(menu.rows[DETAIL_DELETE].y >= menu.rows[DETAIL_REMOVE].y + menu.rows[DETAIL_REMOVE].h);
     assert(bottom <= h && menu.rows[DETAIL_BATCH].h && menu.rows[DETAIL_EXPORT].h && menu.rows[DETAIL_UNGROUP].h);
     cache.group_filter[0] = 0;
     ui.group_count = book.group_mask = 0;
     book.remote_file = 1;
     menu = arrange_detail_management(g, &ui);
     assert(menu.rows[DETAIL_COVER].w && !menu.rows[DETAIL_CLEAR].w && !menu.rows[DETAIL_BATCH].w);
-    assert(!menu.rows[DETAIL_REMOVE].w && !menu.rows[DETAIL_UNGROUP].w);
+    assert(!menu.rows[DETAIL_REMOVE].w && !menu.rows[DETAIL_DELETE].w && !menu.rows[DETAIL_UNGROUP].w);
     book.cloud_only = 1;
     assert(arrange_detail_management(g, &ui).rows[DETAIL_REMOVE].w);
+    assert(arrange_detail_management(g, &ui).rows[DETAIL_DELETE].w);
     book.cloud_only = 0;
     book.remote_file = 0;
     book.source = KL_LOCAL_SOURCE;
     ui.manual_original_upload = 1;
     menu = arrange_detail_management(g, &ui);
     assert(menu.rows[DETAIL_UPLOAD].w && menu.rows[DETAIL_CLEAR].w && !menu.rows[DETAIL_SOURCE].w);
+    assert(menu.rows[DETAIL_DELETE].w);
     ui.manual_original_upload = 0;
     book.source = "sample";
     ui.detail_complete = 0;

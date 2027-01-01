@@ -19,10 +19,14 @@ export CARGO_TARGET_DIR="$PWD/.build/target"
 bash scripts/build-worker.sh host
 worker="$CARGO_TARGET_DIR/release/examples/kindle-worker"
 python3 tests/source_replay.py "$worker"
+python3 tests/source_public_reading_replay.py "$worker"
+python3 tests/webdav_deletion_replay.py "$worker"
 python3 tests/dictionary_replay.py "$worker"
 python3 tests/reading_resources_replay.py "$worker"
 python3 tests/wifi_upload_replay.py "$worker"
 ```
+
+[安卓公开目录测试](android_public_detail.py)使用本机虚构网页验证请求次数、试读提示和刷新。仅在已开启飞行模式并安装测试版的 LegadoLab 模拟器上运行 `KL_PLUS_LAB=1 python3 tests/android_public_detail.py`。脚本会清空模拟器里的测试应用数据。双端删除、离线重试与统计保留见[四机联测](book_deletion_replay.py)。
 
 需要预览器的测试先运行 `bash scripts/build-native.sh host`。
 

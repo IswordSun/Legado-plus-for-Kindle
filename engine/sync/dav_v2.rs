@@ -540,3 +540,94 @@ pub(super) async fn migrate_books(
     }
     Ok(migrated)
 }
+
+// A deletion ledger is V2-only. Never try a legacy fallback for a missing ledger.
+const DELETIONS: Key = ("Sync", "deletions.json");
+
+pub(super) async fn deletions(dav: &WebDavClient, pending: &BTreeMap<String, u64>) -> Result<BTreeMap<String, u64>> {
+    for _ in 0..4 {
+        let (data, tag) = read_at::<Document<u64>>(dav, DELETIONS, MAX_RESPONSE).await?
+            .map_or_else(|| (Document::new(), None), |(rows, tag)| (rows, Some(tag)));
+        data.check()?;
+        let mut rows = data;
+        super::deletions::validate(&rows.books)?;
+        let mut changed = false;
+        for (id, rev) in pending {
+            if rows.books.get(id).is_none_or(|old| old < rev) {
+                rows.books.insert(id.clone(), *rev);
+                changed = true;
+            }
+        }
+        if !changed { return Ok(rows.books); }
+        let bytes = serde_json::to_vec(&rows)?;
+        if bytes.len() > MAX_RESPONSE { return Err("WebDAV deletions too large".into()); }
+        if put(dav, DELETIONS, bytes, tag.as_ref()).await? { return Ok(rows.books); }
+    }
+    Err("WebDAV deletions changed repeatedly".into())
+}
+
+// Write false membership revisions even with group sync disabled so an
+// offline device cannot later pin or group a freshly imported copy.
+pub(super) async fn discard_groups(dav: &WebDavClient, ids: &BTreeSet<String>) -> Result<()> {
+    for _ in 0..4 {
+        let (mut groups, tag) = match read_at::<Organization>(dav, GROUPS, MAX_RESPONSE).await? {
+            Some((data, tag)) => (data, Some(tag)),
+            None => match legacy::<ShelfData>(dav, SHELF_DOMAIN, MAX_SOURCE_IMPORT_BYTES).await? {
+                Some(data) => (data.organization, None),
+                None => return Ok(()),
+            }
+        };
+        groups.validate()?;
+        if !groups.forget_books(ids)? { return Ok(()); }
+        let bytes = serde_json::to_vec(&groups)?;
+        if bytes.len() > MAX_RESPONSE { return Err("WebDAV groups too large".into()); }
+        if put(dav, GROUPS, bytes, tag.as_ref()).await? { return Ok(()); }
+    }
+    Err("WebDAV groups changed repeatedly".into())
+}
+
+pub(super) async fn discard_books(dav: &WebDavClient, ids: &BTreeSet<String>) -> Result<()> {
+    for _ in 0..4 {
+        let (mut data, tag) = resources(dav).await?;
+        let mut remove = BTreeSet::new();
+        for hash in data.books.keys().chain(data.pending.keys()) {
+            let url = format!("local://{hash}");
+            let id = BookBinding { source: local_books::SOURCE.into(), book_url: url.clone(), toc_url: url }.id()?;
+            if ids.contains(&id) { remove.insert(hash.clone()); }
+        }
+        if remove.is_empty() { return Ok(()); }
+        for hash in &remove {
+            if let Some(file) = data.books.get(hash) {
+                if !data.books.iter().any(|(key, name)| name == file && key != hash) {
+                    dav.plus_delete_original(file, hash).await?;
+                }
+            }
+        }
+        data.pending.retain(|id, _| !remove.contains(id));
+        data.books.retain(|id, _| !remove.contains(id));
+        if put(dav, RESOURCES, serde_json::to_vec(&data)?, tag.as_ref()).await? { return Ok(()); }
+    }
+    Err("WebDAV original index changed repeatedly".into())
+}
+
+pub(super) async fn discard_records(dav: &WebDavClient, ids: &BTreeSet<String>) -> Result<()> {
+    for _ in 0..4 {
+        let (mut remote, version) = library(dav).await?;
+        remote.validate()?;
+        let before = remote.books.len();
+        remote.books.retain(|id, _| !ids.contains(id));
+        if version.migrating {
+            if save_library(dav, &version, &remote).await? { return Ok(()); }
+            continue;
+        }
+        if before == remote.books.len() { return Ok(()); }
+        let (catalog, progress) = split(&remote);
+        // Delete anchors first. If interrupted, the catalog still describes
+        // every remaining position, and a retry can finish the same operation.
+        if version.second.save(dav, PROGRESS, serde_json::to_vec(&progress)?).await?
+            && version.first.save(dav, LIBRARY, serde_json::to_vec(&catalog)?).await? {
+            return Ok(());
+        }
+    }
+    Err("WebDAV catalog changed repeatedly".into())
+}

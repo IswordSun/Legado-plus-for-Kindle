@@ -263,8 +263,8 @@ pub(super) async fn view(core: &ReaderCore, filter: Option<String>) -> Result<Va
         if let Some(f) = filter.as_deref().filter(|f| !f.is_empty()) {
             let matches = match f {
                 "音频" | "漫画" | "小说" | "文件" => kind == f,
-                "段评" => s.capabilities.iter().any(|c| c == "paragraphReview"),
-                "章评" => s.capabilities.iter().any(|c| c == "chapterReview"),
+                "段评" => s.capabilities.iter().any(|c| matches!(c.as_str(), "paragraphReview" | "paragraphReviewPending")),
+                "章评" => s.capabilities.iter().any(|c| matches!(c.as_str(), "chapterReview" | "chapterReviewPending")),
                 "未分组" => s.tags.is_empty(),
                 _ => group.contains(f),
             };

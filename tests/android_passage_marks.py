@@ -39,7 +39,13 @@ def run():
         press("sample")
         visible(RIGHT, "1 / 2 章")
         original = snap("passage-first")
-        select(68, 138)
+        # On displays with a taller status bar the old point hits the chapter title.
+        # Only the single body line extends past x=200 in this fixture.
+        a, b = ink_rows(original, 200, 800, 108, 1530)[0]
+        first = min(i for i in range(40, 800)
+                    if any(original.getpixel((i, j))[1] < 120 for j in range(a, b+1)))
+        moon = (first + 16, (a+b)//2)
+        select(*moon)
         tap("选至上页")
         visible("跨页选取", "点击文字调整起点", "塔🌙亮起", "4 字")
         snap("passage-back")
@@ -50,7 +56,7 @@ def run():
         tap("取消")
         visible(RIGHT, absent=("跨页选取", "复制"))
         same(original, snap("passage-cancel"))
-        select(68, 138)
+        select(*moon)
         tap("选至上页")
         tap("延长选区")
         tap("写笔记")
@@ -58,7 +64,7 @@ def run():
         enter("输入你的想法", "Beacon")
         tap("保存")
         visible(RIGHT, absent=("保存",))
-        touch(68, 138)
+        touch(*moon)
         visible("笔记详情", "灯塔🌙", "Beacon")
         tap("关闭")
         visible(RIGHT, absent=("笔记详情",))
@@ -101,7 +107,7 @@ def run():
         visible("远方灯塔", "1 / 2 章")
         touch(735)
         visible(RIGHT)
-        touch(68, 138)
+        touch(*moon)
         visible("详情", "塔🌙")
         assert len(dav.calls) == requests
         tap("关闭")

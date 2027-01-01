@@ -397,6 +397,21 @@ static void bottom_navigation_layout(kl_core_eink *display,kl_core_font *font) {
     painter p={kl_core_eink_draw_page(display),g.width,g.height,(int)display->line_length,font};
     p.c+=(size_t)kl_shelf_bar_height(g.width)*p.s;
     fill(&p,(kl_core_ui_box){0,0,p.w,p.h},255);
+    if (getenv("KL_TEST_NAVIGATION")) {
+        const char *names[]={"nav-shelf.pgm","nav-discover.pgm","nav-profile.pgm"};
+        for (int active=0; active<NAV_COUNT; active++) {
+            fill(&p,(kl_core_ui_box){0,0,p.w,p.h},255);
+            assert(!draw_library_tabs(&p,g,active==NAV_SEARCH?SEARCH:SHELF,active==NAV_SETTINGS));
+            if (active==NAV_SHELF) assert(!draw_library_pager(&p,nav,1,3,NULL));
+            for (int i=0;i<NAV_COUNT;i++) {
+                int cx=nav->tabs[i].x+nav->tabs[i].w/2;
+                int y=nav->top+kl_core_ui_unit(g.width,40);
+                int shade=p.c[y*p.s+cx-kl_core_ui_unit(g.width,40)];
+                assert(i==active ? shade>160 && shade<230 : shade==255);
+            }
+            save_screen(names[active]);
+        }
+    }
     assert(!draw_library_tabs(&p,g,SOURCES,0));
     assert(!draw_library_pager(&p,nav,LIST_LIMIT-1,LIST_LIMIT,NULL));
     assert(kl_reader_text_width(font,"16384/16384")<=nav->number.w);

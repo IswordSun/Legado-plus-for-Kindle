@@ -2,7 +2,7 @@
 use super::{apply_legado_regex, eval_field_script, extract_js, find_next_delimiter};
 use crate::model::book_source::BookSource;
 use crate::parser::js::with_catalog;
-use crate::parser::rule_analyzer::split_top_level;
+use crate::parser::rule_analyzer::field_assignments;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -105,7 +105,7 @@ impl Variables {
                 break;
             }
             let Some((end, _)) = find_next_delimiter(declaration, &["}"], 0) else { break };
-            let Some(pairs) = assignments(&declaration[1..end]) else { break };
+            let Some(pairs) = field_assignments(&declaration[1..end], MAX_FIELDS) else { break };
             output.push_str(&rule[rest..at]);
             rest = rule.len() - declaration.len() + end + 1;
             self.nesting += 1;
@@ -167,29 +167,6 @@ impl Variables {
         }
         Some(text)
     }
-}
-
-fn assignments(input: &str) -> Option<Vec<(String, String)>> {
-    fn atom(raw: &str) -> Option<String> {
-        let raw = raw.trim();
-        if raw.starts_with('"') {
-            if raw.contains(['\n', '\r', '\t']) {
-                let escaped = raw.replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
-                return serde_json::from_str(&escaped).ok();
-            }
-            return serde_json::from_str(raw).ok();
-        }
-        if raw.starts_with('\'') {
-            return Some(raw.strip_prefix('\'')?.strip_suffix('\'')?.replace("\\'", "'"));
-        }
-        Some(raw.to_string())
-    }
-    let parts = split_top_level(input, &[","]);
-    if parts.parts.len() > MAX_FIELDS { return None; }
-    parts.parts.iter().filter(|part| !part.is_empty()).map(|part| {
-        let (at, _) = find_next_delimiter(part, &[":"], 0)?;
-        Some((atom(&part[..at])?, atom(&part[at + 1..])?))
-    }).collect()
 }
 
 // Only keep results long enough to open their detail page. One bounded file per

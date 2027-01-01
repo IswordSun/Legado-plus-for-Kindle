@@ -1,4 +1,4 @@
-// Read-only, declarative review adapters. Review pages do not run JS or open
+// Read-only review adapters. Review pages cannot supply programs or open
 // WebViews. Templates come from the installed source, never from a comment.
 use super::{json, Error, ReaderCore, Value};
 use reader_core::kindle_review_rules::{self as rules, field, CHAPTER, PARAGRAPH};
@@ -14,7 +14,11 @@ pub(super) struct Source {
     #[serde(default)]
     rule_review: Value,
     #[serde(default)]
+    pub(super) rule_content: Value,
+    #[serde(default)]
     login_ui: Value,
+    #[serde(default)]
+    js_lib: Value,
 }
 
 // The native reader returns this small value unchanged when a thread opens.
@@ -38,27 +42,20 @@ pub(super) async fn load(core: &ReaderCore, source: &str) -> Option<Source> {
         .read_source(super::json_source_name(source).ok()?, None)
         .await
         .ok()?;
-    let mut s: Source = serde_json::from_str(&raw).ok()?;
+    use reader_core::kindle_public_reading as public;
+    let mut s: Source = if raw.contains(public::PROFILE) {
+        let rule: Value = serde_json::from_str(&raw).ok()?;
+        if rule.get(public::PROFILE).is_some() {
+            serde_json::from_value(public::view(&rule).ok()?).ok()?
+        } else { serde_json::from_value(rule).ok()? }
+    } else { serde_json::from_str(&raw).ok()? };
+    if let Some(text) = s.rule_content.as_str() {
+        s.rule_content = serde_json::from_str(text).unwrap_or(Value::Null);
+    }
     if let Some(text) = s.rule_review.as_str() {
         s.rule_review = serde_json::from_str(text).unwrap_or(Value::Null);
     }
     Some(s)
-}
-
-fn id(raw: &str, kind: &str) -> String {
-    let Ok(url) = Url::parse(raw) else {
-        return String::new();
-    };
-    let named = url.query_pairs().find(|(key, _)| key.eq_ignore_ascii_case(kind));
-    let generic = url.query_pairs().find(|(key, _)| key.eq_ignore_ascii_case("id"));
-    named.or(generic).map(|(_, v)| v.to_string()).unwrap_or_else(|| {
-        url.path()
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_owned()
-    })
 }
 
 fn encoded(s: &str) -> String {
@@ -269,7 +266,7 @@ impl Source {
                 )
             }).await?.map_err(|_| "personal review unavailable".into());
         }
-        super::reviews::read(&super::reviews::client()?, url.as_str(), referer).await
+        super::reviews::public_read(url, referer).await
     }
 
     pub(super) fn flags(&self) -> u8 {
@@ -282,9 +279,13 @@ impl Source {
         chapter: &str,
         book: &str,
         page: u32,
+        is_reply: bool,
         index: usize,
         data: &str,
     ) -> Result<Vec<u8>> {
+        if !rules::valid_reading_pair(&self.rule_review, book, chapter) {
+            return Err("mismatched public book or chapter".into());
+        }
         let full = template.starts_with("{{chapterUrl}}") || template.starts_with("{{chapter.url}}");
         let chapter_value = if full {
             chapter.to_owned()
@@ -295,14 +296,24 @@ impl Source {
             ("{{chapterUrl}}", chapter_value.clone()),
             ("{{chapter.url}}", chapter_value),
             ("{{bookUrl}}", encoded(book)),
-            ("{{bookId}}", encoded(&id(book, "bookId"))),
-            ("{{chapterId}}", encoded(&id(chapter, "chapterId"))),
+            ("{{bookId}}", encoded(&rules::resource_id(book, "bookId"))),
+            ("{{chapterId}}", encoded(&rules::resource_id(chapter, "chapterId"))),
             ("{{page}}", page.to_string()),
+            ("{{offset}}", rules::offset(&self.rule_review, template, is_reply, page)),
             ("{{paraIndex}}", index.to_string()),
             ("{{paragraphId}}", encoded(data)),
             ("{{paraData}}", encoded(data)),
         ];
-        let url = rules::resolve(&self.book_source_url, template, &vars).ok_or("invalid review URL")?;
+        let context = rules::ReviewPage { book, chapter, library: self.js_lib.as_str().unwrap_or("") };
+        let url = match context.endpoint(&self.book_source_url, template, index, data, page)? {
+            Some(query) => {
+                if let Some(json) = query.json {
+                    return super::reviews::public_query(query.url, json).await;
+                }
+                query.url
+            },
+            None => rules::resolve(&self.book_source_url, template, &vars).ok_or("invalid review URL")?,
+        };
         let response = self.read_page(url.clone(), chapter).await?;
         // A category archive can contain the entire chapter, but the
         // discussion may live only on its permalink. Follow at most one
@@ -346,9 +357,9 @@ impl Source {
     ) -> Result<BTreeMap<usize, (String, u32)>> {
         let r = &self.rule_review;
         let raw = self
-            .fetch(field(r, "reviewSummaryUrl"), chapter, book, 1, 0, "")
+            .fetch(field(r, "reviewSummaryUrl"), chapter, book, 1, false, 0, "")
             .await?;
-        let json: Value = serde_json::from_slice(&raw)?;
+        let json: Value = rules::response(&raw)?;
         let lines = field(r, "summaryParagraphsRule");
         if let Some(body) = body.filter(|_| !lines.is_empty()) {
             let parts = rows(&json, lines)?;
@@ -370,7 +381,7 @@ impl Source {
                 return Err("paragraph count mismatch".into());
             }
         }
-        let selected = rows(&json, field(r, "summaryListRule"))?;
+        let computed = rules::ReviewPage { book, chapter, library: self.js_lib.as_str().unwrap_or("") }.summary(r, &json)?;
         let mut result = BTreeMap::new();
         let mut add = |key: &str, count: &str, data: String| {
             if let (Ok(n), Ok(c)) = (key.parse::<usize>(), count.parse::<u32>()) {
@@ -382,20 +393,20 @@ impl Source {
                 }
             }
         };
-        if r["summaryMap"] == true {
+        if let Some(rows) = computed {
+            for [key,count,data] in rows { add(&key,&count,data); }
+        } else if r["summaryMap"] == true {
+            let selected = rows(&json, field(r,"summaryListRule"))?;
             let map = selected
                 .first()
                 .and_then(|v| v.as_object())
                 .ok_or("invalid paragraph counts")?;
             for (k, v) in map {
-                add(
-                    k,
-                    &super::reviews::number(v).unwrap_or(0).to_string(),
-                    String::new(),
-                );
+                let (count, data) = rules::map_entry(r, v, string);
+                add(k, &count, data);
             }
         } else {
-            for row in selected {
+            for row in rows(&json, field(r, "summaryListRule"))? {
                 add(
                     &string(row, field(r, "summaryParagraphIndexRule")),
                     &string(row, field(r, "summaryCountRule")),
@@ -495,24 +506,14 @@ impl Source {
         } else {
             (parent_url, selector, parent)
         };
-        let by_page = template.contains("{{page}}");
+        let by_page = rules::paged(template);
         let snapshot = is_reply && !by_page;
         if snapshot && page != 1 {
             return Err("unpaged replies are returned in one response".into());
         }
-        let raw = self.fetch(template, chapter, book, page, index, &key).await?;
-        let per_page = if by_page {
-            let size = if is_reply {
-                r["replyPageSize"].as_u64()
-            } else {
-                None
-            };
-            size.or_else(|| r["pageSize"].as_u64())
-                .unwrap_or(20)
-                .clamp(1, 100) as usize
-        } else {
-            20
-        };
+        let raw = self.fetch(template, chapter, book, page, is_reply, index, &key).await?;
+        let per_page = rules::page_size(r, template, is_reply);
+        let mut paging = (None, None);
         let limit = if snapshot { usize::MAX } else { per_page };
         let skip = (page as usize - 1) * per_page;
         let start = if by_page { 0 } else { skip };
@@ -564,7 +565,10 @@ impl Source {
                 }
             }
         } else {
-            let root: Value = serde_json::from_slice(&raw)?;
+            let root: Value = rules::response(&raw)?;
+            if para && !is_reply && by_page {
+                paging = rules::detail_paging(r, &root)?;
+            }
             let mut all = rows(&root, selector)?;
             if !is_reply && para && r["detailMap"] == true {
                 all = all
@@ -575,8 +579,14 @@ impl Source {
                     .unwrap_or_default();
             }
             count = all.len();
-            for row in all.into_iter().skip(start).take(limit) {
-                if let Some(mut item) = fields.json(row) {
+            let visible = &all[start.min(count)..start.saturating_add(limit).min(count)];
+            let bodies = rules::ReviewPage { book, chapter, library: self.js_lib.as_str().unwrap_or("") }.bodies(fields.body, visible)?;
+            for (i, row) in visible.iter().copied().enumerate() {
+                let parsed = match &bodies {
+                    Some(text) => comment(string(row, fields.author), text[i].clone(), string(row, fields.time)),
+                    None => fields.json(row),
+                };
+                if let Some(mut item) = parsed {
                     if threaded {
                         let children = rows(row, reply_list)?;
                         attach_replies(
@@ -598,12 +608,13 @@ impl Source {
         if snapshot {
             return Ok(json!({"snapshot":true,"total":items.len(),"items":items,"more":false}));
         }
+        let (flag, total) = paging;
         let more = if by_page {
-            count >= per_page
+            count > 0 && flag.unwrap_or_else(|| total.map_or(count >= per_page, |n| skip + count < n as usize))
         } else {
             count > skip + per_page
         };
         Ok(json!({"items":items,"more":more,"batchSize":per_page,
-            "total":if by_page{None}else{Some(count)}}))
+            "total":if by_page {total.map(|n| n as usize)} else {Some(count)}}))
     }
 }

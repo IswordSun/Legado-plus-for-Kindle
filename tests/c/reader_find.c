@@ -1230,6 +1230,58 @@ static void illustrated_selection(const char *font, int w, int h, unsigned ppi) 
     kl_text_projection_free(projection);
 }
 
+static void cross_page_ink(const char *font, const char *position, int w, int h) {
+    char text[18001], path[1024];
+    for (size_t i=0; i<sizeof(text)-1; i+=3) memcpy(text+i,"海",3);
+    text[sizeof(text)-1]=0;
+    kl_core_reader r={0};
+    assert(!kl_core_reader_open(&r,text,strlen(text),font,w,h,36));
+    assert(r.layout.page_count>=2);
+    const kl_core_text_line *line=&r.layout.lines[r.layout.pages[1].first_line];
+    size_t cut=line->start;
+    assert(cut>=3 && cut%3==0);
+    assert(snprintf(path,sizeof(path),"%s.cross",position)<(int)sizeof(path));
+    kl_annotations marks={0};
+    kl_annotations_load(&marks,path);
+    assert(marks.writable && !marks.count);
+    marks.view=KL_MARKS_SELECT;
+    marks.selection=(kl_core_selection){cut-3,cut,0,r.document_hash,1};
+    assert(kl_annotations_turn(&marks,&r,1,2));
+    assert(r.page==1 && marks.selection.start==cut-3 && marks.selection.end==cut+3);
+    kl_core_selection_box first,last;
+    size_t count;
+    assert(!kl_core_selection_geometry(&r,&marks.selection,NULL,0,&count,&first,&last));
+    int y=r.top+line->y+line->height, unit=w<h?w:h;
+    if (y<first.y+first.h) y=first.y+first.h;
+    if (y<last.y+last.h) y=last.y+last.h;
+    assert(kl_annotations_tap(&marks,&r,"one",kl_core_ui_unit(unit,92),
+                              y+kl_core_ui_unit(unit,55),0)==KL_MARKS_CLOSE);
+    kl_annotations_free(&marks);
+    kl_annotations_load(&marks,path);
+    assert(marks.count==1 && !strcmp(marks.entries[0].quote,"海海"));
+    assert(marks.entries[0].start==cut-3 && marks.entries[0].end==cut+3);
+    size_t size=(size_t)w*h;
+    uint8_t *canvas=malloc(size);
+    assert(canvas);
+    for (int page=1; page>=0; --page) {
+        assert(r.page==(size_t)page);
+        memset(canvas,255,size);
+        assert(!kl_annotations_draw_ink(&marks,&r,"one",canvas,w));
+        size_t i=0;
+        while (i<size && canvas[i]==255) ++i;
+        assert(i<size);
+        if (page==1) {
+            marks.selection=(kl_core_selection){cut,cut+3,1,r.document_hash,1};
+            assert(kl_annotations_turn(&marks,&r,-1,1));
+            assert(marks.selection.start==cut-3 && marks.selection.end==cut+3);
+        }
+    }
+    free(canvas);
+    unlink(marks.path);
+    kl_annotations_free(&marks);
+    kl_core_reader_close(&r);
+}
+
 static void menu_preserves_ink(const char *font, int width, int height) {
     const char *text = "第一行。\n第二行。\n海风穿过港口。\n归航。";
     kl_core_reader reader = {0};
@@ -1687,6 +1739,8 @@ int main(int argc, char **argv) {
         test_keyboard(font, profiles[i][1], profiles[i][0]);
         exercise(font, profiles[i][0], profiles[i][1]);
         exercise(font, profiles[i][1], profiles[i][0]);
+        cross_page_ink(argv[1], argv[2], profiles[i][0], profiles[i][1]);
+        cross_page_ink(argv[1], argv[2], profiles[i][1], profiles[i][0]);
         menu_preserves_ink(argv[1], profiles[i][0], profiles[i][1]);
         menu_preserves_ink(argv[1], profiles[i][1], profiles[i][0]);
         notebook(font, profiles[i][0], profiles[i][1], i ? NULL : argv[2]);

@@ -27,16 +27,39 @@
         // JSON.parse(result), string coercion and older string operations.
         // Only the row is wrapped; no global prototypes or source code change.
         const text = globalThis.input;
-        globalThis.result = new Proxy(JSON.parse(text), {
+        // Expose Map-style reads on JSON rows and nested objects only.
+        // Never shadow a real field or let get() read inherited properties.
+        const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+        const rows = new WeakMap();
+        function wrap(obj) {
+            if (!obj || typeof obj !== 'object') return obj;
+            if (rows.has(obj)) return rows.get(obj);
+            const row = new Proxy(obj, {
+                get(target, key, receiver) {
+                    if (own(target, key)) return wrap(Reflect.get(target, key, receiver));
+                    if (key === 'get') return k => own(target, k) ? wrap(target[k]) : null;
+                    if (key === 'size' && Array.isArray(target)) return () => target.length;
+                    if (key === 'containsKey') return k => own(target, k);
+                    return Reflect.get(target, key, receiver);
+                }
+            });
+            rows.set(obj, row);
+            return row;
+        }
+        globalThis.result = new Proxy(wrap(JSON.parse(text)), {
             get(target, key, receiver) {
                 if (key === Symbol.toPrimitive ||
                     (key === 'toString' && !Object.prototype.hasOwnProperty.call(target, key)))
                     return () => text;
-                if (key in target) return Reflect.get(target, key, receiver);
+                if (key in target || key === 'get' || key === 'containsKey' || (key === 'size' && Array.isArray(target)))
+                    return Reflect.get(target, key, receiver);
                 const value = text[key];
                 return typeof value === 'function' ? value.bind(text) : value;
             }
         });
+        // Map-style src.field and legacy JSON.parse(src) must see the
+        // same row. Never replace a distinct parent document.
+        if (globalThis.src === text) globalThis.src = globalThis.result;
     } else if (java.__htmlRow) {
         delete java.__htmlRow;
         // Only fields that actually read result need JS bindings for the row.

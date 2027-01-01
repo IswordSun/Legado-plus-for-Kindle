@@ -61,6 +61,7 @@ typedef struct {
     kl_epub epub;
     kl_book_notes notes;
     char source_title[256];
+    char web_font[1024];
     long review_flags;
     kl_core_layout_image title_image;
     int title_image_style;
@@ -796,6 +797,7 @@ static int prepare_text_reader(kl_core_reader *reader, const char *text, size_t 
                                const kl_core_reader_style *style, int width, int height, const char *menu_font,
                                int local_book, const prepared_chapter *chapter, const char *opening_title) {
     if (kl_core_reader_prepare(reader, text, length, style, width, height)) return -1;
+    if (chapter->web_font[0] && kl_core_font_web(reader->body, chapter->web_font)) return -1;
     if (chapter->epub.image_count &&
         kl_core_reader_set_images(reader, chapter->epub.images, chapter->epub.image_count)) return -1;
     reader->normalize_txt_indent = local_book;
@@ -816,6 +818,9 @@ static int prepare_chapter(prepared_chapter *chapter, const kl_worker *worker,
     char *text = kl_book_take_content(worker, &length);
     if (!text) return -1;
     chapter->text = text;
+    if (!local_book && kl_core_json_has(worker->reply, worker->length, "result.webFontPath") &&
+        kl_core_json_str(worker->reply, worker->length, "result.webFontPath",
+                         chapter->web_font, sizeof(chapter->web_font))) return -1;
     if (!local_book) (void)kl_core_json_int(worker->reply, worker->length, "result.reviewFlags", &chapter->review_flags);
     kl_epub *epub = &chapter->epub;
     kl_book_notes *notes = &chapter->notes;
@@ -1134,7 +1139,7 @@ static int finish_request(reading *app) {
     if (index != SIZE_MAX && (cache_lost || network_error || !strcmp(code, "SOURCE_HTTP_FAILED") ||
         !strcmp(code, "RATE_LIMITED") || !strcmp(code, "SOURCE_LOGIN_REQUIRED") ||
         !strcmp(code, "SOURCE_LOGIN_UNAVAILABLE") || !strcmp(code, "SOURCE_PAGE_TOO_LARGE") ||
-        !strcmp(code, "SOURCE_PAGE_INCOMPLETE")))
+        !strcmp(code, "SOURCE_PAGE_INCOMPLETE") || !strcmp(code, "SOURCE_CHAPTER_PREVIEW")))
         record_cache_gap(app, index);
     const char *rule_problem = kl_book_rule_problem(code);
     if (app->login_required)
@@ -3950,10 +3955,7 @@ static int read_pages_loop(reading *app, kl_core_eink *display, kl_core_input *i
                     view = READER_TEXT;
                 } else {
                     app->hide_review_marks = hidden;
-                    if (hidden && app->review_marks.worker.pid) {
-                        kl_worker_close(&app->review_marks.worker);
-                        app->review_marks.attempted = 0;
-                    }
+                    if (hidden) kl_review_hide_marks(&app->review_marks);
                     printf("review_marks_hidden=%d\n", hidden);
                 }
                 if (paint(app, display, from_shelf, view, view == READER_MENU ? PAINT_REGIONAL : PAINT_MENU_CLOSE)) return -1;

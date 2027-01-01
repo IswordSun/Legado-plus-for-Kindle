@@ -1032,6 +1032,16 @@ fn xpath_field<'a>(
 }
 
 pub(super) fn select_xpath_field(node: XPathNode<'_>, xpath: &str) -> Option<String> {
+    // Some sources use XPath for the list, then Legado CSS for each field.
+    // Select only within this node, not the whole response or its siblings.
+    let rule = xpath.trim();
+    if explicit_css(rule).is_some() || (explicit_xpath(rule).is_none()
+        && (rule.starts_with("tag.") || rule.starts_with("class.") || rule.starts_with("id."))) {
+        let XPathNode::Element(element) = node else { return None };
+        let mut markup = ChapterMarkup(String::new());
+        write_xpath_element(&mut markup, element).ok()?;
+        return select_text(&parse_document(&markup.0), rule);
+    }
     xpath_field(node, xpath, |node| node.string_value())
 }
 

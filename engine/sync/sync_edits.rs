@@ -106,6 +106,18 @@ impl<T: Clone + Ord + Serialize + serde::de::DeserializeOwned> Ledger<T> {
 
 pub(super) type Membership = Ledger<bool>;
 impl Membership {
+    pub fn empty(account: &str) -> Self {
+        Self { account: account.to_owned(), entries: BTreeMap::new() }
+    }
+
+    pub fn revision(&self, id: &str) -> u64 {
+        self.entries.get(id).map_or(0, |edit| edit.revision)
+    }
+
+    pub fn remove_at(&mut self, id: String, revision: u64) {
+        self.entries.insert(id, Edit { revision, value: true });
+    }
+
     pub fn removed(&self, id: &str) -> bool {
         self.entries.get(id).is_some_and(|e| e.value)
     }
@@ -215,6 +227,22 @@ fn stage_thumbnail(state: &Path, bytes: &[u8]) -> Result<String> {
 
 fn custom_path(state: &Path, id: &str) -> Result<std::path::PathBuf> {
     Ok(state.join("covers").join(covers::custom_name(id).ok_or("invalid book id")?))
+}
+
+pub(super) fn forget_covers(state: &Path, bindings: &std::collections::BTreeSet<String>,
+                           roots: &std::collections::BTreeSet<String>) -> Result<()> {
+    let mut ledger = Covers::load(state, COVERS, None)?;
+    let before = ledger.entries.len();
+    ledger.entries.retain(|id, _| !bindings.contains(id));
+    if before != ledger.entries.len() { ledger.save(state, COVERS)?; }
+    for id in roots {
+        match fs::remove_file(custom_path(state, id)?) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn cached_thumbnail(state: &Path, hash: &str) -> Result<Option<Vec<u8>>> {

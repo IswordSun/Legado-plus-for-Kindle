@@ -42,7 +42,9 @@ enum { ROWS_PER_PAGE = 8, LIST_LIMIT = 16384, COVER_IMAGE_LIMIT = 2 * 1024 * 102
        CUSTOM_COVER_IMAGE_LIMIT = 8 * 1024 * 1024 };
 enum { SOURCE_SEARCH_WEBVIEW = 1u << 4, SOURCE_RULES_KNOWN = 1u << 5,
        SOURCE_PARAGRAPH = 1u << 6, SOURCE_CHAPTER = 1u << 7, SOURCE_LOGIN = 1u << 8, SOURCE_WEB_LOGIN = 1u << 9,
-       SOURCE_PERSONAL_SHELF = 1u << 10 };
+       SOURCE_PERSONAL_SHELF = 1u << 10,
+       SOURCE_PARAGRAPH_PENDING = 1u << 11, SOURCE_CHAPTER_PENDING = 1u << 12,
+       SOURCE_PUBLIC_READING = 1u << 13 };
 static const struct { const char *key, *label; } source_rule_fields[] = {
     {"search", "搜书"}, {"bookInfo", "详情"}, {"toc", "目录"}, {"content", "正文"},
 };
@@ -83,7 +85,7 @@ typedef enum { SHELF_PANEL_CLOSED, SHELF_PANEL_FILTER, SHELF_PANEL_MORE } shelf_
 typedef enum {
     TOOLS_CLOSED, SOURCE_TOOLS, SOURCE_FILTER, SOURCE_FIELDS, SOURCE_EDIT, SOURCE_LINK, SOURCE_SUBSCRIBE,
     SOURCE_KEYWORD, SOURCE_CHECKS, SOURCE_REPORT, SUBSCRIPTIONS, SUBSCRIPTION_ACTIONS, REFRESH_TIMER,
-    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS, APP_UPGRADE,
+    STORAGE_HOME, STORAGE_CONFIRM, RESTORED, SOURCE_ASSIGN, WORD_TOOLS, APP_UPGRADE, APP_PROJECT,
     SOURCE_FILTER_MENU
 } tools_page;
 typedef enum { ACCOUNT_NONE, ACCOUNT_SIGNED_OUT, ACCOUNT_SIGNED_IN, ACCOUNT_EXPIRED } source_account;
@@ -132,6 +134,7 @@ typedef struct {
 typedef struct { kl_read_rank ranks[KL_READ_RANKS]; size_t count; } statistics_ranks;
 
 enum { SYNC_CHOICES = 9, SYNC_PER_PAGE = 3 };
+enum { ARCHIVE_BOOK = 1, DELETE_BOOK = 2 };
 enum { ANDROID_BOOK_MAX_ROWS = 32, ANDROID_BOOK_DEPTH = 12, ANDROID_BOOK_NAME = 256 };
 
 typedef struct { char name[ANDROID_BOOK_NAME]; int directory, downloaded; } android_book_row;
@@ -505,8 +508,11 @@ static int read_source_rule(const char *value, size_t length, void *context) {
         if (!strcmp(key, source_rule_fields[i].key)) *rules |= 1u << i;
     if (!strcmp(key, "loginForm")) *rules |= SOURCE_LOGIN;
     if (!strcmp(key, "loginWeb")) *rules |= SOURCE_WEB_LOGIN;
+    if (!strcmp(key, "publicReading")) *rules |= SOURCE_PUBLIC_READING;
     if (!strcmp(key, "paragraphReview")) *rules |= SOURCE_PARAGRAPH;
     if (!strcmp(key, "chapterReview")) *rules |= SOURCE_CHAPTER;
+    if (!strcmp(key, "paragraphReviewPending")) *rules |= SOURCE_PARAGRAPH_PENDING;
+    if (!strcmp(key, "chapterReviewPending")) *rules |= SOURCE_CHAPTER_PENDING;
     if (!strcmp(key, "searchWebView")) *rules |= SOURCE_SEARCH_WEBVIEW;
     if (!strcmp(key, "personalShelf")) *rules |= SOURCE_PERSONAL_SHELF;
     return 0;
@@ -2467,6 +2473,23 @@ static int read_managed_source(const char *json, size_t size, void *context) {
     return 0;
 }
 
+static void delete_book(library *ui) {
+    const item *book = ui->managed_book;
+    char config[DAV_PATH_CAP], progress[DAV_PATH_CAP], request[2 * DAV_PATH_CAP + 192];
+    if (!sync_paths(ui->auto_sync, config, progress)) {
+        ui->notice = "无法读取同步目录，未删除";
+        return;
+    }
+    snprintf(request, sizeof(request),
+             "{\"op\":\"delete_book\",\"id\":\"%s\",\"binding\":\"%s\",\"config\":%s,\"progress\":%s}",
+             book->id, book->binding, config, progress);
+    kl_download_task *task = kl_download_find(ui->downloads, book->id, book->binding);
+    if (task) kl_download_cancel(ui->downloads, task);
+    ui->managed_book = NULL;
+    cancel_background_sync(ui->auto_sync);
+    enqueue(ui, REMOVE, "正在删除书籍", request);
+}
+
 static void remove_book(library *ui, int delete_local) {
     const item *book = ui->managed_book;
     char json[160];
@@ -3507,11 +3530,15 @@ static int receipt(library *ui) {
         break;
     }
     case REMOVE: {
-        int deleted_local = 0;
+        int deleted_local = 0, deleted = 0, pending = 0;
+        (void)kl_core_json_bool(json, size, "result.deleted", &deleted);
+        (void)kl_core_json_bool(json, size, "result.pending", &pending);
         (void)kl_core_json_bool(json, size, "result.deletedLocal", &deleted_local);
         if (!deleted_local) ui->auto_sync->returned_to_shelf = 1;
         show(ui, SHELF);
-        snprintf(ui->import_notice, sizeof(ui->import_notice), "%s", deleted_local ? "已删除本地文件" : "已移出书架");
+        snprintf(ui->import_notice, sizeof(ui->import_notice), "%s",
+                 deleted ? (pending ? "本机已删除，云端待重试" : "已删除书籍") :
+                 deleted_local ? "已删除本地文件" : "已移出书架");
         return 1;
     }
     case GET_SOURCES: {
@@ -4337,7 +4364,7 @@ static int draw_shelf_cover(painter *p, kl_core_ui_box cover, const library *ui,
 typedef enum { ICON_SHELF, ICON_SOURCES, ICON_SEARCH, ICON_SETTINGS, ICON_IMPORT, ICON_MANAGE,
                ICON_DONE, ICON_FILTER, ICON_MORE, ICON_WALLPAPER, ICON_STATISTICS, ICON_DAV, ICON_EXIT,
                ICON_LAYOUT, ICON_DICTIONARY, ICON_BACK, ICON_FORWARD, ICON_REFRESH, ICON_TRASH,
-               ICON_FAST_START } library_icon;
+               ICON_FAST_START, ICON_BOOKS, ICON_DISCOVER, ICON_PROFILE } library_icon;
 typedef struct { float x0, y0, x1, y1; } icon_segment;
 
 static const icon_segment dictionary_icon[] = {
@@ -4353,6 +4380,31 @@ static const icon_segment layout_icon[] = {
 static const icon_segment shelf_icon[] = {
     {3, 20, 21, 20}, {4, 20, 4, 6}, {4, 6, 8, 6}, {8, 6, 8, 20},
     {8, 4, 13, 4}, {13, 4, 13, 20}, {15, 7, 18, 6}, {18, 6, 21, 18}, {21, 18, 17, 19},
+};
+/* The Android tab glyphs use a 24-unit grid. Keep the existing search
+   and device glyphs for actions inside these pages. */
+static const icon_segment books_icon[] = {
+    {3,4,7,4}, {7,4,7,20}, {7,20,3,20}, {3,20,3,4}, {3,15,7,15},
+    {7,6,12,6}, {12,6,12,20}, {12,20,7,20}, {8,9,11,9},
+    {13,5,17,4}, {17,4,21.5f,19}, {21.5f,19,17.5f,20}, {17.5f,20,13,5},
+};
+static const icon_segment discover_icon[] = {
+    {16.5f,7.5f,13.7f,13.7f}, {13.7f,13.7f,7.5f,16.5f},
+    {7.5f,16.5f,10.3f,10.3f}, {10.3f,10.3f,16.5f,7.5f},
+};
+static const icon_segment profile_icon[] = {
+    {4.000f,21.000f,4.315f,19.167f},
+    {4.315f,19.167f,5.185f,17.667f},
+    {5.185f,17.667f,6.500f,16.500f},
+    {6.500f,16.500f,8.148f,15.667f},
+    {8.148f,15.667f,10.019f,15.167f},
+    {10.019f,15.167f,12.000f,15.000f},
+    {12.000f,15.000f,13.981f,15.167f},
+    {13.981f,15.167f,15.852f,15.667f},
+    {15.852f,15.667f,17.500f,16.500f},
+    {17.500f,16.500f,18.815f,17.667f},
+    {18.815f,17.667f,19.685f,19.167f},
+    {19.685f,19.167f,20.000f,21.000f},
 };
 static const icon_segment sources_icon[] = {
     {4, 4, 20, 4}, {20, 4, 20, 20}, {20, 20, 4, 20}, {4, 20, 4, 4},
@@ -4421,13 +4473,17 @@ static int icon_ink(library_icon icon, float x, float y) {
         }
         return 0;
     }
-    if (icon == ICON_SEARCH) {
-        const float center = 10.0f, radius = 7.0f;
-        float dx = x - center, dy = y - center, d2 = dx * dx + dy * dy;
+    if (icon == ICON_SEARCH || icon == ICON_DISCOVER || icon == ICON_PROFILE) {
+        float cx = icon == ICON_SEARCH ? 10 : 12;
+        float cy = icon == ICON_PROFILE ? 7 : cx;
+        float radius = icon == ICON_SEARCH ? 7 : icon == ICON_DISCOVER ? 9.5f : 4;
+        float dx = x - cx, dy = y - cy, d2 = dx * dx + dy * dy;
         if (d2 >= (radius - half) * (radius - half) && d2 <= (radius + half) * (radius + half)) return 1;
     }
 #define ICON_SEGMENTS(a) {a, sizeof(a) / sizeof(*(a))}
     static const struct { const icon_segment *segments; size_t count; } shapes[] = {
+        [ICON_BOOKS] = ICON_SEGMENTS(books_icon), [ICON_DISCOVER] = ICON_SEGMENTS(discover_icon),
+        [ICON_PROFILE] = ICON_SEGMENTS(profile_icon),
         [ICON_SHELF] = ICON_SEGMENTS(shelf_icon), [ICON_SOURCES] = ICON_SEGMENTS(sources_icon),
         [ICON_SEARCH] = ICON_SEGMENTS(search_icon), [ICON_SETTINGS] = ICON_SEGMENTS(settings_icon),
         [ICON_IMPORT] = ICON_SEGMENTS(import_icon), [ICON_MANAGE] = ICON_SEGMENTS(manage_icon),
@@ -5026,6 +5082,14 @@ static sync_panel arrange_sync(geometry g, const library *ui) {
     int message_height = lines > 3 ? 174 + 48 * lines : 332;
     int row = kl_core_ui_unit(g.width, rows ? 174 : 120);
     int height = rows ? kl_core_ui_unit(g.width, 212) + (int)rows * row : kl_core_ui_unit(g.width, message_height);
+    // Keep the full touch rows in short landscape viewports by using the
+    // blank space above the footer before reducing the row height.
+    int space = g.height - 2 * kl_core_ui_unit(g.width, 6);
+    if (rows && height > space) {
+        height = space;
+        int max_row = (space - kl_core_ui_unit(g.width, 180)) / (int)rows;
+        if (row > max_row) row = max_row;
+    }
     int x = (g.width - width) / 2, y = (g.height - height) / 2;
     int inset = kl_core_ui_unit(g.width, 32);
     int controls = (width - 2 * inset) / 3, foot = y + height - kl_core_ui_unit(g.width, 84);
@@ -5274,7 +5338,7 @@ static book_action_panel arrange_book_actions(geometry g, const library *ui) {
     int confirm_cache = ui->confirm_cache, cloud = book->remote_file;
     int local = !strcmp(book->source, KL_LOCAL_SOURCE);
     int margin = kl_core_ui_unit(g.width, 72), padding = kl_core_ui_unit(g.width, 34);
-    int height = kl_core_ui_unit(g.width, 372), y = (g.height - height) / 2;
+    int height = kl_core_ui_unit(g.width, ui->confirm_remove == DELETE_BOOK ? 432 : 372), y = (g.height - height) / 2;
     int width = g.width - 2 * margin;
     int gap = kl_core_ui_unit(g.width, 13), count = (confirm_cache || cloud) ? 2 : local ? 3 : 4;
     int button = (width - 2 * padding - (count - 1) * gap) / count;
@@ -5336,7 +5400,7 @@ static int draw_book_actions(painter *p, geometry g, const library *ui) {
         rounded(p, panel.remove, kl_core_ui_unit(p->w, 12), loading ? 219 : 29);
     }
     if (kl_core_font_size(p->font, kl_core_ui_text_size(p->w, 39)) ||
-        label(p, text, ui->confirm_remove ? "移出书架？" : !ui->confirm_cache ? "图书管理" : local ? "删除本地文件？" : "清理离线正文？", 0, 22)) return -1;
+        label(p, text, ui->confirm_remove == DELETE_BOOK ? "删除书籍？" : ui->confirm_remove ? "移出书架？" : !ui->confirm_cache ? "图书管理" : local ? "删除本地文件？" : "清理离线正文？", 0, 22)) return -1;
     if (panel.export.w) {
         rounded(p, panel.export, kl_core_ui_unit(p->w, 12), 241);
         if (label(p, panel.export, local ? "手动上传原书" : "导出缓存", 1, 30)) return -1;
@@ -5354,6 +5418,21 @@ static int draw_book_actions(painter *p, geometry g, const library *ui) {
         const char *user = memchr(host, '@', (size_t)(end - host));
         if (user) host = user + 1;
         if ((size_t)(end - host) < sizeof(source)) memcpy(source, host, (size_t)(end - host));
+    }
+    if (ui->confirm_remove == DELETE_BOOK) {
+        kl_dav_summary config;
+        kl_dav_read_summary(ui->inbox, &config);
+        const char *scope = config.url[0] ? "删除本机和云端副本，其他设备同步后也会删除。" :
+                                         "未设置 WebDAV，仅删除本机副本。";
+        if (kl_core_font_size(p->font, kl_core_ui_text_size(p->w, 29)) || label(p, text, scope, 0, 0)) return -1;
+        text.y += text.h;
+        const char *versions = local ? "导入前的原文件不受影响。" : "同时删除换源前的版本。";
+        if (label(p, text, "将清除阅读进度、书签、划线和笔记。", 0, 0)) return -1;
+        text.y += text.h;
+        if (label(p, text, versions, 0, 0)) return -1;
+        text.y += text.h;
+        if (label(p, text, "保留阅读统计和书名。删除后无法撤销。", 0, 0)) return -1;
+        return label(p, panel.cancel, "取消", 1, 0) || label(p, panel.clear, "确认删除", 1, 255);
     }
     const char *identity = book->remote_file ? "云端书籍" : local ? "本地书籍" :
                            ui->managed_source[0] ? ui->managed_source : *source ? source : book->author;
@@ -5443,13 +5522,13 @@ static kl_download_task *search_book_task(const library *ui) {
 
 static int draw_library_tabs(painter *p, geometry g, screen view, int settings) {
     static const struct { library_icon icon; const char *text; } tabs[] = {
-        [NAV_SHELF] = {ICON_SHELF, "书架"},
-        [NAV_SEARCH] = {ICON_SEARCH, "搜书"},
-        [NAV_SETTINGS] = {ICON_SETTINGS, "设置"},
+        [NAV_SHELF] = {ICON_BOOKS, "书架"},
+        [NAV_SEARCH] = {ICON_DISCOVER, "发现"},
+        [NAV_SETTINGS] = {ICON_PROFILE, "我的"},
     };
     int active = settings ? NAV_SETTINGS : in_search_section(view) ? NAV_SEARCH : NAV_SHELF;
-    int width = kl_core_ui_unit(g.width, 128), height = kl_core_ui_unit(g.width, 60);
-    int icon = kl_core_ui_unit(g.width, 46), top = g.nav.top + kl_core_ui_unit(g.width, 12);
+    int width = kl_core_ui_unit(g.width, 108), height = kl_core_ui_unit(g.width, 64);
+    int icon = kl_core_ui_unit(g.width, 46), top = g.nav.top + kl_core_ui_unit(g.width, 9);
     int text_y = top + height + kl_core_ui_unit(g.width, 2);
     fill(p, (kl_core_ui_box){0, g.nav.top, g.width, 1}, 199);
     if (kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 33))) return -1;
@@ -5457,9 +5536,9 @@ static int draw_library_tabs(painter *p, geometry g, screen view, int settings) 
         kl_core_ui_box tab = g.nav.tabs[i];
         int center = tab.x + tab.w / 2;
         if (i == active)
-            rounded(p, (kl_core_ui_box){center - width / 2, top, width, height}, height / 2, 20);
+            rounded(p, (kl_core_ui_box){center - width / 2, top, width, height}, height / 2, 207);
         draw_library_icon(p, (kl_core_ui_box){center - icon / 2, top + (height - icon) / 2, icon, icon},
-                          tabs[i].icon, i == active ? 255 : 0);
+                          tabs[i].icon, 0);
         kl_core_ui_box text = {tab.x, text_y, tab.w, kl_core_ui_unit(g.width, 42)};
         if (label(p, text, tabs[i].text, 1, 0)) return -1;
     }
@@ -5481,7 +5560,7 @@ static const char *library_back_title(const library *ui) {
 
 static int draw_library_heading(painter *p, geometry g, const library *ui) {
     static const char *const titles[] = {
-        [SEARCH] = "搜书", [RESULTS] = "搜索结果", [DETAIL] = "图书详情", [SOURCES] = "书源管理",
+        [SEARCH] = "发现", [RESULTS] = "搜索结果", [DETAIL] = "图书详情", [SOURCES] = "书源管理",
         [SWITCH_SOURCES] = "更换书源", [SWITCH_TOC] = "选择章节",
     };
     const char *title = ui->view == RESULTS && ui->search_personal ? "个人书架" : titles[ui->view];
@@ -6485,7 +6564,7 @@ static int draw_dav_settings(painter *p, geometry g, const library *ui, app_geom
 }
 
 static int draw_app_settings(painter *p, geometry g, const library *ui) {
-    static const char *const titles[] = {"", "应用设置", "休眠壁纸", "阅读统计", "云端同步", "选择自定义图片",
+    static const char *const titles[] = {"", "我的", "休眠壁纸", "阅读统计", "云端同步", "选择自定义图片",
                                         "同步内容", "云端字体"};
     const char *title = titles[ui->settings_page];
     if (ui->settings_page == APP_DAV_RESOURCES && ui->resources.dictionary) title = "云端词典";
@@ -6589,13 +6668,14 @@ static shelf_detail_geometry detail_panel(geometry g, int online, const library 
     int w = g.width, wide = w > g.height;
     int side = kl_core_ui_unit(w, wide ? 36 : 56);
     int width = w - 2 * side, gap = kl_core_ui_unit(w, wide ? 28 : 52);
-    int top = g.header + kl_core_ui_unit(w, wide ? 30 : 56);
+    int short_landscape = wide && g.previous.y < kl_core_ui_unit(w, 680);
+    int top = g.header + kl_core_ui_unit(w, short_landscape ? 14 : wide ? 30 : 56);
     int cover = kl_core_ui_unit(w, wide ? 156 : 254), hero = cover * 3 / 2;
     int left = side + cover + gap;
     int column = wide ? (width - gap) / 2 : width;
     int text = side + column - left, nav = kl_core_ui_unit(w, 164);
     int read_h = kl_core_ui_unit(w, wide ? 72 : 84);
-    int info = wide ? top + hero + gap : top + hero - read_h;
+    int info = wide ? top + hero + (short_landscape ? kl_core_ui_unit(w, 12) : gap) : top + hero - read_h;
     int rx = wide ? w - side - column : side;
     int ry = wide ? top : top + hero + gap;
     int head = kl_core_ui_unit(w, wide ? 66 : 82), row = kl_core_ui_unit(w, wide ? 122 : 126);
@@ -6625,7 +6705,7 @@ static shelf_detail_geometry detail_panel(geometry g, int online, const library 
         panel.offline = (kl_core_ui_box){side, end, width, kl_core_ui_unit(w, 70)};
         end += panel.offline.h;
     }
-    end += kl_core_ui_unit(w, wide ? 18 : 44);
+    end += kl_core_ui_unit(w, short_landscape ? 8 : wide ? 18 : 44);
     panel.intro = (kl_core_ui_box){side, end, width, head};
     end += head + kl_core_ui_unit(w, 12);
     panel.body = (kl_core_ui_box){side, end, width, g.previous.y - end};
@@ -6855,7 +6935,7 @@ static int draw_detail_tabs(painter *p, const library *ui, kl_core_ui_box box) {
 
 typedef enum {
     DETAIL_REFRESH, DETAIL_BATCH, DETAIL_COVER, DETAIL_UNGROUP, DETAIL_SOURCE,
-    DETAIL_EXPORT, DETAIL_UPLOAD, DETAIL_CLEAR, DETAIL_REMOVE, DETAIL_COUNT
+    DETAIL_EXPORT, DETAIL_UPLOAD, DETAIL_CLEAR, DETAIL_REMOVE, DETAIL_DELETE, DETAIL_COUNT
 } detail_action;
 
 typedef struct { kl_core_ui_box name, rows[DETAIL_COUNT]; } detail_management;
@@ -6868,12 +6948,22 @@ static detail_management arrange_detail_management(geometry g, const library *ui
         [DETAIL_UNGROUP] = in_current_group(ui, book), [DETAIL_SOURCE] = online, [DETAIL_EXPORT] = online,
         [DETAIL_UPLOAD] = ui->manual_original_upload, [DETAIL_CLEAR] = !book->remote_file,
         [DETAIL_REMOVE] = !book->remote_file || book->cloud_only,
+        [DETAIL_DELETE] = !book->remote_file || book->cloud_only,
     };
     int n = 0, side = kl_core_ui_unit(g.width, 56);
     for (int i = 0; i < DETAIL_COUNT; ++i) n += !!visible[i];
-    detail_management panel = {.name = {side, g.header, g.width - 2 * side, kl_core_ui_unit(g.width, 108)}};
+    // In landscape reserve the touch targets before assigning spare space
+    // to the title. The last two destructive actions must never overlap.
+    int title = kl_core_ui_unit(g.width, 108), margin = kl_core_ui_unit(g.width, 24);
+    int available = g.height - g.header - n * kl_core_ui_unit(g.width, 64);
+    if (title + margin > available) {
+        margin = kl_core_ui_unit(g.width, 6);
+        title = available - margin;
+        if (title < kl_core_ui_unit(g.width, 52)) title = kl_core_ui_unit(g.width, 52);
+    }
+    detail_management panel = {.name = {side, g.header, g.width - 2 * side, title}};
     int y = panel.name.y + panel.name.h;
-    int step = (g.height - y - kl_core_ui_unit(g.width, 24)) / n;
+    int step = (g.height - y - margin) / n;
     int cap = kl_core_ui_unit(g.width, 112);
     if (step > cap) step = cap;
     for (int i = 0; i < DETAIL_COUNT; ++i) {
@@ -6889,9 +6979,9 @@ static int draw_detail_management(painter *p, geometry g, const library *ui) {
     detail_management panel = arrange_detail_management(g, ui);
     const char *titles[] = {"刷新目录", "参与整架刷新", "更换封面", "移出当前分组", "更换书源",
                             "导出离线正文", "上传原书到云端", !strcmp(book->source, KL_LOCAL_SOURCE) ?
-                            "删除本地文件" : "清理正文缓存", "移出书架"};
+                            "删除本地文件" : "清理正文缓存", "移出书架", "删除书籍"};
     const library_icon icons[] = {ICON_REFRESH, ICON_SHELF, ICON_WALLPAPER, ICON_LAYOUT, ICON_SOURCES,
-                                  ICON_IMPORT, ICON_DAV, ICON_TRASH, ICON_EXIT};
+                                  ICON_IMPORT, ICON_DAV, ICON_TRASH, ICON_EXIT, ICON_TRASH};
     int size = kl_core_ui_unit(g.width, 36), gap = kl_core_ui_unit(g.width, 24);
     if (detail_heading(p, panel.name, book->name, 38, 0) ||
         kl_core_font_size(p->font, kl_core_ui_text_size(g.width, 32))) return -1;
@@ -7613,15 +7703,21 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
                 rounded(&p, login, login.h/2, 231);
                 if (label(&p, login, source_login_label(entry), 1, 0)) return -1;
             }
-            if (ui->view == SOURCES && (entry->source_rules & (SOURCE_PARAGRAPH | SOURCE_CHAPTER))) {
+            if (ui->view == SOURCES && (entry->source_rules & (SOURCE_PARAGRAPH | SOURCE_CHAPTER |
+                    SOURCE_PARAGRAPH_PENDING | SOURCE_CHAPTER_PENDING))) {
                 unsigned normal = kl_core_font_current_size(p.font);
-                int gap = kl_core_ui_unit(g.width, 10), width = kl_core_ui_unit(g.width, 84);
+                int gap = kl_core_ui_unit(g.width, 10);
                 if (kl_core_font_size(p.font, kl_core_ui_text_size(g.width, 26))) return -1;
                 for (unsigned flag = SOURCE_CHAPTER; flag >= SOURCE_PARAGRAPH; flag >>= 1) {
-                    if (!(entry->source_rules & flag)) continue;
+                    unsigned pending = flag == SOURCE_CHAPTER ? SOURCE_CHAPTER_PENDING : SOURCE_PARAGRAPH_PENDING;
+                    if (!(entry->source_rules & (flag | pending))) continue;
+                    int ready = (entry->source_rules & flag) != 0;
+                    const char *text = flag == SOURCE_CHAPTER ? (ready ? "章评" : "章评待适配")
+                                                            : (ready ? "段评" : "段评待适配");
+                    int width = kl_reader_text_width(p.font, text) + 3 * gap;
                     kl_core_ui_box badge = {name.x + name.w - width, y + gap / 2, width, name.h - gap};
-                    rounded(&p, badge, gap, 39);
-                    if (label(&p, badge, flag == SOURCE_CHAPTER ? "章评" : "段评", 1, 255)) return -1;
+                    rounded(&p, badge, gap, ready ? 39 : 231);
+                    if (label(&p, badge, text, 1, ready ? 255 : 0)) return -1;
                     name.w -= width + gap;
                 }
                 if (kl_core_font_size(p.font, normal)) return -1;
@@ -7629,10 +7725,11 @@ static int draw(library *ui, kl_core_font *font, kl_core_eink *display, geometry
             const char *title = ui->view == SOURCES ? kl_source_caption(entry->name,"未命名书源") : entry->name;
             if (kl_ellipsized_label(&p, name, title, 0, 0)) return -1;
             if (ui->view == SOURCES) {
+                const char *kind = (entry->source_rules & SOURCE_PUBLIC_READING) ? "官网公开章节" : entry->source_name;
                 snprintf(subtitle,sizeof(subtitle),"%s%s%s · %s",entry->check ? entry->check : "",
-                         entry->check ? " · " : "",entry->source_name,entry->author);
+                         entry->check ? " · " : "",kind,entry->author);
             }
-            int detail = ui->view == SOURCES && !entry->source_name[0] ? draw_source_rules(&p, subline, entry->source_rules) :
+            int detail = ui->view == SOURCES && !(entry->source_rules & SOURCE_PUBLIC_READING) && !entry->source_name[0] ? draw_source_rules(&p, subline, entry->source_rules) :
                          ui->view == RESULTS || ui->view == SWITCH_SOURCES ?
                          draw_result_subtitle(&p, subline, subtitle, entry->last_chapter) :
                          label(&p, subline, subtitle, 0, 95);
@@ -7852,7 +7949,8 @@ static void tap_detail_management(library *ui, geometry g, kl_core_ui_box back, 
             int remove = ui->confirm_remove;
             close_shelf_details(ui);
             ui->confirm_cache = !remove;
-            if (remove) remove_book(ui, 0);
+            if (remove == DELETE_BOOK) delete_book(ui);
+            else if (remove) remove_book(ui, 0);
             else if (!strcmp(book->source, KL_LOCAL_SOURCE)) remove_book(ui, 1);
             else clear_offline_cache(ui);
         }
@@ -7879,13 +7977,14 @@ static void tap_detail_management(library *ui, geometry g, kl_core_ui_box back, 
         close_shelf_details(ui);
         transfer_book(ui, book);
     } else if (hit(panel.rows[DETAIL_EXPORT], x, y) || hit(panel.rows[DETAIL_CLEAR], x, y) ||
-               hit(panel.rows[DETAIL_REMOVE], x, y)) {
+               hit(panel.rows[DETAIL_REMOVE], x, y) || hit(panel.rows[DETAIL_DELETE], x, y)) {
         if (ui->pending == SHELF_DETAIL_INTRO) cancel(ui);
         ui->managed_book = book;
         snprintf(ui->managed_source, sizeof(ui->managed_source), "%s", ui->detail_source);
         ui->exporting_cache = hit(panel.rows[DETAIL_EXPORT], x, y);
         ui->cache_export_file[0] = ui->cache_export_message[0] = '\0';
-        ui->confirm_remove = hit(panel.rows[DETAIL_REMOVE], x, y);
+        ui->confirm_remove = hit(panel.rows[DETAIL_DELETE], x, y) ? DELETE_BOOK :
+                             hit(panel.rows[DETAIL_REMOVE], x, y) ? ARCHIVE_BOOK : 0;
         ui->confirm_cache = !ui->exporting_cache;
     }
 }

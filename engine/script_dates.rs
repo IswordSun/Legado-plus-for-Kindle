@@ -5,12 +5,14 @@ use rquickjs::function::{Func, Opt};
 use rquickjs::{Coerced, Object, Result};
 use std::fmt::Write;
 
+pub(super) fn local_time(millis: f64) -> String {
+    instant(millis, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y/%m/%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 pub(super) fn install(java: &Object<'_>) -> Result<()> {
-    java.set("timeFormat", Func::new(|time: Coerced<f64>| {
-        instant(time.0, 0)
-            .map(|dt| dt.with_timezone(&Local).format("%Y/%m/%d %H:%M").to_string())
-            .unwrap_or_default()
-    }))?;
+    java.set("timeFormat", Func::new(|time: Coerced<f64>| local_time(time.0)))?;
     java.set("timeFormatUTC", Func::new(
         |time: Coerced<f64>, pattern: Opt<String>, offset: Opt<Coerced<i32>>| {
             let offset = offset.0.map_or(0, |v| v.0);

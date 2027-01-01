@@ -131,6 +131,14 @@ static void check_screen(kl_core_font *font, int width, int height, int missing,
             assert(!fclose(f));
         }
     }
+    kl_core_ui_box link = tool_row(g,6);
+    assert(link.y > panel.action.y+panel.action.h && link.y+link.h <= g.height);
+    check_label(&p,link,"项目仓库与问题反馈  ›",31);
+    memset(p.c,255,(size_t)p.s*p.h);
+    assert(!project_draw(&p,g));
+    int line = kl_core_ui_unit(width,72);
+    check_label(&p,(kl_core_ui_box){0,g.header+line/2,width,line},KL_PROJECT_PATH,30);
+    assert(ink(&p,(kl_core_ui_box){0,g.header+2*line,width,g.height-g.header-4*line}) > 200);
     free(p.c);
 }
 

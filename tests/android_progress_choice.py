@@ -148,8 +148,8 @@ def cloud(dav, guests):
     displayed("选择阅读进度", QUOTES[1], QUOTES[2])
     tap("取消")
     cards(NAME)
-    tap("Kindle")
-    scroll_to("WebDAV 同步")
+    tap("我的")
+    scroll_to("WebDAV")
     scroll_to(NAME)
     displayed("选择阅读进度", QUOTES[1], QUOTES[2])
     select(QUOTES[2])
@@ -179,7 +179,7 @@ def cloud(dav, guests):
         reader.assert_position(2)
         assert len(reader.marks()) == 2
     print(
-        "PASS cloud-only choices, details, cancel/restart, Kindle tab, no original fetch, manual download and three peers"
+        "PASS cloud-only choices, details, cancel/restart, profile tab, no original fetch, manual download and three peers"
     )
 
 

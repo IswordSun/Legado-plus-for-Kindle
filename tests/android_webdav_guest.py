@@ -120,7 +120,7 @@ class Dav(BaseHTTPRequestHandler):
         with self.server.lock:
             self.dispatch(path, body)
 
-    do_PROPFIND = do_MKCOL = do_GET = do_PUT = do_COPY = handle_dav
+    do_PROPFIND = do_MKCOL = do_GET = do_PUT = do_COPY = do_DELETE = handle_dav
 
     def dispatch(self, path, body):
         http = self.server
@@ -161,6 +161,18 @@ class Dav(BaseHTTPRequestHandler):
             if self.headers.get('If-None-Match') == etag:
                 return self.reply(304, ETag=etag)
             return self.reply(200, http.files[path], ETag=etag)
+        if self.command == 'DELETE':
+            if parent != BASE + 'Books/' or body:
+                return self.reply(403)
+            if etag is None:
+                return self.reply(404)
+            if path in http.stale:
+                http.stale.remove(path)
+                return self.reply(412)
+            if self.headers.get('If-Match') != etag:
+                return self.reply(412)
+            del http.files[path], http.etags[path]
+            return self.reply(204)
         if self.command == 'COPY':
             if not getattr(http, 'allow_copy', True):
                 return self.reply(405)
@@ -204,7 +216,7 @@ class DavServer(ThreadingHTTPServer):
         self.stale, self.weak = set(), {LIBRARY} if nutstore else set()
 
     def stale_once(self, path):
-        """Reject the next PUT to this decoded path without changing the stored bytes."""
+        """Reject the next PUT or DELETE to this decoded path without changing the stored bytes."""
         with self.lock:
             self.stale.add(path)
 
@@ -260,7 +272,11 @@ class Kindle:
 
     def reply(self, op, **fields):
         request = json.dumps(dict(op=op, **fields), ensure_ascii=False).encode()
-        return json.loads(self.run(f'{self.root}/worker {self.root}/state', request))
+        # Mirror device/start.sh. The search, detail and catalog requests use
+        # separate workers that share only this guest's per-test directories.
+        return json.loads(self.run(
+            f'KL_SOURCE_SESSION={self.root}/session KL_SOURCE_CACHE={self.root}/cache '
+            f'{self.root}/worker {self.root}/state', request))
 
     def require(self, op, **fields):
         result = self.reply(op, **fields)

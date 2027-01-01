@@ -18,9 +18,18 @@ Kindle 和安卓使用同一个 WebDAV 地址与账号。保留原来的服务�
 | --- | --- |
 | `Books/` | 原书，以书名和扩展名保存。同名不同内容时追加文件摘要前 12 位。 |
 | `Covers/` | 彩色缩略图 `<摘要>.png`、默认封面索引 `index.json`、自定义封面记录 `changes.json`。 |
-| `Sync/` | 书架 `library.json`、进度 `progress.json`、原书索引 `resources.json`、分组与置顶 `groups.json`、顺序 `order.json`、换源关联 `editions.json`、书架变更 `changes.json`、书签划线笔记 `annotations.json`、阅读统计 `statistics.json`。 |
+| `Sync/` | 书架 `library.json`、进度 `progress.json`、原书索引 `resources.json`、分组与置顶 `groups.json`、顺序 `order.json`、换源关联 `editions.json`、书架变更 `changes.json`、书籍删除 `deletions.json`、书签划线笔记 `annotations.json`、阅读统计 `statistics.json`。 |
 | `Sources/` | 书源规则 `rules.json`、删除与恢复记录 `changes.json`。 |
 | `Fonts/`、`Dictionaries/` | 各自的 `index.json` 和以摘要命名的资源文件。两个开关独立，其他设备按需下载。 |
+
+## 移出书架与删除书籍
+
+在 Kindle 的「图书详情 → 管理」或安卓书架长按封面后的菜单中选择操作。已同步的书选择「移出书架」会保留云端原书和记录。安卓未关联 WebDAV 的本地书移出时会移除本机阅读副本。「删除书籍」须再次确认，确认后无法撤销。
+
+- 删除应用管理的书籍副本、已关联的换源版本、进度、书签、划线、笔记、分组成员和置顶关系。阅读统计保留书名与累计时长。重新导入不会恢复旧的进度或批注。
+- 未配置 WebDAV 时仅删除本机副本。断网时由发起删除的设备暂存请求，在原账号下重试。其他已更新设备同步后按书籍标识清理旧副本。同名的其他书不受影响。
+- `Sync/deletions.json` 只按书籍标识保存删除版本号。即使某台设备错过删除、直到重新导入后才同步，它也能先清掉旧记录。保留这个文件，避免旧数据重新上传。
+- 云端只删除 `Books/` 中索引指向、没有其他书引用、且内容摘要吻合的原书。服务器收到附带文件版本的删除请求后，如果文件已改变，应用会保留它并提示重试。导入前的原文件、手工备份和旧版目录保持原样。
 
 ## 中断和冲突
 

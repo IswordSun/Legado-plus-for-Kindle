@@ -398,6 +398,18 @@ const char *kl_book_rule_problem(const char *code) {
     if (!strcmp(code, "SOURCE_LOGIN_STATUS_UNAVAILABLE")) return "暂时无法确认登录状态，请稍后重试";
     if (!strcmp(code, "SOURCE_PAGE_TOO_LARGE")) return "书源页面过大";
     if (!strcmp(code, "SOURCE_PAGE_INCOMPLETE")) return "书源页面不完整，请重试";
+    if (!strcmp(code, "SOURCE_PUBLIC_MISSING")) return "请先导入匹配的原书源";
+    if (!strcmp(code, "SOURCE_PUBLIC_MISMATCH")) return "公开阅读配置与书源不匹配";
+    if (!strcmp(code, "SOURCE_PUBLIC_ADDRESS")) return "该地址不在公开阅读范围内";
+    if (!strcmp(code, "SOURCE_PUBLIC_DENIED")) return "公开接口拒绝访问";
+    if (!strcmp(code, "SOURCE_PUBLIC_EMPTY")) return "公开检索响应异常，请稍后重试";
+    if (!strcmp(code, "SOURCE_PUBLIC_DIRECTORY")) return "官网目录不完整，请稍后重试";
+    if (!strcmp(code, "SOURCE_PUBLIC_DIRECTORY_FORMAT")) return "无法识别官网目录页，请重试";
+    if (!strcmp(code, "SOURCE_PUBLIC_DIRECTORY_ID")) return "官网作品编号不符，请重新搜索";
+    if (!strcmp(code, "SOURCE_PUBLIC_DIRECTORY_EMPTY")) return "官网未返回分卷目录，请重试";
+    if (!strcmp(code, "SOURCE_PUBLIC_CHAPTER")) return "官网未提供匹配的公开正文";
+    if (!strcmp(code, "SOURCE_PUBLIC_REQUIRED")) return "请先导入公开阅读配置";
+    if (!strcmp(code, "SOURCE_CHAPTER_PREVIEW")) return "本章仅供试读，请在原站查看全文";
     if (!strcmp(code, "CHAPTER_ENCODING_REQUIRED")) return "章节无法读取";
     return NULL;
 }

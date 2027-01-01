@@ -41,7 +41,7 @@ def body(name, geometry=lambda box: True):
     return box, snap(name).crop(box).tobytes()
 
 
-def panel(theme, size, font="系统默认", width=None):
+def panel(theme, size, font="霞鹜文楷", width=None):
     def ready(ui):
         if width is not None and not width(max(bounds(n)[2] for n, _ in ui)):
             return False

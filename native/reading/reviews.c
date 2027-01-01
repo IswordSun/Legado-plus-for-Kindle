@@ -41,6 +41,13 @@ static int add_mark(const char *json, size_t length, void *context) {
     return 0;
 }
 
+void kl_review_hide_marks(kl_review_marks *marks) {
+    if (marks->worker.pid) kl_worker_close(&marks->worker);
+    /* Only an explicit off/on action should retry an empty or failed
+       summary. Keep successful marks, and never poll again on a page turn. */
+    if (!marks->count) marks->attempted = 0;
+}
+
 int kl_review_update(kl_review_marks *marks, const kl_core_reader *reader, const char *url,
                      const char *program, const char *state, const kl_book *book, size_t index, int start) {
     if (!url || strlen(url) >= sizeof(marks->url)) url = "";

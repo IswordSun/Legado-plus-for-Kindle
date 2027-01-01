@@ -152,6 +152,20 @@ impl Organization {
         Ok(())
     }
 
+    pub(super) fn forget_books(&mut self, ids: &std::collections::BTreeSet<String>) -> Result<bool> {
+        let revision = self.next_revision()?;
+        let mut changed = false;
+        for rows in self.members.values_mut().chain(std::iter::once(&mut self.pins)) {
+            for (id, row) in rows.iter_mut() {
+                if ids.contains(id) && row.value {
+                    *row = Change { revision, value: false };
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         fn merge_map<T: Clone + Ord>(target: &mut BTreeMap<String, T>, other: &BTreeMap<String, T>) {
             for (id, incoming) in other {
@@ -185,6 +199,17 @@ impl Organization {
 // Manual order is a device display preference. Do not forge reading timestamps
 // or add unknown fields to the shared v1 organization document.
 const ORDER: &str = "kindle-manual-order.json";
+
+pub(super) fn forget(state: &Path, ids: &std::collections::BTreeSet<String>) -> Result<()> {
+    if ids.is_empty() { return Ok(()); }
+    let mut data = Organization::load(state)?;
+    if data.forget_books(ids)? { data.save(state)?; }
+    let mut order = manual_order(state)?;
+    let before = order.len();
+    order.retain(|id| !ids.contains(id));
+    if before != order.len() { sync::save(&state.join(ORDER), &order)?; }
+    Ok(())
+}
 
 fn manual_order(state: &Path) -> Result<Vec<String>> {
     Ok(sync::load(&state.join(ORDER), MAX_RESPONSE)?.unwrap_or_default())

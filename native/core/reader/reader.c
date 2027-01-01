@@ -948,6 +948,7 @@ static int reader_reflow(kl_core_reader *r,const kl_core_reader_style *style,int
     }
     kl_core_font *body=new_face?kl_core_font_open(style->font,kl_core_reader_scale_pixels(style->px,style->ppi)):r->body;
     if(!body)return -1;
+    if(new_face && kl_core_font_copy_web(body,r->body)){kl_core_font_close(body);return -1;}
     if(kl_core_font_weight(body,style->weight)){if(new_face)kl_core_font_close(body);return -1;}
     unsigned chrome_px=kl_core_reader_scale_pixels(32,style->ppi);
     kl_core_reader candidate=*r;

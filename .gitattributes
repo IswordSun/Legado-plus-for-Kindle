@@ -1,0 +1,3 @@
+# Keep unified diffs usable on every platform, including blank context lines.
+engine/patches/*.patch text eol=lf -whitespace
+*.sh text eol=lf

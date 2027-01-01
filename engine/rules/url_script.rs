@@ -281,3 +281,87 @@ pub(super) fn encoded_bytes<'a>(
     }
     output.into()
 }
+
+// A few sources concatenate a literal address, one JSON identifier and
+// a literal request decorator. Reconstruct the program from the installed
+// template. A scraped URL can supply only the identifier, never JS.
+fn detail_request<'a>(rule: &'a str, link: &'a str) -> Option<(&'a str, &'a str)> {
+    if link.len() > 4096 || rule.len() > 8192 {
+        return None;
+    }
+    let expr = rule
+        .trim()
+        .strip_prefix("@js:")
+        .or_else(|| rule.trim().strip_prefix("<js>")?.strip_suffix("</js>"))?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let quote = expr.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (prefix, rest) = expr.strip_prefix(quote)?.split_once(quote)?;
+    // Accept the two equivalent, single-ID spellings. All code still
+    // originates from this installed, closed literal, never a response.
+    let (prefix, name, suffix) = if rest.trim().is_empty() {
+        let (base, args) = prefix.split_once("{{$.")?;
+        let (key, decoration) = args.split_once("}}")?;
+        if base.contains("{{") || decoration.contains("{{") {
+            return None;
+        }
+        (base, key, decoration)
+    } else {
+        let (field, suffix) = rest.trim().strip_prefix('+')?.trim().split_once('+')?;
+        let arg = field
+            .trim()
+            .strip_prefix("result.get(")?
+            .strip_suffix(')')?
+            .trim();
+        let name = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| arg.strip_prefix('\'')?.strip_suffix('\''))?;
+        let suffix = suffix.trim().strip_prefix(quote)?.strip_suffix(quote)?;
+        (prefix, name, suffix)
+    };
+    let code = suffix.strip_prefix("@js:")?;
+    let address = link.strip_suffix(suffix)?;
+    let id = address.strip_prefix(prefix)?;
+    if name.is_empty()
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || code.is_empty()
+        || code.contains([quote, '\\', '\r', '\n'])
+        || id.len() > 256
+        || matches!(id, "" | "." | "..")
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._~-".contains(&c))
+    {
+        return None;
+    }
+    let original = url::Url::parse(prefix).ok()?;
+    if !matches!(original.scheme(), "http" | "https")
+        || original.fragment().is_some()
+        || original.origin() != url::Url::parse(address).ok()?.origin()
+    {
+        return None;
+    }
+    Some((address, code))
+}
+
+pub(super) fn decorate_detail(
+    template: &str,
+    link: &str,
+    mut eval: impl FnMut(&str, &str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let (address, code) = detail_request(template, link)
+        .ok_or_else(|| anyhow::anyhow!("unrecognized detail template"))?;
+    let resolved = eval(code, address)?;
+    anyhow::ensure!(resolved.len() <= 65536);
+    let target = split_url_options(&resolved).0;
+    anyhow::ensure!(!target.contains("@js:") && !target.contains("<js>") && !target.contains("{{"));
+    let url = url::Url::parse(target)?;
+    anyhow::ensure!(
+        url.origin() == url::Url::parse(address)?.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+    );
+    Ok(resolved)
+}

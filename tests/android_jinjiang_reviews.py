@@ -1,7 +1,7 @@
 """Offline replay of mobile and desktop Jinjiang chapter links on LegadoLab."""
 from pathlib import Path
 from io import BytesIO
-from PIL import Image
+from PIL import Image, ImageChops
 import json
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -149,7 +149,8 @@ def test_reader(dav):
     control(CHAPTERS[0][0])
     snap("prose")
     menu()
-    assert not dav.reviews
+    assert [urlsplit(x).path.split("/")[-1] for x in dav.reviews] == [
+        "getNovelParagraphCommentNum", "onebook.php"], dav.reviews
     tap("评论")
     control("书信里藏着伏笔。")
     for _ in range(50):
@@ -183,14 +184,15 @@ def test_reader(dav):
     control("章评回复 2")
     tap("返回")
     control("书信里藏着伏笔。")
-    assert len(dav.reviews) == 1 and dav.thread == [20,20,40], dav.thread
+    assert len(dav.reviews) == 3 and dav.thread == [20,20,40], dav.thread
     tap("下一页")
     control("第二页的章评。")
     tap("段评")
     control("评论与当前章节或书源规则不匹配")
     snap("mismatch")
     tap("重试")
-    tap("在正文显示本章段评")
+    control("查看第 2 段评论")
+    tap("关闭")
     control(CHAPTERS[0][0])
     snap("badges")
     requested = list(dav.reviews)
@@ -200,10 +202,26 @@ def test_reader(dav):
     adb("shell", "input", "tap", "60", "830")
     time.sleep(.6)
     snap("back-page")
-    for name,expected in (("next-page",False),("back-page",True)):
-        with Image.open(OUT / (name+".png")) as image:
-            colors = image.convert("RGB").getcolors(maxcolors=image.width*image.height)
-            assert (dict((rgb,n) for n,rgb in colors).get((214,236,227),0)>400) == expected, name
+    # Derive the badge fill from the actual theme. Returning must restore
+    # the same badge at the same place, without reloading or shifting text.
+    region = (0, 105, 840, 1510)
+
+    def body(name):
+        with Image.open(OUT / (name + ".png")) as image:
+            return image.convert("RGB").crop(region)
+
+    marked = body("badges")
+    box = ImageChops.difference(body("prose"), marked).getbbox()
+    assert box and 12 <= box[2]-box[0] <= 80 and 12 <= box[3]-box[1] <= 45, box
+    area, fill = max(marked.crop(box).getcolors(80 * 45))
+    assert area > 400, area
+    assert ImageChops.difference(marked, body("back-page")).getbbox() is None
+
+    def assert_no_badge(name):
+        image = body(name)
+        assert all(rgb != fill for _, rgb in image.getcolors(image.width * image.height)), name
+
+    assert_no_badge("next-page")
     assert dav.reviews == requested
     open_badge(OUT / "prose.png", OUT / "back-page.png")
     control("岸边的人是谁？")
@@ -222,13 +240,12 @@ def test_reader(dav):
     adb("shell", "input", "tap", "750", "830")
     control(CHAPTERS[1][0])
     snap("new-chapter")
-    with Image.open(OUT / "new-chapter.png") as image:
-        assert (214,236,227) not in dict((rgb,n) for n,rgb in image.convert("RGB").getcolors(image.width*image.height))
+    assert_no_badge("new-chapter")
     menu()
     tap("评论")
     control("暂无评论")
     tap("关闭")
-    assert not dav.leaks and len(dav.reviews) == 10, (dav.leaks, dav.reviews)
+    assert not dav.leaks and len(dav.reviews) == 11, (dav.leaks, dav.reviews)
     assert dav.icons == [LIST]+[CDN+x+".png" for x in ("flower","bad","wide","jump","oversize")], dav.icons
     control(CHAPTERS[1][0])
     adb("shell", "input", "keyevent", "BACK")

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 书架、分组、下载 | [书架入口](../native/library.c)、[书架控件](../native/shelf/) | [书目、分组与统计](../engine/library/) |
 | 正文、批注、词典 | [阅读入口](../native/reader.c)、[阅读工具](../native/reading/) | [本地书籍](../engine/local_books.rs)、[文件解析](../engine/document_import.rs)、[词典](../engine/dictionaries.rs) |
-| 书源、登录、评论 | [登录界面](../native/login/)、[评论列表](../native/reading/reviews.c) | [书源](../engine/sources/)、[脚本](../engine/scripts/)、[共用规则](../engine/rules/)、[评论规则](评论解析规则.md) |
+| 书源、登录、评论 | [登录界面](../native/login/)、[评论列表](../native/reading/reviews.c) | [书源](../engine/sources/)、[脚本](../engine/scripts/)、[共用规则](../engine/rules/)、[评论规则](评论解析规则.md)、[公开阅读配置](公开阅读配置.md) |
 | 云端同步、跨端兼容 | [设置](../native/settings/) | [WebDAV V2](webdav-v2.md)、[同步引擎](../engine/sync/)、[安卓数据兼容](../engine/android/) |
 | Wi-Fi 传书、系统维护 | [网络与壁纸](../native/settings/)、[启动和休眠](../device/) | [网页和传输服务](../engine/transfer/)、[更新与维护](../engine/system/) |
 

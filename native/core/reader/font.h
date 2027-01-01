@@ -4,6 +4,9 @@
 #include <stdint.h>
 typedef struct kl_core_font kl_core_font;
 kl_core_font *kl_core_font_open(const char *path, unsigned px);
+/* Optional page-provided glyphs. Scoped to the body, never the UI. */
+int kl_core_font_web(kl_core_font *f, const char *path);
+int kl_core_font_copy_web(kl_core_font *to, const kl_core_font *from);
 /* Explicit primary-only face for a caller constructing a separate font stack. */
 kl_core_font *kl_core_font_open_plain(const char *path,unsigned px);
 /* Installed fonts/noto, or KL_CORE_FONT_FALLBACK_DIR set before the first font is

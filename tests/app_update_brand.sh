@@ -19,7 +19,7 @@ fi
 read -r -a freetype <<< "$(pkg-config --cflags --libs freetype2)"
 "${CC:-cc}" -O1 -Inative -Inative/core -Inative/core/ui -Inative/core/eink '-DKL_CORE_APP_ROOT="device"' \
     "${flags[@]}" tests/c/app_update_brand.c native/core/reader/{font,layout}.c native/reader_script.c \
-    native/image.c "${freetype[@]}" -lm -pthread -o "$work/upgrade"
+    native/image.c native/core/vendor/qrcodegen.c "${freetype[@]}" -lm -pthread -o "$work/upgrade"
 if [[ -n "${2:-}" ]]; then mkdir -p "$2"; fi
 "$work/upgrade" "$font" present ${2:+"$2"}
 (cd "$work" && ./upgrade "$font" missing)

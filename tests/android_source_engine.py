@@ -9,8 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from android_companion_replay import adb, reverse
-from android_groups_replay import PACKAGE
+from android_groups_replay import PACKAGE, adb, reverse
 from android_online_replay import Edition, HTML, JSON, Sites, discover
 from android_sources_faults import restart
 from android_sources_replay import (
@@ -53,7 +52,10 @@ def fixtures(base):
         bookList="$.items[*]<js>result.filter(r=>r.keep)</js>",
         name="@js:result.title.trim()",
         author="@js:JSON.parse(result).writer",
-        bookUrl="@js:result.url",
+        bookUrl=("@js:if (result.get('missing') !== null || result.containsKey('constructor')"
+                 " || result.get('meta').get('id') !== 'book' || result.get('meta') !== result.meta"
+                 " || result.meta.get('active') !== false || result.get('meta').get('tags').get(0) !== 0)"
+                 " throw new Error('JSON row reads'); result.get('url')"),
     )
     api["ruleBookInfo"].update(
         name="$.title##^书名：##<js>result.trim()</js>{{result}}",
@@ -92,7 +94,8 @@ class ScriptPages(Sites):
     )
     routes["/json/search"] = {"items": [
         {"title": "跳过", "url": "unwanted"},
-        {"title": BOOK, "writer": AUTHOR, "url": "book", "keep": True},
+        {"title": BOOK, "writer": AUTHOR, "url": "book", "keep": True,
+         "meta": {"id": "book", "active": False, "tags": [0]}},
     ]}
     routes["/json/book"] = {"title": "书名：" + BOOK, "writer": AUTHOR, "toc": "toc"}
     routes["/json/toc-more"] = {"items": routes["/json/toc"]["items"][1:]}

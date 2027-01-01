@@ -111,6 +111,47 @@ impl WebDavClient {
             .await
     }
 
+    /// Only a user-confirmed removal of an indexed original uses DELETE.
+    /// Stream the content and use its exact validator so a file replaced
+    /// between verification and removal cannot be deleted by this device.
+    pub async fn plus_delete_original(&self, name: &str, hash: &str) -> Result<(), ReaderCoreError> {
+        use sha2::{Digest, Sha256};
+        let Some(mut original) = self.plus_open("Books", &[name]).await? else { return Ok(()) };
+        if original.status() != StatusCode::OK {
+            return Err(ReaderCoreError::Message("expected a complete WebDAV original".into()));
+        }
+        let mut tags = original.headers().get_all(reqwest::header::ETAG).iter();
+        let tag = tags.next().filter(|_| tags.next().is_none()).filter(|t| {
+            let b = t.as_bytes();
+            if let Some(v) = b.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")) {
+                return v.iter().all(|&ch| ch >= 0x21 && ch != b'"' && ch != 0x7f);
+            }
+            !b.is_empty() && !b.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"W/"))
+                && b.iter().all(|&ch| ch.is_ascii_graphic() && !matches!(ch, b'"' | b',' | b'*'))
+        }).cloned().ok_or_else(|| anyhow::Error::new(StrongEtagRequired))?;
+        let mut total = 0_u64;
+        let mut digest = Sha256::new();
+        while let Some(bytes) = original.chunk().await.map_err(reqwest::Error::without_url)? {
+            total += bytes.len() as u64;
+            if total > 4 * 1024 * 1024 * 1024 {
+                return Err(ReaderCoreError::Message("WebDAV original too large".into()));
+            }
+            digest.update(&bytes);
+        }
+        if format!("{:x}", digest.finalize()) != hash {
+            return Err(ReaderCoreError::Message("WebDAV original changed".into()));
+        }
+        let url = self.plus_url("Books", &[name], false)?;
+        let response = self.request(Method::DELETE, url)
+            .header(reqwest::header::IF_MATCH, tag)
+            .send().await.map_err(reqwest::Error::without_url)?;
+        match response.status().as_u16() {
+            200 | 204 | 404 => Ok(()),
+            202 | 207 => Err(ReaderCoreError::Message("unconfirmed WebDAV removal".into())),
+            _ => ensure_success(response.status(), "DELETE"),
+        }
+    }
+
     // Some providers forbid COPY between collections. The caller keeps
     // the V1 read path and never replaces an existing V2 file.
     async fn plus_copy(

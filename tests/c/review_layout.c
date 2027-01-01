@@ -18,6 +18,17 @@ int kl_worker_poll(kl_worker *worker) {
     return 1;
 }
 
+static void verify_mark_retry(void) {
+    kl_review_marks marks = {.attempted = 1};
+    kl_review_hide_marks(&marks);
+    assert(!marks.attempted);
+    const char *row = "{\"id\":1,\"end\":15,\"count\":109168}";
+    assert(!add_mark(row, strlen(row), &marks));
+    marks.attempted = 1;
+    kl_review_hide_marks(&marks);
+    assert(marks.attempted && marks.count == 1 && marks.marks[0].count == 100);
+}
+
 static void verify_requests(void) {
     kl_book book = {.source = "sample.legado.json", .book_url = "https://example.org/book"};
     kl_comments c = {.book = &book, .url = "https://example.org/1", .paragraph = 2};
@@ -150,6 +161,7 @@ static void verify_pages(size_t count, int height, int pitch, int head) {
 }
 
 int main(void) {
+    verify_mark_retry();
     verify_requests();
     verify_inline_replies();
     verify_remote_replies();

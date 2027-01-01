@@ -24,6 +24,8 @@ use tokio::time::{timeout, timeout_at, Duration, Instant};
 mod covers;
 #[path = "kindle_reviews.rs"]
 mod reviews;
+#[path = "kindle_web_font.rs"]
+mod web_font;
 #[path = "kindle_source_reviews.rs"]
 mod source_reviews;
 #[path = "kindle_source_progress.rs"]
@@ -355,6 +357,7 @@ enum Request {
     RepairIllustrations { id: String, binding: String, index: usize, token: String },
     AddBook { book: ShelfBook },
     MarkBookOpened { id: String, binding: String },
+    DeleteBook { id: String, binding: String, config: PathBuf, progress: PathBuf },
     RemoveBook { id: String, binding: String, #[serde(default)] delete_local: bool },
     SwitchBook { id: String, current: BookBinding, target: BookBinding },
     SwitchSources {
@@ -1158,6 +1161,12 @@ async fn search_hits(
         return Err("source is disabled or missing".into());
     }
     sources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.file_name.cmp(&b.file_name)));
+    // Group sorted aliases before computing the cursor. Explicit searches
+    // and source switching still need the original file binding.
+    if source.is_none() && alternate.is_none() {
+        let mut routes = std::collections::HashSet::new();
+        sources.retain(|item| item.public_route.as_ref().is_none_or(|key| routes.insert(key.clone())));
+    }
     let start = if batch.resume.is_none() && batch.offset < sources.len() { batch.offset } else { 0 };
     let total = sources.len() - start;
     let mut states = vec![SEARCH_PENDING; total];
@@ -2155,15 +2164,37 @@ fn parse_source_import(data: &[u8]) -> Result<Value, SourceImportError> {
 }
 
 fn source_import_items(sources: Value) -> Result<Vec<Value>, SourceImportError> {
-    match sources {
-        value @ Value::Object(_) => Ok(vec![value]),
-        Value::Array(items) => Ok(items),
-        _ => Err(SourceImportError::Format),
+    // Normal sources and subscription refreshes cannot apply a companion.
+    use reader_core::kindle_public_reading::ATTACH;
+    let items = match sources {
+        value @ Value::Object(_) => vec![value],
+        Value::Array(items) => items,
+        _ => return Err(SourceImportError::Format),
+    };
+    if items.iter().any(|v| v.get(ATTACH).is_some() || v.get("legadoPlusPublicProfiles").is_some()) {
+        return Err(SourceImportError::Format);
     }
+    Ok(items)
 }
 
 async fn import_sources(core: &ReaderCore, state: &Path, sources: Value) -> Result<Value, Box<dyn Error>> {
-    let items = source_import_items(sources)?;
+    use reader_core::kindle_public_reading::{ATTACH, PROFILE};
+    // Older clients must see an unrecognised document, not empty rules with
+    // the same identifiers as the user's original sources.
+    let items = match sources {
+        Value::Object(mut root) if root.contains_key("legadoPlusPublicProfiles") => {
+            let Some(Value::Array(items)) = root.remove("legadoPlusPublicProfiles") else {
+                return Err(SourceImportError::Format.into());
+            };
+            if !root.is_empty() || !(1..=64).contains(&items.len())
+                || items.iter().any(|v| !v[ATTACH].is_object() || v.get(PROFILE).is_some())
+            {
+                return Err(SourceImportError::Format.into());
+            }
+            items
+        }
+        other => source_import_items(other)?,
+    };
     let _lock = state_lock(state, "kindle-sources.lock")?;
     let result = sync_edits::import_sources(core, state, items).await?;
     if result["imported"].as_u64() == Some(0) {
@@ -2418,13 +2449,18 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
                 };
                 if chapter.body.trim().is_empty() { return Err("empty chapter content".into()); }
                 let mut result = json!({"body": chapter.body});
-                if !cache_only {
+                let private_use = chapter.body.chars().any(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch));
+                if !cache_only || private_use {
                     if let Some(rule) = source_reviews::load(core, name).await {
-                        if reviews::ChapterLink::parse(&url).is_err() {
+                        if let Some(spec) = rule.rule_content.get("webFont").filter(|_| private_use) {
+                            let path = web_font::resolve(state, spec, chapter.web_font_hash.as_deref(), cached_read || offline_open).await?;
+                            if !cache_only { result["webFontPath"] = path.into(); }
+                        }
+                        if !cache_only && reviews::ChapterLink::parse(&url).is_err() {
                             let flags = rule.flags();
                             if flags != 0 { result["reviewFlags"] = json!(flags); }
                         }
-                        if mark_read && !refresh && !offline_open && !cached_read {
+                        if mark_read && !cache_only && !refresh && !offline_open && !cached_read {
                             progress = rule.progress();
                         }
                     }
@@ -2600,6 +2636,8 @@ async fn dispatch(core: &ReaderCore, state: &Path, request: Request) -> Result<V
             update_shelf(state, ShelfUpdate::Add(book))
         }
         Request::MarkBookOpened { id, binding } => update_shelf(state, ShelfUpdate::Open { id, binding: Some(binding) }),
+        Request::DeleteBook { id, binding, config, progress } =>
+            sync::deletions::delete(core, state, &config, &progress, &id, &binding).await,
         Request::RemoveBook { id, binding, delete_local } =>
             remove_shelf_books(state, &[shelf_groups::BookRef { id, binding }], delete_local),
         Request::SwitchBook { id, current, target } => {
@@ -2704,6 +2742,23 @@ fn retry_seconds(error: &ReaderCoreError) -> Option<u64> {
 }
 
 fn error_code(error: &ReaderCoreError) -> &'static str {
+    use reader_core::kindle_public_reading as public;
+    if let ReaderCoreError::Message(message) | ReaderCoreError::App(AppError::BadRequest(message)) = error {
+        match message.as_str() {
+            public::MISSING => return "SOURCE_PUBLIC_MISSING",
+            public::MISMATCH | public::INVALID => return "SOURCE_PUBLIC_MISMATCH",
+            public::ADDRESS => return "SOURCE_PUBLIC_ADDRESS",
+            public::DENIED => return "SOURCE_PUBLIC_DENIED",
+            public::EMPTY => return "SOURCE_PUBLIC_EMPTY",
+            public::DIRECTORY => return "SOURCE_PUBLIC_DIRECTORY",
+            public::DIRECTORY_FORMAT => return "SOURCE_PUBLIC_DIRECTORY_FORMAT",
+            public::DIRECTORY_ID => return "SOURCE_PUBLIC_DIRECTORY_ID",
+            public::DIRECTORY_EMPTY => return "SOURCE_PUBLIC_DIRECTORY_EMPTY",
+            public::CHAPTER => return "SOURCE_PUBLIC_CHAPTER",
+            public::REQUIRED => return "SOURCE_PUBLIC_REQUIRED",
+            _ => {}
+        }
+    }
     use reader_core::parser::js::source_login::ShelfIssue;
     if let ReaderCoreError::Anyhow(source) = error {
         if let Some(issue) = source.downcast_ref::<ShelfIssue>() {

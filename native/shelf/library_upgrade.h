@@ -1,5 +1,30 @@
 // Private settings screen, included by library_tools.h.
 #include "runtime.h"
+#include "vendor/qrcodegen.h"
+
+#define KL_PROJECT_PATH "github.com/IswordSun/Legado-plus-for-Kindle"
+
+static int project_draw(painter *p, geometry g) {
+    if (draw_link_header(p,g,arrange_link(g),"项目仓库与问题反馈")) return -1;
+    int line = kl_core_ui_unit(g.width,72);
+    kl_core_ui_box address = {0,g.header+line/2,g.width,line};
+    kl_core_ui_box hint = {0,g.height-2*line,g.width,line};
+    if (kl_core_font_size(p->font,kl_core_ui_text_size(g.width,30)) ||
+        label(p,address,KL_PROJECT_PATH,1,0) ||
+        label(p,hint,"用手机扫码查看或提交问题",1,0)) return -1;
+    uint8_t work[qrcodegen_BUFFER_LEN_FOR_VERSION(6)], qr[sizeof(work)];
+    if (!qrcodegen_encodeText("https://" KL_PROJECT_PATH "/issues",work,qr,
+                             qrcodegen_Ecc_MEDIUM,1,6,qrcodegen_Mask_AUTO,true)) return -1;
+    int modules = qrcodegen_getSize(qr), top = address.y + line;
+    int height = hint.y - top, width = g.width * 3 / 5;
+    int dot = (width < height ? width : height) / (modules + 8);
+    if (dot < 1) return -1;
+    int x = (g.width - modules * dot) / 2, y = top + (height - modules * dot) / 2;
+    for (int j = 0; j < modules; j++) for (int i = 0; i < modules; i++)
+        if (qrcodegen_getModule(qr,i,j))
+            rounded(p,(kl_core_ui_box){x+i*dot,y+j*dot,dot,dot},0,0);
+    return 0;
+}
 
 // Keep the existing action hit target. Share the space above it between the
 // identity, status, version rows and hint, including on 800 x 600 displays.
@@ -175,5 +200,6 @@ static int upgrade_draw(painter *p, geometry g, library *ui) {
     return kl_core_font_size(p->font,kl_core_ui_text_size(p->w,26)) ||
            label(p,panel.hint,hint,1,0) ||
            kl_core_font_size(p->font,kl_core_ui_text_size(p->w,31)) ||
-           app_row(p,panel.action,action,NULL,!busy);
+           app_row(p,panel.action,action,NULL,!busy) ||
+           app_row(p,tool_row(g,6),"项目仓库与问题反馈  ›",NULL,0);
 }

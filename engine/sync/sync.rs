@@ -16,6 +16,8 @@ use tokio::time::{timeout, Duration};
 
 #[path = "kindle_dav_v2.rs"]
 pub(super) mod v2;
+#[path = "kindle_deletions.rs"]
+pub(super) mod deletions;
 const DOMAIN: &str = "library_v1";
 const SHELF_DOMAIN: &str = "shelf_data_v1";
 const ORDER_DOMAIN: &str = "shelf_order_v1";
@@ -862,12 +864,17 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
     let shelf_pass = shelf_data;
     let shelf_data = content.shelf_data && shelf_data && !checkpoint;
     let assets = !checkpoint && (shelf_pass || !background) && (content.fonts || content.dictionaries);
-    if !content.library && !content.annotations && !shelf_data && !assets {
+    if !content.library && !content.annotations && !shelf_data && !assets &&
+        !deletions::pending(state, &connection.destination()?.1)? {
         return Ok(json!({"status": "no_content"}));
     }
     if !progress.is_absolute() { return Err("invalid bookmark directory".into()); }
     let directory = connection.android_directory().to_owned();
     let (dav, account) = connection.open()?;
+    // No shelf/annotation snapshot is allowed to republish deleted data.
+    let deleted = if content.library || content.annotations || deletions::pending(state, &account)? {
+        deletions::sync(core, state, progress, &dav, &account).await?
+    } else { false };
     let library = async {
         if content.library {
             sync_connected(state, progress, &dav, account.clone(), background, checkpoint).await
@@ -886,6 +893,7 @@ pub(super) async fn sync(core: &ReaderCore, state: &Path, config: &Path, progres
         let (result, annotations) = futures::join!(library, annotations);
         (result?, annotations)
     };
+    if deleted { result["changed"] = true.into(); }
     if let Some(annotations) = annotations { result["annotations"] = annotations; }
     let (groups, covers, stats, custom) = futures::join!(
         async { if shelf_data { Some(sync_shelf_data(core, state, &dav, &account).await) } else { None } },
@@ -1752,16 +1760,26 @@ pub(super) async fn publish_originals(state: &Path, config: &Path) -> Result<Val
     } else { None };
     if !content.library { return Ok(json!({"status":"synced","uploaded":0,"resources":resources})); }
     let path = state.join("kindle-webdav-originals.json");
-    let profile = digest(&serde_json::to_vec(&("v2", account, &directory))?);
+    let profile = digest(&serde_json::to_vec(&("v2", &account, &directory))?);
     let (stored, mut published): (String, BTreeSet<String>) = load(&path, MAX_RESPONSE)?.unwrap_or_default();
     if stored != profile { published.clear(); }
     let books = read_shelf(state)?;
     let mut uploaded = 0;
     let names = v2::filenames(&dav).await?;
+    let mut deletion_guard = None;
     for book in books.iter().filter(|book| book.binding.source == local_books::SOURCE && !book.cloud_only) {
         let hash = local_books::book_hash(&book.binding.book_url)?;
-        if published.contains(hash) { continue; }
+        if names.contains_key(hash) && published.contains(hash) { continue; }
         if !names.contains_key(hash) {
+            // The idle publisher can run before the first full shelf exchange.
+            if deletion_guard.is_none() {
+                deletion_guard = Some((v2::deletions(&dav, &BTreeMap::new()).await?,
+                    sync_edits::Membership::load(state, sync_edits::BOOKS, Some(&account))?));
+            }
+            if let Some((deleted, edits)) = &deletion_guard {
+                let id = book.binding.id()?;
+                if deleted.get(&id).is_some_and(|rev| edits.revision(&id) <= *rev) { continue; }
+            }
             let result = android_books::upload_original(state, &dav, hash, &book.name).await?;
             if !matches!(result["status"].as_str(), Some("uploaded" | "already_uploaded")) { continue; }
             let filename = result["file"].as_str().ok_or("missing cloud book filename")?;

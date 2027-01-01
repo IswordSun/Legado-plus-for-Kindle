@@ -176,7 +176,14 @@ def verify(command, base, pages):
 
     names = view()
     assert set(view("段评")) == {"灯塔故事", "阅海"}, call("source_view")
-    assert set(view("章评")) == {"灯塔故事", "海岸连载"}
+    assert set(view("章评")) == {"灯塔故事", "海岸连载", "网页"}
+    # A script-only declaration belongs in the source list but cannot
+    # advertise working chapter comments in the reader.
+    caps = {s["name"]: set(s["capabilities"]) for s in call("source_view")}
+    ready = {name for name, flags in caps.items() if "chapterReview" in flags}
+    pending = {name for name, flags in caps.items() if "chapterReviewPending" in flags}
+    assert ready == {"灯塔故事", "海岸连载"} and pending == {"网页"}, caps
+    assert not caps["网页"].intersection({"paragraphReview", "paragraphReviewPending"})
     fields = dict(
         source=names["灯塔故事"], url=base + "/json/1", book_url=base + "/json/book"
     )

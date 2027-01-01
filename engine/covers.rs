@@ -338,6 +338,14 @@ pub async fn find(core: &ReaderCore, source: &str, url: &str, name: &str, author
     if let Some(cover) = cover_rule {
         if let Ok(Some(file)) = timeout(Duration::from_secs(3), download(core, url, cover)).await { return Some(file); }
     }
+    // The public reading configuration authorizes this book's own cover.
+    // Do not send its title to unrelated installed scripts or search services.
+    if let Ok(raw) = core.read_source(source, None).await {
+        if raw.contains(reader_core::kindle_public_reading::PROFILE) &&
+           serde_json::from_str::<Value>(&raw).ok()?.get(reader_core::kindle_public_reading::PROFILE).is_some() {
+            return None;
+        }
+    }
     let client = Client::builder().user_agent("Mozilla/5.0").build().ok()?;
     let original = async {
         let cover = jinjiang_cover(&client, url).await?;

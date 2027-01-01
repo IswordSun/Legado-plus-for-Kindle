@@ -52,6 +52,7 @@ typedef struct {
 } kl_comments;
 
 int kl_review_supported(const char *url);
+void kl_review_hide_marks(kl_review_marks *marks);
 int kl_review_update(kl_review_marks *marks, const kl_core_reader *reader, const char *url,
                      const char *program, const char *state, const kl_book *book, size_t index, int start);
 int kl_review_draw_marks(const kl_review_marks *marks, kl_core_reader *reader, kl_core_eink *display);

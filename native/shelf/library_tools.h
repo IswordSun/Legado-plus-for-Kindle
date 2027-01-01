@@ -241,6 +241,7 @@ static void submit_tool(library *ui) {
 }
 
 static void tools_back(library *ui) {
+    if (ui->tools.page == APP_PROJECT) { ui->tools.page = APP_UPGRADE; return; }
     library_tools *t = &ui->tools;
     if (ui->pending != IDLE) {
         if (ui->pending != TOOL_JOB || (t->job != JOB_CHECK && t->job != JOB_READ_RULE && t->job != JOB_UPGRADE)) return;
@@ -330,6 +331,7 @@ static int draw_source_filters(painter *p,geometry g) {
 #include "library_upgrade.h"
 
 static int draw_tools(painter *p, geometry g, library *ui) {
+    if (ui->tools.page == APP_PROJECT) return project_draw(p,g);
     if (ui->tools.page == APP_UPGRADE) return upgrade_draw(p,g,ui);
     if (ui->tools.page == WORD_TOOLS) return words_draw(p,g,ui);
     if (ui->tools.page == SOURCE_FILTER_MENU) return draw_source_filters(p,g);
@@ -446,7 +448,9 @@ static void tap_tools(library *ui, geometry g, int x, int y) {
     library_tools *t = &ui->tools;
     link_geometry panel = arrange_link(g);
     if (hit(panel.back,x,y) || (t->page == SOURCE_CHECKS && hit(tool_row(g,1),x,y))) { tools_back(ui); return; }
+    if (t->page == APP_PROJECT) return;
     if (t->page == APP_UPGRADE) {
+        if (hit(tool_row(g,6),x,y)) { t->page = APP_PROJECT; return; }
         if (hit(tool_row(g,5),x,y)) {
             if (ui->pending != IDLE) tools_back(ui);
             else upgrade_request(ui, !strcmp(t->upgrade.status, "available"));

@@ -57,11 +57,15 @@ epub_patch="$root/engine/patches/reader-core-epub-deps.patch"
 webdav_patch="$root/engine/patches/reader-core-webdav.patch"
 session_patch="$root/engine/patches/reader-core-session.patch"
 des_patch="$root/engine/patches/reader-core-des-deps.patch"
+font_patch="$root/engine/patches/reader-core-web-font.patch"
+public_patch="$root/engine/patches/reader-core-public-reading.patch"
 if [ ! -f "$checkout/Cargo.lock" ] ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$pagination_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$epub_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$webdav_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$session_patch" >/dev/null 2>&1 ||
+   ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$public_patch" >/dev/null 2>&1 ||
+   ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$font_patch" >/dev/null 2>&1 ||
    ! patch -f -s --fuzz=0 --dry-run -R -p1 -d "$checkout" < "$des_patch" >/dev/null 2>&1; then
     mkdir -p "$checkout"
     # Restore the pinned sources before replacing an older patch in this build cache.
@@ -73,6 +77,8 @@ if [ ! -f "$checkout/Cargo.lock" ] ||
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$webdav_patch"
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$session_patch"
     patch -f -s --fuzz=0 -p1 -d "$checkout" < "$des_patch"
+    patch -f -s --fuzz=0 -p1 -d "$checkout" < "$font_patch"
+    patch -f -s --fuzz=0 -p1 -d "$checkout" < "$public_patch"
 fi
 if [ -n "${LEGADO_EXPECTED_CARGO_LOCK:-}" ] &&
    ! cmp -s "$LEGADO_EXPECTED_CARGO_LOCK" "$checkout/Cargo.lock"; then
@@ -82,6 +88,10 @@ fi
 
 mkdir -p "$checkout/crates/reader-core/examples"
 cp "$root/engine/worker.rs" "$checkout/crates/reader-core/examples/kindle-worker.rs"
+cp "$root/engine/rules/web_font.rs" "$checkout/crates/reader-core/src/kindle_web_font_rules.rs"
+cp "$root/engine/rules/public_reading.rs" "$checkout/crates/reader-core/src/kindle_public_reading.rs"
+cp "$root/engine/rules/page_state.rs" "$checkout/crates/reader-core/src/kindle_page_state.rs"
+cp "$root/engine/web_font.rs" "$checkout/crates/reader-core/examples/kindle_web_font.rs"
 cp "$root/engine/reviews.rs" "$checkout/crates/reader-core/examples/kindle_reviews.rs"
 cp "$root/engine/covers.rs" "$checkout/crates/reader-core/examples/kindle_covers.rs"
 cp "$root/engine/local_books.rs" "$checkout/crates/reader-core/examples/kindle_local_books.rs"
@@ -116,6 +126,7 @@ cp "$root/engine/sync/sync_edits.rs" "$checkout/crates/reader-core/examples/kind
 cp "$root/engine/sync/sync_editions.rs" "$checkout/crates/reader-core/examples/kindle_sync_editions.rs"
 cp "$root/engine/reader_core_plus.rs" "$checkout/crates/reader-core/src/service/legado_plus_webdav.rs"
 cp "$root/engine/sync/dav_v2.rs" "$checkout/crates/reader-core/examples/kindle_dav_v2.rs"
+cp "$root/engine/sync/deletions.rs" "$checkout/crates/reader-core/examples/kindle_deletions.rs"
 cp "$root/engine/sync/sync.rs" "$checkout/crates/reader-core/examples/kindle_sync.rs"
 cp "$root/engine/library/shelf_groups.rs" "$checkout/crates/reader-core/examples/kindle_shelf_groups.rs"
 cp "$root/engine/library/shelf_exchange.rs" "$checkout/crates/reader-core/examples/kindle_shelf_exchange.rs"
@@ -124,6 +135,7 @@ cp "$root/engine/library/book_export.rs" "$checkout/crates/reader-core/examples/
 cp "$root/engine/library/book_link.rs" "$checkout/crates/reader-core/examples/kindle_book_link.rs"
 cp "$root/engine/android/android_sync.rs" "$checkout/crates/reader-core/examples/kindle_android_sync.rs"
 cp "$root/engine/review_rules.rs" "$checkout/crates/reader-core/src/kindle_review_rules.rs"
+cp "$root/engine/script_namespaces.js" "$root/engine/script_utf8.js" "$checkout/crates/reader-core/src/"
 cp "$root/engine/android_chinese.rs" "$checkout/crates/reader-core/src/kindle_android_chinese.rs"
 mkdir -p "$checkout/crates/reader-core/src/data"
 cp "$root/engine/data/"android-{s2t,t2s,t2s-exclude}.txt "$checkout/crates/reader-core/src/data/"

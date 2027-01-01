@@ -1,3 +1,4 @@
+#include <unistd.h>
 #include "reader_script.h"
 #include "font.h"
 #include "runtime.h"
@@ -75,6 +76,8 @@ typedef struct {
 } glyph;
 struct kl_core_font {
     FT_Library library; FT_Face face;
+    fallback_face web;
+    int web_heiti;
     fallback_face fallbacks[FALLBACK_COUNT];unsigned fallback_count;
     int ascender, descent, height; unsigned px, weight, italic, publisher_bold;
     advance_entry advances[ADVANCE_COUNT];
@@ -88,6 +91,8 @@ static void clear(kl_core_font *f) {
 }
 void kl_core_font_close(kl_core_font *f) {
     if (!f) return;
+    if(f->web.face) FT_Done_Face(f->web.face);
+    free(f->web.path);
     clear(f); if (f->face) FT_Done_Face(f->face);
     for(unsigned i=0;i<f->fallback_count;i++){
         if(f->fallbacks[i].face)FT_Done_Face(f->fallbacks[i].face);
@@ -145,7 +150,71 @@ int kl_core_font_add_fallback(kl_core_font *f,const char *path){
     char *copy=malloc(n+1);if(!copy)return -1;memcpy(copy,path,n+1);
     f->fallbacks[f->fallback_count++].path=copy;clear(f);return 0;
 }
+/* Pair a site's sparse web face with a local CJK sans face for the whole
+   chapter. Keep the reader preference and all other chapters untouched. */
+static int web_base(kl_core_font *f, const char *path) {
+    FT_Face base;
+    if (access(path, R_OK) || FT_New_Face(f->library, path, 0, &base)) return 0;
+    if (!FT_Select_Charmap(base, FT_ENCODING_UNICODE) && FT_Get_Char_Index(base, 0x4e2d)) {
+        FT_Face old = f->face;
+        unsigned px = f->px;
+        f->face = base;
+        f->px = 0;
+        if (!kl_core_font_size(f, px)) { FT_Done_Face(old); return 1; }
+        f->face = old;
+        f->px = px;
+    }
+    FT_Done_Face(base);
+    return 0;
+}
+
+static void web_body_sans(kl_core_font *f) {
+    const char *roots[] = {KL_CORE_SHARED_FONT_ROOT, KL_CORE_FONT_ROOT, kl_core_font_fallback_directory()};
+    static const char *const names[] = {
+        "SourceHanSansSC-Normal.otf", "SourceHanSansCN-Normal.otf",
+        "SourceHanSansSC-Regular.otf", "SourceHanSansCN-Regular.otf",
+        "NotoSansCJKsc-Regular.otf", "NotoSansCJKsc-Regular.ttf",
+        "source_han_sans_cn_regular.otf", "source_han_sans_cn_regular.ttf"
+    };
+    for (size_t i=0; i<sizeof(names)/sizeof(*names); i++) {
+        for (size_t j=0; j<sizeof(roots)/sizeof(*roots); j++) {
+            if (!roots[j] || (j==1 && !strcmp(roots[0],roots[1]))) continue;
+            char path[1100];
+            int n = snprintf(path, sizeof(path), "%s/%s", roots[j], names[i]);
+            if (n>0 && n<(int)sizeof(path) && web_base(f,path)) return;
+        }
+    }
+    f->web_heiti = web_base(f, "/usr/java/lib/fonts/STHeitiMedium.ttf");
+}
+
+int kl_core_font_web(kl_core_font *f, const char *path) {
+    if (!f || !path || !*path || f->web.face) return -1;
+    FT_Face face;
+    if (FT_New_Face(f->library, path, 0, &face)) return -1;
+    if (!FT_IS_SCALABLE(face) || FT_Select_Charmap(face, FT_ENCODING_UNICODE) ||
+        FT_Set_Pixel_Sizes(face, 0, f->px)) {
+        FT_Done_Face(face);
+        return -1;
+    }
+    size_t n = strlen(path) + 1;
+    char *copy = malloc(n);
+    if (!copy) { FT_Done_Face(face); return -1; }
+    memcpy(copy, path, n);
+    web_body_sans(f);
+    f->web = (fallback_face){.face=face, .path=copy, .px=f->px};
+    clear(f);
+    return 0;
+}
+int kl_core_font_copy_web(kl_core_font *to, const kl_core_font *from) {
+    return from->web.path ? kl_core_font_web(to, from->web.path) : 0;
+}
 static FT_Face lookup_face(kl_core_font *f,uint32_t cp,FT_UInt *index){
+    if (f->web.face && cp >= 0xe000 && cp <= 0xf8ff) {
+        if (f->web.px != f->px && !FT_Set_Pixel_Sizes(f->web.face, 0, f->px))
+            f->web.px = f->px;
+        if (f->web.px == f->px && (*index = FT_Get_Char_Index(f->web.face, cp)))
+            return f->web.face;
+    }
     *index=FT_Get_Char_Index(f->face,cp);if(*index)return f->face;
     for(unsigned i=0;i<f->fallback_count;i++){
         fallback_face *b=&f->fallbacks[i];
@@ -204,12 +273,16 @@ static glyph *get(kl_core_font *f, uint32_t cp) {
     FT_UInt index;FT_Face face=character_face(f,cp,&index);
     if (FT_Load_Glyph(face, index, FT_LOAD_DEFAULT | FT_LOAD_NO_BITMAP)) return NULL;
     FT_GlyphSlot slot = face->glyph;
-    if((f->weight||f->publisher_bold)&&slot->format==FT_GLYPH_FORMAT_OUTLINE&&slot->outline.n_points) {
+    /* STHeiti Medium has heavier strokes than the normal web face.
+       Match ink only, keeping the same full-width advances. */
+    int heiti = f->web_heiti && face == f->web.face;
+    if((heiti||f->weight||f->publisher_bold)&&slot->format==FT_GLYPH_FORMAT_OUTLINE&&slot->outline.n_points) {
         FT_Pos user_strength=(FT_Pos)((uint64_t)f->px*f->weight*64/96);
         /* Android's synthetic bold thickens the ink by roughly an em/24,
            independently of the user's stroke setting and the glyph advance. */
         FT_Pos book_strength=f->publisher_bold?(FT_Pos)((uint64_t)f->px*64/24):0;
-        if(FT_Outline_Embolden(&slot->outline,user_strength+book_strength))return NULL;
+        FT_Pos match_strength=heiti?(FT_Pos)(f->px*64/96):0;
+        if(FT_Outline_Embolden(&slot->outline,user_strength+book_strength+match_strength))return NULL;
         slot->advance.x+=user_strength;
     }
     if(f->italic&&slot->format==FT_GLYPH_FORMAT_OUTLINE&&slot->outline.n_points){

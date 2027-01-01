@@ -1646,16 +1646,18 @@
          let mut pages = PageQueue::new(chapter_url, 64);
 --- a/crates/reader-core/src/model/rule.rs
 +++ b/crates/reader-core/src/model/rule.rs
-@@ -70,6 +70,8 @@
+@@ -70,6 +70,10 @@
  #[serde(default, rename_all = "camelCase")]
  pub struct ContentRule {
      pub content: Option<String>,
 +    #[serde(skip_serializing_if = "Option::is_none")]
 +    pub sub_content: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub web_font: Option<serde_json::Value>,
      pub title: Option<String>,
      pub next_content_url: Option<String>,
      pub web_js: Option<String>,
-@@ -93,4 +95,6 @@
+@@ -93,4 +97,6 @@
      pub post_review_url: Option<String>,
      pub post_quote_url: Option<String>,
      pub delete_url: Option<String>,
@@ -6637,7 +6639,7 @@
 
      if let Some(script) = js {
 -        if let Ok(res) = ctx.script(|| eval_field_script(script, &text, &full_json, base_url)) {
-+        let script = interpolate_json_templates(script, v, base_url, ctx);
++        let script = super::rule_analyzer::script_fields(script);
 +        if let Ok(res) = ctx.script(|| eval_field_script(&script, &text, &full_json, base_url)) {
              text = res;
              // Apply tail template after JS evaluation — replaces {{result}} with JS output.
@@ -10930,7 +10932,7 @@
          Self::check_status(page)
 --- a/crates/reader-core/src/parser/js.rs
 +++ b/crates/reader-core/src/parser/js.rs
-@@ -1080,2 +1080,21 @@
+@@ -1080,2 +1080,22 @@
                          Some(ScriptAction::Row(doc.clone(), id)), js_markup_or_string)
 +}
 +
@@ -10949,7 +10951,8 @@
 +                    if body != input { return Ok(body); }
 +                }
 +            }
-+            js_value_to_string(ctx, value)
++            let value = settle_js_result(&ctx, value)?;
++            Ok(script_value::chapter_output(&ctx, value, script, input)?)
 +        })
  }
 --- a/crates/reader-core/src/parser/rule_engine.rs
@@ -10973,7 +10976,7 @@
      List(Option<(RowDocument, script_selectors::RowSelection)>, bool, Option<script_selectors::SavedRows>),
  }
 @@ -1098,3 +1099,10 @@
-             js_value_to_string(ctx, value)
+             Ok(script_value::chapter_output(&ctx, value, script, input)?)
          })
 +}
 +
@@ -11014,7 +11017,7 @@
 +++ b/crates/reader-core/src/parser/rule_engine.rs
 @@ -1841,5 +1841,14 @@
      if let Some(script) = js {
-         let script = interpolate_json_templates(script, v, base_url, ctx);
+         let script = super::rule_analyzer::script_fields(script);
 -        if let Ok(res) = ctx.script(|| eval_field_script(&script, &text, &full_json, base_url)) {
 +        // Only an initial JS stage receives the row itself. A preceding
 +        // selector or replacement produces text, even when that text is JSON.
@@ -12461,14 +12464,19 @@
 
  #[path = "kindle_search_template.rs"]
  pub(crate) mod search_template;
-@@ -68,11 +67,15 @@
+@@ -68,11 +67,20 @@
                  }
              }
              if rule_url.contains('@') || rule_url.contains('<') {
 -                rule_url = eval_url_js_segments(&rule_url, key, page, &source.book_source_url, &base_url)?;
-+                rule_url = url_script::eval_url_js_segments(&rule_url, |script, value| {
-+                    eval_js_url(script, value, key, page, &source.book_source_url, &base_url)
-+                }).map_err(AppError::Internal)?;
++                let template = source.rule_search.as_ref().and_then(|s| s.book_url.as_deref()).unwrap_or("");
++                let eval = |script: &str, value: &str| eval_js_url(script, value, key, page, &source.book_source_url, &base_url);
++                rule_url = if key.is_empty() && !scripted && rule_url.contains("@js:")
++                    && template.contains("result.get(") && template.contains("@js:") {
++                    url_script::decorate_detail(template, &rule_url, eval)
++                } else {
++                    url_script::eval_url_js_segments(&rule_url, eval)
++                }.map_err(AppError::Internal)?;
                  if scripted { search_template::defer_script_key(&mut rule_url, key); }
              }
              if rule_url.contains('{') {
@@ -12792,7 +12800,7 @@
      if let Some(script) = js {
 +        let (script, suffix) = split_field_replacement(script);
 +        let (template, after) = split_field_replacement(tail.unwrap_or_default());
-         let script = interpolate_json_templates(script, v, base_url, ctx);
+         let script = super::rule_analyzer::script_fields(script);
          // Only an initial JS stage receives the row itself. A preceding
 @@ -1755,11 +1757,8 @@
              }

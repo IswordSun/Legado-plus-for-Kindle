@@ -18,9 +18,24 @@ def preview(font, filename):
         return (box, apply), image.crop(box).tobytes()
 
 
+def page_pixels(name):
+    readpage(name)
+    with Image.open(OUT / (name + ".png")) as frame:
+        # Exclude the clocks and chapter title, retain the actual glyphs.
+        return frame.crop((0, 265, frame.width, frame.height-132)).tobytes()
+
+
 def exercise():
     setup()
-    initial = readpage("default-font")
+    # Start from a visibly different face before importing the same TTF as
+    # the bundled default. Saved file IDs must survive a process restart.
+    bundled = page_pixels("bundled-font")
+    settings()
+    tap("正文字体")
+    tap("系统默认")
+    tap("应用")
+    initial = page_pixels("system-font")
+    assert bundled != initial
     settings()
     tap("正文字体")
     name = "WenKai-" + secrets.token_hex(3)
@@ -38,19 +53,19 @@ def exercise():
     assert preview(name, "font-again") == (fixed, ink)
     print("PASS repeated font previews change glyphs without moving the preview or footer")
     tap("取消")
-    assert readpage("cancelled-font") == initial
+    assert page_pixels("cancelled-font") == initial
     settings()
     tap("正文字体")
     wait_for("imported font row", lambda ui: name in text(ui))
     (OUT / "font-list.png").write_bytes(adb("exec-out", "screencap", "-p"))
     tap(name)
     tap("应用")
-    current = readpage("custom-font")
-    assert current != initial
+    current = page_pixels("custom-font")
+    assert current == bundled and current != initial
     adb("shell", "am", "force-stop", PACKAGE)
     launch()
     press(IMPORTED)
-    assert readpage("restored-font") == current
+    assert page_pixels("restored-font") == current
     print("PASS Chinese font import, cancel, select, apply and process restart")
 
 

@@ -83,7 +83,49 @@ pub(super) async fn read(client: &Client, url: &str, referer: &str) -> Result<Ve
 }
 
 async fn read_limited(client: &Client, url: &str, referer: &str, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut response = client.get(url).header("Referer", referer).send().await?.error_for_status()?;
+    read_response(client.get(url).header("Referer", referer), limit).await
+}
+
+// Imported public GETs can use a separate discussion site. Only refer
+// back to a page from the same origin. One retry on early disconnect or
+// transient gateway failure. Never repeat a POST, rate limit or body read.
+pub(super) async fn public_read(url: Url, referer: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let client = client()?;
+    let referer = Url::parse(referer).ok().filter(|page| page.origin() == url.origin());
+    let request = || {
+        let get = client.get(url.clone());
+        match &referer {
+            Some(page) => get.header("Referer", page.as_str()),
+            None => get,
+        }
+    };
+    let response = match request().send().await {
+        Ok(response) if matches!(response.status().as_u16(), 502 | 504)
+            && !response.headers().contains_key(reqwest::header::RETRY_AFTER) => {
+            drop(response);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            request().send().await?
+        }
+        Err(error) if reader_core::crawler::http_client::early_public_close(&error) => {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            request().send().await?
+        }
+        result => result?,
+    };
+    response_bytes(response, MAX_BODY).await
+}
+
+pub(super) async fn public_query(url: reqwest::Url, json: String) -> Result<Vec<u8>, Box<dyn Error>> {
+    let request = client()?.post(url).header("Content-Type", "application/json").body(json);
+    read_response(request, MAX_BODY).await
+}
+
+async fn read_response(request: reqwest::RequestBuilder, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    response_bytes(request.send().await?, limit).await
+}
+
+async fn response_bytes(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut response = response.error_for_status()?;
     if !response.status().is_success() {
         return Err("redirected comment request".into());
     }

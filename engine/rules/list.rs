@@ -19,7 +19,20 @@ pub(crate) enum ListInput<'a> {
 fn parse_js_output_items(output: &str) -> Option<Vec<Value>> {
     let value = serde_json::from_str::<Value>(output.trim()).ok()?;
     match value {
-        Value::Array(items) => Some(items),
+        Value::Array(mut items) => {
+            // Some script hosts return one serialized map per result row.
+            // Unwrap at most once. Keep scalars, URLs and arbitrary text intact.
+            for row in &mut items {
+                if let Value::String(s) = row {
+                    if s.trim_start().starts_with('{') {
+                        if let Ok(map @ Value::Object(_)) = serde_json::from_str(s) {
+                            *row = map;
+                        }
+                    }
+                }
+            }
+            Some(items)
+        }
         Value::Object(_) => Some(vec![value]),
         _ => None,
     }

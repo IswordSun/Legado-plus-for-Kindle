@@ -1,0 +1,351 @@
+--- a/crates/reader-core/src/crawler/http_client.rs
++++ b/crates/reader-core/src/crawler/http_client.rs
+@@ -3,4 +3,22 @@
+ use serde_json::Value;
+ use std::time::Duration;
++
++/// Only the anonymous GET paths for published pages and public comments
++/// use this predicate. Never retry certificate errors, timeouts or body reads.
++pub fn early_public_close(error: &reqwest::Error) -> bool {
++    use std::error::Error;
++    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, UnexpectedEof};
++    if !error.is_connect() || error.is_timeout() {
++        return false;
++    }
++    let mut cause = error.source();
++    while let Some(source) = cause {
++        if let Some(io) = source.downcast_ref::<std::io::Error>() {
++            return matches!(io.kind(), ConnectionReset | ConnectionAborted | UnexpectedEof);
++        }
++        cause = source.source();
++    }
++    false
++}
+
+ /// Built-in fallback User-Agent, mirrored by `default_app_config()` in facade.rs
+--- a/crates/reader-core/src/dto.rs
++++ b/crates/reader-core/src/dto.rs
+@@ -42,4 +42,7 @@
+ #[serde(rename_all = "camelCase")]
+ pub struct BookSourceMeta {
++    // Ephemeral grouping key, not part of the wire or WebDAV schema.
++    #[serde(skip)]
++    pub public_route: Option<String>,
+     pub source_key: String,
+     pub uuid: String,
+--- a/crates/reader-core/src/facade.rs
++++ b/crates/reader-core/src/facade.rs
+@@ -625,4 +625,5 @@
+                 let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+                 out.push(BookSourceMeta {
++                    public_route: None,
+                     source_key: format!("article:{}", article.source_name),
+                     uuid: article.source_name.clone(),
+@@ -795,4 +796,5 @@
+             Self::push_streamed_source(
+                 BookSourceMeta {
++                    public_route: None,
+                     source_key: format!("article:{}", article.source_name),
+                     uuid: article.source_name.clone(),
+@@ -958,6 +960,30 @@
+         let mut pending = Vec::new();
+         let mut seen = HashSet::new();
++        use crate::kindle_public_reading as public;
++        // Companion imports update existing entries only. Validate the whole
++        // batch before queuing writes, so a stale library cannot be replaced.
++        let values = if values.iter().any(|v| v.get(public::ATTACH).is_some()) {
++            if synced || values.len() > 64 || values.iter().any(|v| v.get(public::ATTACH).is_none()) {
++                return Err(ReaderCoreError::Message(public::INVALID.into()));
++            }
++            let mut bound = Vec::new();
++            let mut urls = HashSet::new();
++            for patch in &values {
++                let url = patch["bookSourceUrl"].as_str().ok_or_else(|| ReaderCoreError::Message(public::INVALID.into()))?;
++                if !urls.insert(url) { return Err(ReaderCoreError::Message(public::INVALID.into())); }
++                let Some(original) = existing.get(url) else { continue };
++                let mut rule = serde_json::to_value(original)?;
++                let data = public::attach(&rule, patch).map_err(|s| ReaderCoreError::Message(s.into()))?;
++                rule[public::PROFILE] = data;
++                bound.push(rule);
++            }
++            if bound.is_empty() { return Err(ReaderCoreError::Message(public::MISSING.into())); }
++            bound
++        } else { values };
+         let (mut added, mut updated, mut unchanged, mut skipped) = (0, 0, 0, 0);
+         for (index, value) in values.into_iter().enumerate() {
++            if value.get(public::PROFILE).is_some() {
++                public::view(&value).map_err(|s| ReaderCoreError::Message(s.into()))?;
++            }
+             let mut source = match book_source_from_value(value) {
+                 Ok(source) if !source.book_source_name.trim().is_empty() &&
+@@ -1977,5 +2003,5 @@
+             .map_err(js_join_error)?;
+         }
+-        let source = self.require_legado_source(file_name, source_dir).await?;
++        let source = self.require_reading_source(file_name, source_dir).await?;
+         let list = self
+             .book_service
+@@ -2016,5 +2042,5 @@
+                 .map_err(js_join_error)?;
+         }
+-        let source = self.require_legado_source(file_name, source_dir).await?;
++        let source = self.require_reading_source(file_name, source_dir).await?;
+         #[cfg(unix)]
+         let cached = if reuse_search {
+@@ -2072,5 +2098,5 @@
+             .map_err(js_join_error)?;
+         }
+-        let source = self.require_legado_source(file_name, source_dir).await?;
++        let source = self.require_reading_source(file_name, source_dir).await?;
+         let list = self
+             .book_service
+@@ -2088,5 +2114,5 @@
+         validate: impl Fn(&[ChapterItem]) -> Result<(), ReaderCoreError>,
+     ) -> Result<Vec<ChapterItem>, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, None).await?;
++        let source = self.require_reading_source(file_name, None).await?;
+         let key = kindle_toc_cache_key(file_name, toc_url, scope.book_url);
+         if !refresh {
+@@ -2147,5 +2173,5 @@
+         &self, file_name: &str, url: &str, is_chapter: bool, scope: KindleCacheScope<'_>,
+     ) -> Result<Value, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, None).await?;
++        let source = self.require_reading_source(file_name, None).await?;
+         let key = if is_chapter {
+             self.kindle_chapter_read_key(file_name, url, scope).await
+@@ -2182,5 +2208,5 @@
+         &self, file_name: &str, url: &str, scope: KindleCacheScope<'_>, next: Option<&str>, chapters: &[ChapterItem],
+     ) -> Result<&'static str, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, None).await?;
++        let source = self.require_reading_source(file_name, None).await?;
+         let group = self.kindle_chapter_read_key(file_name, url, scope).await;
+         Ok(self.book_service.repair_illustrations(USER_NS, &group, &source, url, next, PageCatalog::Live(chapters)).await?)
+@@ -2245,5 +2271,5 @@
+         source_dir: Option<&str>,
+     ) -> Result<String, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, source_dir).await?;
++        let source = self.require_reading_source(file_name, source_dir).await?;
+         self.book_service
+             .get_content_with_next_chapter(
+@@ -2301,5 +2327,5 @@
+         toc_url: Option<&str>, title: &str, index: Option<i32>, token: &str,
+     ) -> Result<Option<String>, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, None).await?;
++        let source = self.require_reading_source(file_name, None).await?;
+         let key = self.kindle_chapter_read_key(file_name, chapter_url, scope).await;
+         let Some(body) = self.book_service.read_cached_chapter(USER_NS, &key, chapter_url).await
+@@ -2316,5 +2342,5 @@
+         refresh: bool, scope: KindleCacheScope<'_>, toc_url: Option<&str>,
+     ) -> Result<KindleChapter, ReaderCoreError> {
+-        let source = self.require_legado_source(file_name, None).await?;
++        let source = self.require_reading_source(file_name, None).await?;
+         let primary = content_cache_book_key(file_name, chapter_url, scope.book_url);
+         if !refresh {
+@@ -2447,4 +2473,7 @@
+         use crate::parser::js::source_login::{self, ShelfIssue};
+         let source = self.require_legado_source(file_name, None).await?;
++        if source.legado_plus_public_reading.is_some() {
++            return Err(ReaderCoreError::Anyhow(ShelfIssue::Missing.into()));
++        }
+         if source_login::status(&source.book_source_url) != "signedIn" {
+             return Err(ReaderCoreError::Anyhow(ShelfIssue::Login.into()));
+@@ -2484,4 +2513,7 @@
+         }
+         let source = self.require_legado_source(file_name, source_dir).await?;
++        if source.legado_plus_public_reading.is_some() {
++            return Err(ReaderCoreError::Message(crate::kindle_public_reading::ADDRESS.into()));
++        }
+         if category == "GETALL" {
+             let kinds = self.book_service.explore_kinds(&source)?;
+@@ -3742,4 +3774,17 @@
+         }
+         Ok(())
++    }
++
++    async fn require_reading_source(
++        &self, file_name: &str, source_dir: Option<&str>,
++    ) -> Result<BookSource, ReaderCoreError> {
++        use crate::kindle_public_reading as public;
++        let source = self.require_legado_source(file_name, source_dir).await?;
++        if source.legado_plus_public_reading.is_some() {
++            let view = public::view(&serde_json::to_value(&source)?)
++                .map_err(|s| ReaderCoreError::Message(s.into()))?;
++            return Ok(serde_json::from_value(view)?);
++        }
++        Ok(source)
+     }
+
+@@ -4829,4 +4874,5 @@
+ #[serde(default, rename_all = "camelCase")]
+ struct LegadoSourceMetaSeed {
++    legado_plus_public_reading: Option<Value>,
+     login_url: Option<String>,
+     login_ui: Option<Value>,
+@@ -4884,5 +4930,7 @@
+         let file_name = retained_legado_file(seed.kindle_source_file.as_deref(), &source_url)
+             .map(str::to_owned).unwrap_or_else(|| legado_file_name_parts(&source_name, &source_url));
+-        let capabilities = legado_seed_capabilities(&seed);
++        let profile = seed.legado_plus_public_reading.as_ref()
++            .and_then(|value| crate::kindle_public_reading::Profile::parse(value).ok());
++        let capabilities = legado_seed_capabilities(&seed, profile.as_ref());
+         let tags = seed
+             .book_source_group
+@@ -4892,4 +4940,5 @@
+         let source_key = format!("{source_dir}::{file_name}");
+         Some(Self {
++            public_route: profile.map(|entry| entry.route_key()),
+             source_key,
+             uuid: md5_hex(&source_url),
+@@ -4954,4 +5003,5 @@
+         let source_key = format!("{source_dir}::{file_name}");
+         Self {
++            public_route: None,
+             source_key,
+             uuid: md5_hex(&format!("{source_dir}/{file_name}")),
+@@ -5074,6 +5124,17 @@
+ }
+
+-fn legado_seed_capabilities(seed: &LegadoSourceMetaSeed) -> Vec<String> {
++fn legado_seed_capabilities(seed: &LegadoSourceMetaSeed,
++    profile: Option<&crate::kindle_public_reading::Profile>) -> Vec<String> {
+     let mut out = Vec::new();
++    if seed.legado_plus_public_reading.is_some() {
++        // Expose only the active read-only view, never explore or account
++        // actions from the original (preserved) script.
++        if let Some(profile) = profile {
++            out.extend(["publicReading", "search", "bookInfo", "toc", "chapterList",
++                        "content", "chapterContent"].into_iter().map(String::from));
++            crate::kindle_review_rules::add_capabilities(&seed.book_source_url, Some(&profile.review()), &mut out);
++        }
++        return out;
++    }
+     let login_ui = seed.login_ui.as_ref().map(|ui| ui.as_str().unwrap_or("[]"));
+     if let Some(kind) = crate::parser::js::source_login::kind(login_ui, seed.login_url.as_deref(), seed.login_check_js.as_deref()) {
+--- a/crates/reader-core/src/lib.rs
++++ b/crates/reader-core/src/lib.rs
+@@ -1,4 +1,6 @@
+ #![recursion_limit = "256"]
+
++pub mod kindle_public_reading;
++use kindle_page_state as page_state;
+ pub mod app_state;
+ pub mod backup;
+--- a/crates/reader-core/src/model/book_source.rs
++++ b/crates/reader-core/src/model/book_source.rs
+@@ -11,4 +11,6 @@
+ #[serde(default, rename_all = "camelCase")]
+ pub struct BookSource {
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub legado_plus_public_reading: Option<Value>,
+     pub book_source_name: String,
+     #[serde(skip_serializing_if = "Option::is_none")]
+--- a/crates/reader-core/src/service/book_service.rs
++++ b/crates/reader-core/src/service/book_service.rs
+@@ -7,4 +7,7 @@
+ };
+ use crate::error::error::AppError;
++use crate::kindle_public_reading::Profile as PublicProfile;
++
++fn public_error(message: &'static str) -> AppError { AppError::BadRequest(message.into()) }
+ use crate::model::{
+     book::Book,
+@@ -338,4 +341,8 @@
+         base_url: &str,
+     ) -> Result<RequestSpec, AppError> {
++        if let Some(value) = &source.legado_plus_public_reading {
++            PublicProfile::parse(value).and_then(|p| p.check_read(url_rule)).map_err(public_error)?;
++            return Ok(RequestSpec { url: url_rule.into(), retry: 0, ..Default::default() });
++        }
+         // URL and header scripts can themselves load page data. Do not
+         // follow a temporary fallback URL after a failed transport.
+@@ -353,4 +360,49 @@
+         &self, source: &BookSource, spec: RequestSpec, same_origin: bool,
+     ) -> Result<FetchResponse, AppError> {
++        if let Some(value) = &source.legado_plus_public_reading {
++            // A fresh client has no source cookies. Do not inherit scripts,
++            // header defaults, login recovery, redirect or proxy overrides.
++            let profile = PublicProfile::parse(value).map_err(public_error)?;
++            profile.accepts(&spec.url).map_err(public_error)?;
++            let client = HttpClient::from_config(&HttpClientConfig {
++                follow_redirects: false, ..Default::default()
++            })?;
++            let address = spec.url;
++            let request = || async {
++                let get = RequestSpec { url: address.clone(), retry: 0, ..Default::default() };
++                self.wait_for_rate(source).await;
++                let result = fetch_book_page(&client, get, self.backoff_path(source)).await;
++                self.finish_rate(source).await;
++                result
++            };
++            let mut result = request().await;
++            let retry = match &result {
++                Ok(page) => matches!(page.status, 502 | 504)
++                    && !page.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("Retry-After")),
++                Err(e) => e.downcast_ref::<reqwest::Error>()
++                    .is_some_and(crate::crawler::http_client::early_public_close),
++            };
++            if retry {
++                drop(result);
++                sleep(Duration::from_millis(350)).await;
++                result = request().await;
++            }
++            let page = result?;
++            if matches!(page.status, 401 | 403) {
++                return Err(public_error(crate::kindle_public_reading::DENIED));
++            }
++            if page.url != address || (300..400).contains(&page.status) {
++                return Err(public_error(crate::kindle_public_reading::ADDRESS));
++            }
++            let mut page = Self::check_status(source, page)?;
++            if page.status != 200 {
++                return Err(public_error(crate::kindle_public_reading::ADDRESS));
++            }
++            if let Some(json) = profile.page(&address, &page.body).map_err(public_error)? {
++                page.body = json;
++                page.content_type = Some("application/json".into());
++            }
++            return Ok(page);
++        }
+         let generation = spec.login_generation.clone();
+         let requested = spec.url.clone();
+@@ -550,21 +602,16 @@
+             .clone()
+             .ok_or_else(|| AppError::BadRequest("missing search_url".to_string()))?;
+-        tracing::info!(
+-            "searching book from {}: key={}, page={}, url={}",
+-            source.book_source_name,
+-            key,
+-            page,
+-            search_url
+-        );
+-        let mut spec = self.checked_js(source, || analyze_url(&search_url, key, page, &source.book_source_url, source))?
+-            .map_err(|e| {
+-                tracing::error!("analyze_url failed: {:?}", e);
+-                e
+-            })?;
+-
+-        self.apply_source_cookie(user_ns, source, &mut spec.headers)
+-            .await;
+-
+-        tracing::debug!("search_book fetched spec: {:?}", spec);
++        let spec = if let Some(value) = &source.legado_plus_public_reading {
++            let profile = PublicProfile::parse(value).map_err(public_error)?;
++            let url = profile.search_url(key, page.max(1) as u32).map_err(public_error)?;
++            RequestSpec { url, retry: 0, ..Default::default() }
++        } else {
++            if crate::kindle_public_reading::needs_profile(&search_url) {
++                return Err(public_error(crate::kindle_public_reading::REQUIRED));
++            }
++            let mut request = self.checked_js(source, || analyze_url(&search_url, key, page, &source.book_source_url, source))??;
++            self.apply_source_cookie(user_ns, source, &mut request.headers).await;
++            request
++        };
+         let res = self.fetch_checked(source, spec).await?;
+         tracing::debug!("fetch success, body length: {}", res.body.len());
+@@ -1021,5 +1068,5 @@
+         let uses_login = [source.login_url.as_deref(), source.login_ui.as_deref(), source.login_check_js.as_deref()]
+             .into_iter().flatten().any(|value| !value.trim().is_empty());
+-        let Some((target, key)) = request_key(&spec).filter(|_| !uses_login) else {
++        let Some((target, key)) = request_key(&spec).filter(|_| !uses_login && source.legado_plus_public_reading.is_none()) else {
+             return Ok((self.fetch_checked(source, spec).await?, None));
+         };
