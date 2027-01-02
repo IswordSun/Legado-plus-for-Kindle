@@ -11,6 +11,11 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <linux/input.h>
+#ifndef KL_CORE_KOBO_SAGE
+#include <dirent.h>
+#include <limits.h>
+#include <sys/inotify.h>
+#endif
 
 #include "evdev.h"
 #ifdef KL_CORE_KOBO_SAGE
@@ -33,24 +38,6 @@ static uint64_t event_time(const struct input_event *event,int monotonic) {
        (uint64_t)seconds>(UINT64_MAX-999u)/1000u)return 0;
     return (uint64_t)seconds*1000u+(uint64_t)micros/1000u;
 }
-
-#ifndef KL_CORE_KOBO_SAGE
-static void detach_optional_keys(kl_core_input *in, const char *stage, int err) {
-    if (in->fd_keys >= 0) {
-        fprintf(stderr, "input: optional PagePress fd=%d detached (%s errno=%d)\n",
-                in->fd_keys, stage, err);
-        close(in->fd_keys);
-        in->fd_keys = -1;
-    }
-    in->clock_monotonic &= ~2u;
-}
-
-static int evdev_is_removable(int fd) {
-    struct input_id id = {0};
-    return ioctl(fd, EVIOCGID, &id) == 0 &&
-           (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_USB);
-}
-#endif
 
 #if defined(KL_DEVICE) && !defined(KL_CORE_KOBO_SAGE)
 /* Older Type B kernels suppress unchanged coordinates but provide no slot
@@ -126,6 +113,106 @@ static long long input_mono_ms(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
     return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
 }
+
+static int key_scan_due(const kl_core_input *in) {
+    return in->key_retry_ms && input_mono_ms() >= in->key_retry_ms;
+}
+
+#ifndef KL_CORE_KOBO_SAGE
+/* Keep the stock buttons and an external controller independent. A reconnect
+   must not reopen the touch, power or orientation device or reset a gesture. */
+static int detach_optional_keys(kl_core_input *in, int fd, const char *stage, int err) {
+    if (fd < 0 || (fd != in->fd_keys && fd != in->fd_remote)) return 0;
+    fprintf(stderr, "input: optional PagePress fd=%d detached (%s errno=%d)\n", fd, stage, err);
+    close(fd);
+    if (fd == in->fd_remote) {
+        in->fd_remote = -1;
+        in->clock_monotonic &= ~16u;
+    } else {
+        in->fd_keys = -1;
+        in->clock_monotonic &= ~2u;
+    }
+    /* A replacement can already exist before HUP on the old descriptor. */
+    in->key_retry_ms = input_mono_ms() + 500;
+    return 1;
+}
+
+static int watch_input_dir(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd >= 0 && inotify_add_watch(fd, "/dev/input", IN_CREATE | IN_MOVED_TO |
+                                    IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static int event_index(const char *name) {
+    if (strncmp(name, "event", 5) || name[5] < '0' || name[5] > '9') return -1;
+    char *end;
+    unsigned long index = strtoul(name + 5, &end, 10);
+    return *end || index > INT_MAX ? -1 : (int)index;
+}
+
+static void scan_page_keys(kl_core_input *in, const int startup[4]) {
+    /* Never shorten a sleep/idle timeout. Kernels without inotify only retry
+       on the existing foreground event loop, not on a separate timer. */
+    in->key_retry_ms = in->fd_key_watch < 0 ? input_mono_ms() + 3000 : 0;
+    if (in->fd_keys >= 0 && in->fd_remote >= 0) return;
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        int idx = event_index(entry->d_name);
+        if (idx < 0) continue;
+        /* Don't reopen already claimed devices or wake unrelated sensors. */
+        if (startup && (idx == startup[0] || idx == startup[1] ||
+                        idx == startup[2] || idx == startup[3])) continue;
+        if (!kl_core_evdev_sysfs_has_ev(idx, 1UL << EV_KEY)) continue;
+        int fd = openat(dirfd(dir), entry->d_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        if (!kl_core_evdev_match_kind(fd, 1, NULL, NULL, NULL)) {
+            close(fd);
+            continue;
+        }
+        int remote = kl_core_evdev_is_removable(fd);
+        int *slot = remote ? &in->fd_remote : &in->fd_keys;
+        if (*slot >= 0 || (!remote && ioctl(fd, EVIOCGRAB, 1) < 0)) {
+            close(fd);
+            continue;
+        }
+        int clock_id = CLOCK_MONOTONIC;
+        if (!startup && !ioctl(fd, EVIOCSCLOCKID, &clock_id)) in->clock_monotonic |= remote ? 16u : 2u;
+        *slot = fd;
+        fprintf(stderr, "input: attached %s %s\n", remote ? "remote" : "PagePress", entry->d_name);
+        if (in->fd_keys >= 0 && in->fd_remote >= 0) break;
+    }
+    closedir(dir);
+}
+
+/* One batch per pass so hotplug traffic cannot starve touch or power. */
+static void page_keys_changed(kl_core_input *in, int failed) {
+    _Alignas(struct inotify_event) char buf[1024];
+    ssize_t n = failed ? -1 : read(in->fd_key_watch, buf, sizeof(buf));
+    if (!failed && n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    int changed = 0, lost = n <= 0;
+    for (ssize_t at = 0; at < n; ) {
+        const struct inotify_event *e = (const struct inotify_event *)(buf + at);
+        if (e->mask & (IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT)) lost = 1;
+        if (e->mask & IN_Q_OVERFLOW || (e->len && event_index(e->name) >= 0)) changed = 1;
+        at += sizeof(*e) + e->len;
+    }
+    if (lost) {
+        close(in->fd_key_watch);
+        in->fd_key_watch = watch_input_dir();
+    }
+    if (changed || lost) {
+        scan_page_keys(in, NULL);
+        /* Some udev rules publish the node before it becomes readable. */
+        if (in->fd_remote < 0) in->key_retry_ms = input_mono_ms() + 500;
+    }
+}
+#endif
 
 static int evdev_cache_prefix(char *prefix, size_t cap) {
     if (getenv("KL_CORE_RELEASE_TEST_FS")) return -1;
@@ -244,12 +331,16 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
         kl_core_input_close(in);
         return -1;
     }
-    if (in->fd_keys >= 0 && !evdev_is_removable(in->fd_keys) &&
-        ioctl(in->fd_keys, EVIOCGRAB, 1) < 0) {
-        detach_optional_keys(in, "grab", errno);
-        idx[1] = -1;
-        evdev_cache_save(idx);
+    in->fd_key_watch = watch_input_dir();
+    if (in->fd_keys >= 0 && kl_core_evdev_is_removable(in->fd_keys)) {
+        in->fd_remote = in->fd_keys;
+        in->fd_keys = -1;
     }
+    /* Subscribe before scanning. Even a cache hit can lack a new controller. */
+    int onboard = in->fd_keys;
+    scan_page_keys(in, idx);
+    if (onboard >= 0 && ioctl(onboard, EVIOCGRAB, 1) < 0)
+        detach_optional_keys(in, onboard, "grab", errno); /* Keep the cached index for retry. */
 #endif
     long long t_grab = input_mono_ms();
     if (in->touch_protocol == 0) {
@@ -265,8 +356,8 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
     }
     restore_touch_slot_axes(in, 1);
     int clock_id=CLOCK_MONOTONIC;
-    int clock_fds[]={in->fd_touch,in->fd_keys,in->fd_power,in->fd_orientation};
-    for(unsigned i=0;i<4;i++)if(clock_fds[i]>=0 && ioctl(clock_fds[i],EVIOCSCLOCKID,&clock_id)==0)
+    int clock_fds[]={in->fd_touch,in->fd_keys,in->fd_power,in->fd_orientation,in->fd_remote};
+    for(unsigned i=0;i<sizeof(clock_fds)/sizeof(*clock_fds);i++)if(clock_fds[i]>=0 && ioctl(clock_fds[i],EVIOCSCLOCKID,&clock_id)==0)
         in->clock_monotonic|=1u<<i;
     if(in->fd_orientation>=0){
         struct input_absinfo pressure;
@@ -287,13 +378,17 @@ int kl_core_input_open(kl_core_input *in, uint32_t xres, uint32_t yres) {
 void kl_core_input_close(kl_core_input *in) {
     if (in->fd_touch >= 0) close(in->fd_touch);
     if (in->fd_keys >= 0) close(in->fd_keys);
+    if (in->fd_remote >= 0) close(in->fd_remote);
+    if (in->fd_key_watch >= 0) close(in->fd_key_watch);
     if (in->fd_power >= 0) close(in->fd_power);
     if (in->fd_orientation >= 0) close(in->fd_orientation);
     kl_core_input_init(in, 0, 0);
 }
 
 void kl_core_input_discard(kl_core_input *in) {
-    if(!in)return;int fds[]={in->fd_touch,in->fd_keys,in->fd_power};struct input_event raw[16];
+    if(!in)return;
+    int fds[]={in->fd_touch,in->fd_keys,in->fd_power,in->fd_remote};
+    struct input_event raw[16];
     int overflow=in->sync_lost;
     /* Only drop contacts. Evdev may omit any unchanged axis next time,
        including one held in an unread tail of the current batch. */
@@ -321,16 +416,14 @@ void kl_core_input_discard(kl_core_input *in) {
             }
         }
 #endif
-    for(unsigned i=0;i<3;i++)if(fds[i]>=0){
+    for(unsigned i=0;i<sizeof(fds)/sizeof(*fds);i++)if(fds[i]>=0){
         unsigned batch=0;
         for(;batch<64;batch++){
             ssize_t bytes=read(fds[i],raw,sizeof(raw));
             if(bytes<=0){
 #ifndef KL_CORE_KOBO_SAGE
-                if(fds[i]==in->fd_keys &&
-                   (bytes==0 || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR))){
-                    detach_optional_keys(in,"discard",bytes<0?errno:0);
-                }
+                if(bytes==0 || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR))
+                    detach_optional_keys(in, fds[i], "discard", bytes<0?errno:0);
 #endif
                 break;
             }
@@ -359,7 +452,12 @@ void kl_core_input_discard(kl_core_input *in) {
             }
 #endif
         }
-        if(batch==64)overflow=1;
+        if (batch == 64) {
+#ifndef KL_CORE_KOBO_SAGE
+            if (detach_optional_keys(in, fds[i], "discard overflow", 0)) continue;
+#endif
+            overflow = 1;
+        }
     }
     /* Keep the sensor tail: a second hand switch may already follow the first
        one in this batch. Touch/key packets belong to the previous picture. */
@@ -374,6 +472,11 @@ void kl_core_input_discard(kl_core_input *in) {
     if(in->touch_protocol==3){in->type_a.touch=-1;in->type_a.blocked=in->type_a.await_fresh=1;}
     for(unsigned i=0;i<4;i++)in->slots[i].tracking_id=-1;
     restore_touch_slot_axes(in, 0);
+#ifndef KL_CORE_KOBO_SAGE
+    /* Process replacements queued while suspended, after dropping stale keys. */
+    if (in->fd_key_watch >= 0) page_keys_changed(in, 0);
+    if (key_scan_due(in)) scan_page_keys(in, NULL);
+#endif
 }
 int kl_core_input_recover(kl_core_input *in) {
     if(!in||!in->sync_lost)return -1;
@@ -391,21 +494,28 @@ int kl_core_input_recover(kl_core_input *in) {
     }
     return -1;
 }
+enum { INPUT_FDS = 6 };
+static int input_pollfds(const kl_core_input *in, struct pollfd *fds) {
+    int all[INPUT_FDS] = {in->fd_power,in->fd_orientation,in->fd_keys,in->fd_remote,in->fd_touch,in->fd_key_watch};
+    int n = 0;
+    for (unsigned i = 0; i < sizeof(all)/sizeof(*all); ++i)
+        if (all[i] >= 0) fds[n++] = (struct pollfd){all[i], POLLIN, 0};
+    return n;
+}
 int kl_core_input_wait(const kl_core_input *in,int wake_fd,int worker_fd,int timeout_ms) {
-    struct pollfd fds[6];nfds_t count=0;
+    struct pollfd fds[INPUT_FDS+2];nfds_t count=0;
     if(in){
         if(in->orientation_pending||in->lookahead_result||in->pending_index<in->pending_count||in->sync_lost)return 1;
 #ifdef KL_CORE_KOBO_SAGE
         if(in->cover_pending_valid)return 1;
 #endif
-        int all[]={in->fd_power,in->fd_orientation,in->fd_keys,in->fd_touch};
-        for(unsigned i=0;i<4;i++)if(all[i]>=0)fds[count++]=(struct pollfd){all[i],POLLIN,0};
+        count=input_pollfds(in,fds);
     }
     if(wake_fd>=0)fds[count++]=(struct pollfd){wake_fd,POLLIN,0};
     if(worker_fd>=0)fds[count++]=(struct pollfd){worker_fd,POLLIN,0};
     int rc=poll(fds,count,timeout_ms>0?timeout_ms:0);
     if(rc<0)return errno==EINTR?0:-1;
-    return rc>0;
+    return rc>0 || (in && key_scan_due(in));
 }
 int kl_core_input_ready(const kl_core_input *in) {
     return in&&kl_core_input_wait(in,-1,-1,0)>0;
@@ -428,24 +538,27 @@ int kl_core_input_poll(kl_core_input *in, kl_core_event *ev, int timeout_ms) {
     }
     int rc = kl_core_input_next_pending(in, ev);
     if (rc) return rc;
-    struct pollfd pfd[4];
+#ifndef KL_CORE_KOBO_SAGE
+    if (key_scan_due(in)) scan_page_keys(in, NULL);
+#endif
+    struct pollfd pfd[INPUT_FDS];
     // Keys first; pending touch events are always consumed before polling again.
-    int fds[] = { in->fd_power, in->fd_orientation, in->fd_keys, in->fd_touch };
-    int n = 0;
-    for (int i = 0; i < 4; i++) {
-        if (fds[i] >= 0) pfd[n++] = (struct pollfd){fds[i], POLLIN, 0};
-    }
+    int n = input_pollfds(in, pfd);
     if (!n) return -1;
     rc = poll(pfd, (nfds_t)n, timeout_ms > 0 ? timeout_ms : 0);
     if (rc < 0) return errno == EINTR ? 0 : -1;
     if (!rc) return 0;
     for (int i = 0; i < n; i++) {
-        if (pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+        int failed = pfd[i].revents & (POLLERR | POLLHUP | POLLNVAL);
 #ifndef KL_CORE_KOBO_SAGE
-            if (pfd[i].fd == in->fd_keys) {
-                detach_optional_keys(in, "poll", 0);
-                continue;
-            }
+        if (pfd[i].fd == in->fd_key_watch) {
+            if (pfd[i].revents) page_keys_changed(in, failed);
+            continue;
+        }
+#endif
+        if (failed) {
+#ifndef KL_CORE_KOBO_SAGE
+            if (detach_optional_keys(in, pfd[i].fd, "poll", 0)) continue;
 #endif
             return -1;
         }
@@ -455,29 +568,26 @@ int kl_core_input_poll(kl_core_input *in, kl_core_event *ev, int timeout_ms) {
         if (bytes < 0) {
             if (errno == EAGAIN || errno == EINTR) continue;
 #ifndef KL_CORE_KOBO_SAGE
-            if (pfd[i].fd == in->fd_keys) {
-                detach_optional_keys(in, "read", errno);
-                continue;
-            }
+            if (detach_optional_keys(in, pfd[i].fd, "read", errno)) continue;
 #endif
             return -1;
         }
         if (!bytes || bytes % sizeof(raw[0])) {
 #ifndef KL_CORE_KOBO_SAGE
-            if (pfd[i].fd == in->fd_keys && !bytes) {
-                detach_optional_keys(in, "eof", 0);
-                continue;
-            }
+            if (detach_optional_keys(in, pfd[i].fd, bytes ? "short read" : "eof", 0)) continue;
 #endif
             return -1;
         }
-        in->pending_count = (int)(bytes / sizeof(raw[0]));
-        in->pending_index = 0;
+        in->pending_count = in->pending_index = 0;
         in->pending_touch = pfd[i].fd == in->fd_touch;
         in->pending_orientation=pfd[i].fd==in->fd_orientation;
-        unsigned clock_bit=in->pending_orientation?8u:pfd[i].fd==in->fd_touch?1u:pfd[i].fd==in->fd_keys?2u:4u;
-        for (int k = 0; k < in->pending_count; k++){
-            in->pending[k] = (kl_core_raw_event){raw[k].type, raw[k].code, raw[k].value,
+        int remote = pfd[i].fd == in->fd_remote;
+        unsigned clock_bit=remote?16u:in->pending_orientation?8u:in->pending_touch?1u:pfd[i].fd==in->fd_keys?2u:4u;
+        for (size_t k = 0; k < (size_t)bytes / sizeof(raw[0]); k++){
+            /* Only accept page turns from external, possibly composite HID devices. */
+            if (remote && (raw[k].type != EV_KEY ||
+                           (raw[k].code != KEY_PAGEUP && raw[k].code != KEY_PAGEDOWN))) continue;
+            in->pending[in->pending_count++] = (kl_core_raw_event){raw[k].type, raw[k].code, raw[k].value,
                 event_time(&raw[k],(int)(in->clock_monotonic&clock_bit))};
 #ifdef KL_CORE_KOBO_SAGE
             if(in->pending_touch&&raw[k].type==EV_ABS){
@@ -488,7 +598,7 @@ int kl_core_input_poll(kl_core_input *in, kl_core_event *ev, int timeout_ms) {
         if (getenv("KL_CORE_INPUT_DEBUG")) {
             for (int k = 0; k < in->pending_count; k++)
                 fprintf(stderr, "raw %s fd=%d type=%u code=%u value=%d\n",
-                        in->pending_touch ? "touch" : "key", pfd[i].fd, raw[k].type, raw[k].code, raw[k].value);
+                        in->pending_touch ? "touch" : "key", pfd[i].fd, in->pending[k].type, in->pending[k].code, in->pending[k].value);
         }
         rc = kl_core_input_next_pending(in, ev);
         if (rc) return rc;

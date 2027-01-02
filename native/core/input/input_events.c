@@ -7,6 +7,7 @@
 void kl_core_input_init(kl_core_input *in, uint32_t xres, uint32_t yres) {
     memset(in, 0, sizeof(*in));
     in->fd_touch = in->fd_keys = in->fd_power = in->fd_orientation = -1;
+    in->fd_remote = in->fd_key_watch = -1;
     in->xres = xres; in->yres = yres;
     in->primary_slot = in->tracking_id = -1;
     for (int i = 0; i < 4; i++) in->slots[i].tracking_id = -1;
@@ -44,7 +45,7 @@ void kl_core_input_orientation(kl_core_input *in,const char *model,unsigned fb_r
     in->rotation_reverse_keys=inverted;
 }
 int kl_core_input_has_page_buttons(const kl_core_input *in,const char *model){
-    return in&&in->fd_keys>=0&&model&&strcmp(model,"Voyage");
+    return in && model && (in->fd_remote >= 0 || (in->fd_keys >= 0 && strcmp(model,"Voyage")));
 }
 
 static uint32_t coord(int v, int minimum, int maximum, uint32_t res, int flip) {

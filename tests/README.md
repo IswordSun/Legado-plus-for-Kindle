@@ -34,3 +34,29 @@ python3 tests/wifi_upload_replay.py "$worker"
 | 固件与设备 | [模拟器辅助文件](emulator/) · [休眠](sleep_power.sh) · [电源恢复](power_route_retry.sh) |
 
 固件模拟器使用独立的测试磁盘和样本书。检查从书库启动、打开书籍、翻页、保存进度和退出后系统恢复。固件镜像和个人书库不随仓库分发。
+
+## 翻页器断连与重新接入
+
+系统重新识别支持 Page Up 和 Page Down 的蓝牙或 USB 翻页器后，阅读器会自动接回。机身按键仍可用，外接设备上的电源键不会触发阅读器休眠。蓝牙配对和无线连接由 Kindle 系统管理。
+
+根据模拟器选择 `kindlepw2` 或 `kindlehf`，在仓库根目录用 Bash 编译输入测试。
+
+```sh
+source scripts/device-target.sh kindlepw2
+mkdir -p .build/input-tests
+for name in legacy_touch_coordinates legacy_touch_evdev page_keys_hotplug page_keys_uinput; do
+    zig cc -target "$KL_ARM_TRIPLE" -mcpu=cortex_a9 -static -std=gnu11 -O2 -Inative/core \
+        "tests/c/$name.c" native/core/input/input_events.c -o ".build/input-tests/$name"
+done
+```
+
+将四个程序复制到一次性固件快照的临时目录后运行。以下以 Voyage 为例。最后一项会占用触摸设备并生成测试按键事件，只在独立模拟器内运行。
+
+```sh
+./legacy_touch_coordinates
+./legacy_touch_evdev
+./page_keys_hotplug Voyage
+KL_TEST_EMULATOR=1 ./page_keys_uinput Voyage
+```
+
+`page_keys_hotplug` 在临时目录回放设备增删、启动缓存和休眠恢复。`page_keys_uinput` 使用内核虚拟设备验证换号重连。在缺少 uinput 的 Oasis 固件上，后者改用管道模拟断开，检查断开前后的机身翻页键。模拟器测试不覆盖真实蓝牙链路。

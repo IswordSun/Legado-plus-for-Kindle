@@ -22,6 +22,8 @@ typedef struct {
 } kl_core_raw_event;
 typedef struct kl_core_input {
     int fd_touch, fd_keys, fd_power, fd_orientation;
+    int fd_remote, fd_key_watch;
+    long long key_retry_ms;
     uint32_t xres, yres;
     int touch_min_x, touch_min_y, touch_max_x, touch_max_y;
     int flip_x, flip_y;
@@ -38,7 +40,7 @@ typedef struct kl_core_input {
     int pending_count, pending_index, pending_touch, pending_orientation;
     int orientation_kind,orientation_pending,orientation_value;
     int sync_lost;
-    unsigned clock_monotonic; // bit 0 touch, bit 1 PagePress, bit 2 power, bit 3 sensor.
+    unsigned clock_monotonic; // bit 0 touch, bit 1 PagePress, bit 2 power, bit 3 sensor, bit 4 remote.
     // Drag polling may read one event/error ahead; ordinary polling owns it next.
     kl_core_event lookahead;
     int lookahead_result;

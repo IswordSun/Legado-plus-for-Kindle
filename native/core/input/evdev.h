@@ -57,7 +57,7 @@ static int kl_core_evdev_touch(int fd,int *protocol,struct input_absinfo *x,stru
  if(ioctl(fd,EVIOCGABS(a),x)<0||ioctl(fd,EVIOCGABS(b),y)<0||x->maximum<=x->minimum||y->maximum<=y->minimum)return -1;
  return 0;
 }
-static int kl_core_evdev_sysfs_has_ev(int index){
+static int kl_core_evdev_sysfs_has_ev(int index, unsigned long mask){
  char path[64],buf[64]={0};
  snprintf(path,sizeof(path),"/sys/class/input/event%d/device/capabilities/ev",index);
  int fd=open(path,O_RDONLY|O_CLOEXEC);
@@ -70,8 +70,15 @@ static int kl_core_evdev_sysfs_has_ev(int index){
  unsigned long v=strtoul(buf,&end,16);
  if(end==buf||(*end!='\0'&&*end!='\n'&&*end!='\r'))return 1;
  /* EV_KEY (1) and EV_ABS (3) always reside in word 0. */
- return (v&((1UL<<EV_KEY)|(1UL<<EV_ABS)))!=0;
+ return (v&mask)!=0;
 }
+#ifndef KL_CORE_KOBO_SAGE
+static int kl_core_evdev_is_removable(int fd) {
+    struct input_id id = {0};
+    return ioctl(fd, EVIOCGID, &id) == 0 &&
+           (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_USB);
+}
+#endif
 static int kl_core_evdev_match_kind(int fd,int kind,int *protocol,struct input_absinfo *x,struct input_absinfo *y){
  unsigned long keys[KL_CORE_BITS(KEY_MAX)]={0};
  if(kind==0)return !kl_core_evdev_touch(fd,protocol,x,y);
@@ -86,14 +93,19 @@ static int kl_core_evdev_match_kind(int fd,int kind,int *protocol,struct input_a
 #ifdef KL_CORE_KOBO_SAGE
   return kind==1?(kl_core_has_bit(keys,193)&&kl_core_has_bit(keys,194)):kl_core_has_bit(keys,KEY_POWER);
 #else
-  return kind==1?(kl_core_has_bit(keys,KEY_PAGEUP)&&kl_core_has_bit(keys,KEY_PAGEDOWN)):kl_core_has_bit(keys,KEY_POWER);
+  int pages=kl_core_has_bit(keys,KEY_PAGEUP)&&kl_core_has_bit(keys,KEY_PAGEDOWN);
+  if(kind==1)return pages;
+  if(!kl_core_has_bit(keys,KEY_POWER))return 0;
+  /* A removable page controller may also advertise KEY_POWER. Never bind
+     its second descriptor as the permanent wake button. */
+  return !pages||!kl_core_evdev_is_removable(fd);
 #endif
  }
  return 0;
 }
 static int kl_core_evdev_find(int kind,int *protocol,struct input_absinfo *x,struct input_absinfo *y){
  for(int i=0;i<32;i++){
-  if(!kl_core_evdev_sysfs_has_ev(i))continue;
+  if(!kl_core_evdev_sysfs_has_ev(i,(1UL<<EV_KEY)|(1UL<<EV_ABS)))continue;
   char path[64];snprintf(path,sizeof(path),"/dev/input/event%d",i);
   int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(fd<0)continue;
   if(kl_core_evdev_match_kind(fd,kind,protocol,x,y))return fd;
@@ -107,7 +119,7 @@ static void kl_core_evdev_open_all(int want_orient,int *fd_touch,int *protocol,s
  idx[0]=idx[1]=idx[2]=idx[3]=-1;
  for(int i=0;i<32;i++){
   if(*fd_touch>=0&&*fd_keys>=0&&*fd_power>=0&&(!want_orient||*fd_orient>=0))break;
-  if(!kl_core_evdev_sysfs_has_ev(i))continue;
+  if(!kl_core_evdev_sysfs_has_ev(i,(1UL<<EV_KEY)|(1UL<<EV_ABS)))continue;
   char path[64];snprintf(path,sizeof(path),"/dev/input/event%d",i);
   int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);if(fd<0)continue;
   int adopted=0;
